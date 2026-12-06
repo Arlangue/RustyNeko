@@ -602,6 +602,9 @@ impl App {
             load_notifications_unread(&notifications_state_path, !new_chapters.is_empty())
                 && !new_chapters.is_empty();
         let last_scan_at = load_last_scan(&last_scan_path());
+        let theme_config = ThemeConfig::load();
+        let theme_json_input =
+            serde_json::to_string_pretty(&theme_config.colors()).unwrap_or_default();
         Self {
             rx,
             jobs: job_tx,
@@ -628,7 +631,7 @@ impl App {
             search_provider: Provider::WeebCentral,
             bookmark_filter: String::new(),
             bookmark_source_filter: None,
-            theme_json_input: String::new(),
+            theme_json_input,
             search_in_progress: false,
             search_error: None,
             hakuneko_bookmarks_path: String::new(),
@@ -666,7 +669,7 @@ impl App {
             has_event_wakeup: egui_ctx.is_some(),
             progress_path: progress_path(),
             reader_progress: ProgressStore::load(&progress_path()),
-            theme_config: ThemeConfig::load(),
+            theme_config,
             theme_save_deadline: None,
         }
     }
@@ -800,7 +803,7 @@ impl App {
                 .map(|b| b.latest_id.as_str())
                 .unwrap_or(series.latest_id.as_str());
             let missing = missing_new_chapters(&cached.chapters, series.provider, bookmark_marker);
-            for chapter in missing {
+            for chapter in missing.into_iter().rev() {
                 let already_active = self
                     .queue
                     .iter()
@@ -2490,6 +2493,7 @@ impl eframe::App for App {
             let screen = ctx.screen_rect();
             let top = header.response.rect.bottom() + 8.0;
             let mut close_queue = false;
+            let mut clear_queue = false;
             let drawer_area = egui::Area::new(egui::Id::new("download_queue"))
                 .order(egui::Order::Foreground)
                 .constrain(false)
@@ -2505,6 +2509,9 @@ impl eframe::App for App {
                             ui.label(RichText::new("Téléchargements").size(16.0).strong());
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                 close_queue = ui.button("X").clicked();
+                                clear_queue = ui
+                                    .add_enabled(!self.queue.is_empty(), egui::Button::new("Vider"))
+                                    .clicked();
                             });
                         });
                         ui.separator();
@@ -2512,7 +2519,7 @@ impl eframe::App for App {
                             ui.label("La file est vide.");
                         }
                         egui::ScrollArea::vertical().show(ui, |ui| {
-                            for entry in &self.queue {
+                            for entry in self.queue.iter().rev() {
                                 ui.group(|ui| {
                                     ui.set_min_width(ui.available_width());
                                     ui.label(RichText::new(&entry.title).strong());
@@ -2555,12 +2562,15 @@ impl eframe::App for App {
                         });
                     });
                 });
+            if clear_queue {
+                self.queue.retain(|entry| entry.state.active());
+            }
             let clicked_outside = ctx.input(|input| {
                 input.pointer.any_pressed()
-                    && input
-                        .pointer
-                        .interact_pos()
-                        .is_some_and(|pos| !drawer_area.response.rect.contains(pos))
+                    && input.pointer.interact_pos().is_some_and(|pos| {
+                        !drawer_area.response.rect.contains(pos)
+                            && !header.response.rect.contains(pos)
+                    })
             });
             if close_queue || (pane_progress >= 0.99 && clicked_outside) {
                 self.queue_open = false;
@@ -2629,6 +2639,7 @@ impl eframe::App for App {
                                                 self.theme_config.custom = colors;
                                                 self.theme_config.choice = ThemeChoice::Custom;
                                                 self.theme_config.apply(ctx);
+                                                self.theme_json_input = serde_json::to_string_pretty(&self.theme_config.colors()).unwrap_or_default();
                                                 match self.theme_config.save() {
                                                     Ok(()) => {
                                                         self.status = "Thème personnalisé importé et appliqué".into();
@@ -2781,6 +2792,7 @@ impl eframe::App for App {
                                         {
                                             self.theme_config.choice = choice;
                                             self.theme_config.apply(ctx);
+                                            self.theme_json_input = serde_json::to_string_pretty(&self.theme_config.colors()).unwrap_or_default();
                                             if let Err(error) = self.theme_config.save() {
                                                 self.status = format!(
                                                     "Impossible d’enregistrer le thème : {error}"
@@ -2821,6 +2833,7 @@ impl eframe::App for App {
                                                 self.theme_config.custom = colors;
                                                 self.theme_config.choice = ThemeChoice::Custom;
                                                 self.theme_config.apply(ctx);
+                                                self.theme_json_input = serde_json::to_string_pretty(&self.theme_config.colors()).unwrap_or_default();
                                                 match self.theme_config.save() {
                                                     Ok(()) => {
                                                         self.status = "Code thème personnalisé appliqué et enregistré".into();
@@ -2895,6 +2908,7 @@ impl eframe::App for App {
                                         if ui.button("Réinitialiser la palette").clicked() {
                                             self.theme_config.custom = ThemeColors::midnight();
                                             self.theme_config.apply(ctx);
+                                            self.theme_json_input = serde_json::to_string_pretty(&self.theme_config.colors()).unwrap_or_default();
                                             self.theme_save_deadline = None;
                                             if let Err(error) = self.theme_config.save() {
                                                 self.status = format!(
