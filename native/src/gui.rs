@@ -1,8 +1,9 @@
 use crate::connector;
+use crate::locale::{localized_format, set_language, text, Language};
 use crate::mangadex;
 use crate::mangapill;
 use crate::provider::Provider;
-use crate::reader::{FitMode, ProgressStore, ReaderState};
+use crate::reader::{natural_cmp, FitMode, ProgressStore, ReaderState};
 use crate::theme::{ThemeChoice, ThemeColors, ThemeConfig};
 use crate::{kagane, mangadot};
 use eframe::egui::{self, Align, Color32, RichText, Stroke, Vec2};
@@ -22,6 +23,14 @@ use std::{
 
 const BASE: &str = "https://weebcentral.com";
 const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const DISCOVERY_CARD_LIMIT: usize = 10;
+const SEARCH_PROVIDERS: [Provider; 5] = [
+    Provider::WeebCentral,
+    Provider::MangaDex,
+    Provider::MangaPill,
+    Provider::Kagane,
+    Provider::MangaDot,
+];
 #[cfg(test)]
 const FAVORITE_SCAN_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 #[cfg(test)]
@@ -70,12 +79,6 @@ fn next_ui_repaint_delay(now: Instant, next_scan: Instant, background_work: bool
 fn parse_discovery_response(body: &str, page_url: &Url) -> Result<Vec<Series>, String> {
     let mangas =
         connector::parse_homepage_results(body, page_url).map_err(|error| error.to_string())?;
-    if mangas.is_empty() {
-        return Err(
-            "WeebCentral n’a renvoyé aucun manga exploitable ; le cache existant est conservé"
-                .into(),
-        );
-    }
     Ok(mangas
         .into_iter()
         .map(|manga| Series {
@@ -89,12 +92,24 @@ fn parse_discovery_response(body: &str, page_url: &Url) -> Result<Vec<Series>, S
         .collect())
 }
 
-fn search_job(provider: Provider, query: &str) -> Result<Job, String> {
+fn mangadex_series(manga: mangadex::MangaResult) -> Series {
+    Series {
+        title: manga.title,
+        url: format!("https://mangadex.org/title/{}", manga.id),
+        latest: String::new(),
+        provider: Provider::MangaDex,
+        cover_url: None,
+        latest_id: String::new(),
+    }
+}
+
+fn search_job(id: u64, provider: Provider, query: &str) -> Result<Job, String> {
     let query = query.trim();
     if query.is_empty() {
-        return Err("Saisis un titre à rechercher".into());
+        return Err(text("Saisis un titre à rechercher", "Enter a title to search").into());
     }
     Ok(Job::Search {
+        id,
         provider,
         query: query.to_owned(),
     })
@@ -168,8 +183,8 @@ enum Message {
     DownloadStarted(String),
     DownloadProgress(String, usize, usize),
     DownloadFailed(String, String),
-    Search(Vec<Series>),
-    Discovery(Vec<Series>),
+    Search(u64, Result<Vec<Series>, String>),
+    Discovery(DiscoverySource, Result<Vec<Series>, String>),
     Chapters {
         series_url: String,
         output_directory: PathBuf,
@@ -202,10 +217,11 @@ impl NotifySender {
 }
 enum Job {
     Search {
+        id: u64,
         provider: Provider,
         query: String,
     },
-    Discover,
+    Discover(DiscoverySource),
     Chapters {
         provider: Provider,
         series_url: String,
@@ -234,13 +250,36 @@ impl Job {
             | Self::Chapters { provider, .. }
             | Self::Check { provider, .. }
             | Self::Download { provider, .. } => *provider,
-            Self::Discover => Provider::WeebCentral,
+            Self::Discover(source) => source.provider(),
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DiscoverySource {
+    WeebCentral,
+    MangaDex,
+}
+
+impl DiscoverySource {
+    fn provider(self) -> Provider {
+        match self {
+            Self::WeebCentral => Provider::WeebCentral,
+            Self::MangaDex => Provider::MangaDex,
+        }
+    }
+
+    fn cache_path(self) -> PathBuf {
+        data_path().with_file_name(match self {
+            Self::WeebCentral => "discovery.json",
+            Self::MangaDex => "discovery-mangadex.json",
+        })
     }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct Preferences {
+    language: Language,
     request_delay_ms: u64,
     export_cbz: bool,
     download_directory: String,
@@ -256,6 +295,7 @@ struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            language: Language::default(),
             request_delay_ms: 1200,
             export_cbz: true,
             download_directory: String::new(),
@@ -375,7 +415,11 @@ fn app_version_label() -> &'static str {
             .and_then(|meta| meta.modified().ok())
             .map(|modified| {
                 let dt = chrono::DateTime::<chrono::Local>::from(modified);
-                format!(" · compilé le {}", dt.format("%d/%m/%Y %H:%M"))
+                localized_format!(
+                    " · compilé le {}",
+                    " · built on {}",
+                    dt.format("%d/%m/%Y %H:%M")
+                )
             })
             .unwrap_or_default();
         format!(
@@ -412,6 +456,9 @@ struct App {
     jobs: Sender<Job>,
     download_jobs: Sender<Job>,
     scan_jobs: Sender<Job>,
+    search_jobs: Sender<Job>,
+    discovery_jobs: Sender<Job>,
+    language: Arc<Mutex<Language>>,
     scan_pending: usize,
     scan_total: usize,
     scan_errors: usize,
@@ -432,21 +479,21 @@ struct App {
     output_dir: Arc<Mutex<PathBuf>>,
     series_directories: Arc<Mutex<HashMap<String, String>>>,
     reset_chapter_scroll: bool,
+    chapter_order: ChapterOrder,
     query: String,
     search_provider: Provider,
     bookmark_filter: String,
     bookmark_source_filter: Option<Provider>,
     theme_json_input: String,
-    search_in_progress: bool,
+    next_search_id: u64,
+    pending_search: Option<u64>,
     search_error: Option<String>,
     hakuneko_bookmarks_path: String,
     bookmarks_file: String,
     bookmarks_path: PathBuf,
     preferences_path: PathBuf,
     results: Vec<Series>,
-    discoveries: Vec<Series>,
-    discovery_fetched_at: Option<SystemTime>,
-    discovery_attempt: Option<Instant>,
+    discoveries: [DiscoveryRow; 2],
     chapters: Vec<Chapter>,
     chapter_cache: HashMap<String, CachedChapters>,
     chapter_requests_in_flight: HashSet<String>,
@@ -485,9 +532,12 @@ struct DownloadSettingsFrame {
 }
 
 impl App {
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn new() -> Self {
-        Self::new_with_context(None)
+        let app = Self::new_with_context(None);
+        *app.language.lock().unwrap() = Language::French;
+        set_language(Language::French);
+        app
     }
 
     fn new_with_context(egui_ctx: Option<egui::Context>) -> Self {
@@ -499,8 +549,12 @@ impl App {
         let (job_tx, job_rx) = mpsc::channel();
         let (download_jobs, download_rx) = mpsc::channel();
         let (scan_jobs, scan_rx) = mpsc::channel();
+        let (search_jobs, search_rx) = mpsc::channel();
+        let (discovery_jobs, discovery_rx) = mpsc::channel();
         let preferences_file = preferences_path();
         let preferences = load_preferences_from(&preferences_file);
+        let language = Arc::new(Mutex::new(preferences.language));
+        set_language(preferences.language);
         let request_delays = preferences
             .connector_delays
             .unwrap_or_else(|| ConnectorDelays::from_legacy(preferences.request_delay_ms));
@@ -510,21 +564,27 @@ impl App {
         let download_path = resolve_download_directory(&preferences);
         let download_directory = download_path.display().to_string();
         let startup_status = if download_path.is_dir() {
-            "Prêt".to_owned()
+            text("Prêt", "Ready").to_owned()
         } else {
             std::fs::create_dir_all(&download_path)
-                .map(|_| "Prêt".to_owned())
-                .unwrap_or_else(|error| format!("Dossier de téléchargement indisponible : {error}"))
+                .map(|_| text("Prêt", "Ready").to_owned())
+                .unwrap_or_else(|error| {
+                    localized_format!(
+                        "Dossier de téléchargement indisponible : {error}",
+                        "Download directory unavailable: {error}"
+                    )
+                })
         };
         let output_dir = Arc::new(Mutex::new(PathBuf::from(&download_directory)));
         let series_directories = Arc::new(Mutex::new(preferences.series_directories.clone()));
-        for receiver in [job_rx, download_rx, scan_rx] {
+        for receiver in [job_rx, download_rx, scan_rx, search_rx, discovery_rx] {
             let worker_tx = notify_tx.clone();
             let worker_delay = delay.clone();
             let worker_cbz = cbz.clone();
             let worker_output_dir = output_dir.clone();
             let worker_series_dirs = series_directories.clone();
             let worker_connector_gates = connector_gates.clone();
+            let worker_language = language.clone();
             thread::spawn(move || {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -536,7 +596,16 @@ impl App {
                     .build()
                     .unwrap();
                 while let Ok(job) = receiver.recv() {
+                    set_language(*worker_language.lock().unwrap());
                     let scan = matches!(&job, Job::Check { .. });
+                    let search_id = match &job {
+                        Job::Search { id, .. } => Some(*id),
+                        _ => None,
+                    };
+                    let discovery_source = match &job {
+                        Job::Discover(source) => Some(*source),
+                        _ => None,
+                    };
                     let series_url = match &job {
                         Job::Chapters { series_url, .. }
                         | Job::Check { series_url, .. }
@@ -557,7 +626,7 @@ impl App {
                     // per-provider lock so long downloads or background scans do not stall UI jobs.
                     let is_manual = matches!(
                         job,
-                        Job::Search { .. } | Job::Discover | Job::Chapters { .. }
+                        Job::Search { .. } | Job::Discover(_) | Job::Chapters { .. }
                     );
                     let connector_gate = (!is_manual).then(|| {
                         worker_connector_gates
@@ -587,19 +656,20 @@ impl App {
                         job_output_directory,
                     ));
                     if let Err(e) = result {
-                        let message = match download_url {
-                            Some(url) => Message::DownloadFailed(url, e),
-                            None if scan => Message::ScanFailed(series_url.unwrap_or_default(), e),
-                            None => Message::Error(series_url, e),
+                        let message = match (download_url, scan, search_id, discovery_source) {
+                            (Some(url), _, _, _) => Message::DownloadFailed(url, e),
+                            (_, true, _, _) => {
+                                Message::ScanFailed(series_url.unwrap_or_default(), e)
+                            }
+                            (_, _, Some(id), _) => Message::Search(id, Err(e)),
+                            (_, _, _, Some(source)) => Message::Discovery(source, Err(e)),
+                            _ => Message::Error(series_url, e),
                         };
                         let _ = worker_tx.send(message);
                     }
                 }
             });
         }
-        let cached_discovery = std::fs::read(discovery_cache_path())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<DiscoveryCache>(&bytes).ok());
         let bookmarks_path = if preferences.bookmarks_file.trim().is_empty() {
             data_path()
         } else {
@@ -631,6 +701,9 @@ impl App {
             jobs: job_tx,
             download_jobs,
             scan_jobs,
+            search_jobs,
+            discovery_jobs,
+            language,
             scan_pending: 0,
             scan_total: 0,
             scan_errors: 0,
@@ -651,23 +724,22 @@ impl App {
             output_dir,
             series_directories,
             reset_chapter_scroll: false,
+            chapter_order: ChapterOrder::default(),
             query: String::new(),
             search_provider: Provider::WeebCentral,
             bookmark_filter: String::new(),
             bookmark_source_filter: None,
             theme_json_input,
-            search_in_progress: false,
+            next_search_id: 0,
+            pending_search: None,
             search_error: None,
             hakuneko_bookmarks_path: String::new(),
             bookmarks_file,
             bookmarks_path,
             preferences_path: preferences_file,
             results: vec![],
-            discovery_fetched_at: cached_discovery.as_ref().map(|cache| cache.fetched_at),
-            discoveries: cached_discovery
-                .map(|cache| cache.series)
-                .unwrap_or_default(),
-            discovery_attempt: None,
+            discoveries: [DiscoverySource::WeebCentral, DiscoverySource::MangaDex]
+                .map(|source| DiscoveryRow::load(&source.cache_path())),
             chapters: vec![],
             chapter_cache: HashMap::new(),
             chapter_requests_in_flight: HashSet::new(),
@@ -697,6 +769,89 @@ impl App {
             theme_save_deadline: None,
         }
     }
+    fn search_controls(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .selectable_label(self.section != 3, text("Favoris", "Favorites"))
+                .clicked()
+            {
+                self.section = 2;
+            }
+            if ui
+                .selectable_label(self.section == 3, text("Connecteurs", "Connectors"))
+                .clicked()
+            {
+                self.section = 3;
+            }
+        });
+        if self.section == 3 {
+            ui.horizontal(|ui| {
+                ui.label("Source");
+                egui::ComboBox::from_id_salt("manga-search-provider")
+                    .selected_text(self.search_provider.label())
+                    .show_ui(ui, |ui| {
+                        for provider in SEARCH_PROVIDERS {
+                            if ui
+                                .selectable_label(
+                                    self.search_provider == provider,
+                                    provider.label(),
+                                )
+                                .clicked()
+                            {
+                                self.select_search_provider(provider);
+                            }
+                        }
+                    });
+            });
+            let search_input = search_input(ui, &mut self.query);
+            let submit_with_enter = search_submitted_by_keyboard(&search_input);
+            let submit_with_button = ui
+                .add_enabled(
+                    self.pending_search.is_none() && !self.query.trim().is_empty(),
+                    egui::Button::new(localized_format!(
+                        "Rechercher sur {}",
+                        "Search on {}",
+                        self.search_provider.label()
+                    ))
+                    .min_size(Vec2::new(ui.available_width(), 32.0)),
+                )
+                .clicked();
+            if submit_with_button || submit_with_enter {
+                self.submit_search();
+            }
+        } else {
+            ui.horizontal(|ui| {
+                ui.label("Source");
+                let selected_label = self
+                    .bookmark_source_filter
+                    .map(|p| p.label())
+                    .unwrap_or(text("Toutes", "All"));
+                egui::ComboBox::from_id_salt("bookmark-source-filter")
+                    .selected_text(selected_label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.bookmark_source_filter,
+                            None,
+                            text("Toutes", "All"),
+                        );
+                        for provider in SEARCH_PROVIDERS {
+                            ui.selectable_value(
+                                &mut self.bookmark_source_filter,
+                                Some(provider),
+                                provider.label(),
+                            );
+                        }
+                    });
+            });
+            ui.add_sized(
+                [ui.available_width(), 30.0],
+                egui::TextEdit::singleline(&mut self.bookmark_filter)
+                    .id_salt("bookmark-filter")
+                    .hint_text(text("Filtrer les favoris…", "Filter favorites…")),
+            );
+        }
+    }
+
     fn navigation(&mut self, ui: &mut egui::Ui) {
         let current = match self.section {
             0 => 0,
@@ -705,10 +860,10 @@ impl App {
             _ => 1,
         };
         let tabs = [
-            (0, "Accueil"),
-            (1, "Bibliothèque"),
-            (4, "Paramètres"),
-            (6, "Thèmes"),
+            (0, text("Accueil", "Home")),
+            (1, text("Bibliothèque", "Library")),
+            (4, text("Paramètres", "Settings")),
+            (6, text("Thèmes", "Themes")),
         ];
         for (section, label) in tabs {
             if ui.selectable_label(current == section, label).clicked() {
@@ -721,37 +876,21 @@ impl App {
             .filter(|entry| entry.state.active())
             .count();
         let label = if pending == 0 {
-            "Téléchargements".to_owned()
+            text("Téléchargements", "Downloads").to_owned()
         } else {
-            format!("Téléchargements ({pending})")
+            localized_format!("Téléchargements ({pending})", "Downloads ({pending})")
         };
         if ui.selectable_label(self.queue_open, label).clicked() {
             self.queue_open = !self.queue_open;
         }
     }
 
-    fn send(&mut self, job: Job) {
-        let is_search = matches!(&job, Job::Search { .. });
-        self.busy = true;
-        self.status = match &job {
-            Job::Search { provider, .. } => format!("Recherche sur {}…", provider.label()),
-            _ => "Connexion au connecteur manga…".into(),
-        };
-        if self.jobs.send(job).is_err() {
-            self.busy = false;
-            self.status = "Le connecteur n’est pas disponible".into();
-            if is_search {
-                self.search_in_progress = false;
-                self.search_error = Some(self.status.clone());
-            }
-        }
-    }
-
     fn submit_search(&mut self) {
-        if self.busy {
+        if self.pending_search.is_some() {
             return;
         }
-        let job = match search_job(self.search_provider, &self.query) {
+        let id = self.next_search_id;
+        let job = match search_job(id, self.search_provider, &self.query) {
             Ok(job) => job,
             Err(error) => {
                 self.status = error;
@@ -761,8 +900,32 @@ impl App {
         self.section = 3;
         self.results.clear();
         self.search_error = None;
-        self.search_in_progress = true;
-        self.send(job);
+        self.next_search_id = id.wrapping_add(1);
+        self.status = localized_format!(
+            "Recherche sur {}…",
+            "Searching on {}…",
+            self.search_provider.label()
+        );
+        match self.search_jobs.send(job) {
+            Ok(()) => self.pending_search = Some(id),
+            Err(_) => {
+                self.status = text(
+                    "Le connecteur n’est pas disponible",
+                    "The connector is unavailable",
+                )
+                .into();
+                self.search_error = Some(self.status.clone());
+            }
+        }
+    }
+
+    fn select_search_provider(&mut self, provider: Provider) {
+        if provider != self.search_provider {
+            self.search_provider = provider;
+            self.pending_search = None;
+            self.search_error = None;
+            self.results.clear();
+        }
     }
     fn notification_button(&mut self, ui: &mut egui::Ui) -> egui::Rect {
         let bell = ui.add_sized([27.0, 23.0], egui::Button::new(""));
@@ -792,7 +955,10 @@ impl App {
             );
         }
         let rect = bell.rect;
-        if bell.on_hover_text("Nouveaux chapitres").clicked() {
+        if bell
+            .on_hover_text(text("Nouveaux chapitres", "New chapters"))
+            .clicked()
+        {
             self.notifications_open = !self.notifications_open;
             if self.notifications_open {
                 self.set_notifications_unread(false);
@@ -801,13 +967,24 @@ impl App {
         rect
     }
 
-    fn discovery_refresh_delay(&self) -> Duration {
-        let freshness = remaining_discovery_cache_ttl(self.discovery_fetched_at, SystemTime::now());
-        let retry = self
-            .discovery_attempt
-            .map(|time| Duration::from_secs(60).saturating_sub(time.elapsed()))
-            .unwrap_or_default();
-        freshness.max(retry)
+    fn refresh_discovery(&mut self, source: DiscoverySource) {
+        let row = &mut self.discoveries[source as usize];
+        if row.pending {
+            return;
+        }
+        row.error = None;
+        match self.discovery_jobs.send(Job::Discover(source)) {
+            Ok(()) => row.pending = true,
+            Err(_) => {
+                row.error = Some(
+                    text(
+                        "Le connecteur n’est pas disponible",
+                        "The connector is unavailable",
+                    )
+                    .into(),
+                )
+            }
+        }
     }
 
     fn download_all_new_chapters(&mut self) {
@@ -853,15 +1030,28 @@ impl App {
                         queued_count += 1;
                         DownloadState::Queued
                     } else {
-                        DownloadState::Failed("File de téléchargement indisponible".into())
+                        DownloadState::Failed(
+                            text(
+                                "File de téléchargement indisponible",
+                                "The download queue is unavailable",
+                            )
+                            .into(),
+                        )
                     },
                 });
             }
         }
         self.status = if queued_count > 0 {
-            format!("{queued_count} nouveau(x) chapitre(s) ajouté(s) aux téléchargements")
+            localized_format!(
+                "{queued_count} nouveau(x) chapitre(s) ajouté(s) aux téléchargements",
+                "New chapters queued: {queued_count}"
+            )
         } else {
-            "Aucun nouveau chapitre à ajouter aux téléchargements".into()
+            text(
+                "Aucun nouveau chapitre à ajouter aux téléchargements",
+                "No new chapters to queue",
+            )
+            .into()
         };
     }
 
@@ -894,7 +1084,11 @@ impl App {
             }
         }
         if self.scan_total > 0 {
-            self.status = format!("Vérification de {} favori(s)…", self.scan_total);
+            self.status = localized_format!(
+                "Vérification de {} favori(s)…",
+                "Checking {} favorites…",
+                self.scan_total
+            );
         }
     }
 
@@ -930,7 +1124,13 @@ impl App {
             notification_added = notification_changed && has_missing_chapters;
             if notification_changed {
                 if let Err(error) = save_notifications(&self.new_chapters) {
-                    eprintln!("Impossible d’enregistrer les nouveautés : {error}");
+                    eprintln!(
+                        "{}",
+                        localized_format!(
+                            "Impossible d’enregistrer les nouveautés : {error}",
+                            "Could not save new chapters: {error}"
+                        )
+                    );
                     return;
                 }
             }
@@ -956,7 +1156,13 @@ impl App {
     fn dismiss_notification(&mut self, url: &str) {
         self.new_chapters.retain(|(series, _)| series.url != url);
         if let Err(error) = save_notifications(&self.new_chapters) {
-            eprintln!("Impossible d’enregistrer les nouveautés : {error}");
+            eprintln!(
+                "{}",
+                localized_format!(
+                    "Impossible d’enregistrer les nouveautés : {error}",
+                    "Could not save new chapters: {error}"
+                )
+            );
         }
         if self.new_chapters.is_empty() {
             self.set_notifications_unread(false);
@@ -969,14 +1175,21 @@ impl App {
         }
         self.notifications_unread = unread;
         if let Err(error) = save_notifications_unread(&self.notifications_state_path, unread) {
-            eprintln!("Impossible d’enregistrer l’état de la cloche : {error}");
+            eprintln!(
+                "{}",
+                localized_format!(
+                    "Impossible d’enregistrer l’état de la cloche : {error}",
+                    "Could not save notification state: {error}"
+                )
+            );
         }
     }
 
     fn record_scan_finished(&mut self) {
         if !scan_succeeded(self.scan_errors) {
-            self.status = format!(
+            self.status = localized_format!(
                 "Vérification terminée avec {} échec(s) · dernière vérification réussie conservée",
+                "Check finished with {} failure(s). The last successful check date was kept.",
                 self.scan_errors
             );
             return;
@@ -987,21 +1200,33 @@ impl App {
         self.verified_this_session = true;
         if self.desktop_notifications && self.scan_found_new_count > 0 {
             send_windows_notification(
-                "RustyNeko — Nouveaux chapitres",
-                &format!(
+                text("RustyNeko — Nouveaux chapitres", "RustyNeko — New chapters"),
+                &localized_format!(
                     "{} manga(s) ont de nouveaux chapitres disponibles.",
+                    "New chapters are available for {} manga.",
                     self.scan_found_new_count
                 ),
             );
         }
         if let Err(error) = save_last_scan(&last_scan_path(), self.last_scan_at) {
-            eprintln!("Impossible d’enregistrer la date du dernier contrôle : {error}");
+            eprintln!(
+                "{}",
+                localized_format!(
+                    "Impossible d’enregistrer la date du dernier contrôle : {error}",
+                    "Could not save the last check date: {error}"
+                )
+            );
         }
         self.status = if self.new_chapters.is_empty() {
-            "Vérification terminée : aucun nouveau chapitre".into()
+            text(
+                "Vérification terminée : aucun nouveau chapitre",
+                "Check finished. No new chapters.",
+            )
+            .into()
         } else {
-            format!(
+            localized_format!(
                 "Vérification terminée : {} série(s) avec nouveaux chapitres",
+                "Check finished. Series with new chapters: {}",
                 self.new_chapters.len()
             )
         };
@@ -1032,7 +1257,11 @@ impl App {
             return;
         }
         self.busy = true;
-        self.status = format!("Chargement des chapitres de {}…", series.title);
+        self.status = localized_format!(
+            "Chargement des chapitres de {}…",
+            "Loading chapters for {}…",
+            series.title
+        );
         if self
             .jobs
             .send(Job::Chapters {
@@ -1044,7 +1273,11 @@ impl App {
         {
             self.chapter_requests_in_flight.remove(&series.url);
             self.busy = false;
-            self.status = "Impossible de démarrer le chargement des chapitres".into();
+            self.status = text(
+                "Impossible de démarrer le chargement des chapitres",
+                "Could not start loading chapters",
+            )
+            .into();
         }
     }
 
@@ -1055,7 +1288,9 @@ impl App {
             let scan_tx = self.local_tx.clone();
             let scan_cache = self.local_chapter_cache.clone();
             let scan_flag = self.local_scan_in_flight.clone();
+            let language = *self.language.lock().unwrap();
             thread::spawn(move || {
+                set_language(language);
                 let found = collect_local_chapters_cached(&base, &scan_cache);
                 scan_flag.store(false, Ordering::SeqCst);
                 let _ = scan_tx.send(Message::LocalChapters(base, found));
@@ -1071,11 +1306,15 @@ impl App {
 
     fn set_series_directory(&mut self, series: &Series, picked: PathBuf) -> Result<(), String> {
         let Some(picked) = normalize_directory_input(&picked.to_string_lossy()) else {
-            return Err("Indique un dossier valide".into());
+            return Err(text("Indique un dossier valide", "Enter a valid folder").into());
         };
         if !picked.is_dir() {
-            std::fs::create_dir_all(&picked)
-                .map_err(|error| format!("Impossible de créer le dossier : {error}"))?;
+            std::fs::create_dir_all(&picked).map_err(|error| {
+                localized_format!(
+                    "Impossible de créer le dossier : {error}",
+                    "Could not create the folder: {error}"
+                )
+            })?;
         }
         let series_norm = normalized_title(&series.title);
         let root = match picked.file_name().and_then(|n| n.to_str()) {
@@ -1093,7 +1332,11 @@ impl App {
         if self.selected.as_ref().map(|s| s.url.as_str()) == Some(series.url.as_str()) {
             self.request_chapters(series);
         }
-        self.status = format!("Dossier personnalisé défini pour {}", series.title);
+        self.status = localized_format!(
+            "Dossier personnalisé défini pour {}",
+            "Custom folder set for {}",
+            series.title
+        );
         Ok(())
     }
 
@@ -1110,15 +1353,24 @@ impl App {
         if self.selected.as_ref().map(|s| s.url.as_str()) == Some(series.url.as_str()) {
             self.request_chapters(series);
         }
-        self.status = format!("Dossier réinitialisé pour {}", series.title);
+        self.status = localized_format!(
+            "Dossier réinitialisé pour {}",
+            "Folder reset for {}",
+            series.title
+        );
         Ok(())
     }
 
     fn import_preferences_file(&mut self, path: &Path) -> Result<(), String> {
-        let bytes = std::fs::read(path)
-            .map_err(|error| format!("Impossible de lire le fichier : {error}"))?;
-        let imported: Preferences =
-            serde_json::from_slice(&bytes).map_err(|error| format!("JSON invalide : {error}"))?;
+        let bytes = std::fs::read(path).map_err(|error| {
+            localized_format!(
+                "Impossible de lire le fichier : {error}",
+                "Could not read the file: {error}"
+            )
+        })?;
+        let imported: Preferences = serde_json::from_slice(&bytes).map_err(|error| {
+            localized_format!("JSON invalide : {error}", "Invalid JSON: {error}")
+        })?;
         let delays = imported
             .connector_delays
             .unwrap_or_else(|| ConnectorDelays::from_legacy(imported.request_delay_ms));
@@ -1147,7 +1399,11 @@ impl App {
                 self.request_chapters(&series);
             }
         }
-        self.status = "Règles et paramètres importés".into();
+        self.status = text(
+            "Règles et paramètres importés",
+            "Rules and settings imported",
+        )
+        .into();
         Ok(())
     }
 
@@ -1159,6 +1415,7 @@ impl App {
 
     fn current_preferences_with_directory(&self, download_directory: String) -> Preferences {
         Preferences {
+            language: *self.language.lock().unwrap(),
             request_delay_ms: self.request_delays.weebcentral_ms,
             export_cbz: self.export_cbz,
             download_directory,
@@ -1177,6 +1434,45 @@ impl App {
         save_preferences_to(&self.preferences_path, &preferences)
     }
 
+    fn select_language(&mut self, language: Language) {
+        let previous = *self.language.lock().unwrap();
+        *self.language.lock().unwrap() = language;
+        set_language(language);
+        if let Err(error) = self.persist_preferences() {
+            *self.language.lock().unwrap() = previous;
+            set_language(previous);
+            self.status = error;
+            return;
+        }
+        self.status = text("Langue enregistrée", "Language saved").into();
+        self.search_error = None;
+        for row in &mut self.discoveries {
+            row.error = None;
+        }
+        self.local_refresh = None;
+    }
+
+    fn language_setting(&mut self, ui: &mut egui::Ui) {
+        let current = *self.language.lock().unwrap();
+        let mut selected = current;
+        ui.horizontal(|ui| {
+            ui.label(text("Langue", "Language"));
+            egui::ComboBox::from_id_salt("interface-language")
+                .selected_text(match current {
+                    Language::French => "Français",
+                    Language::English => "English",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut selected, Language::French, "Français");
+                    ui.selectable_value(&mut selected, Language::English, "English");
+                });
+        });
+        if selected != current {
+            self.select_language(selected);
+            ui.ctx().request_repaint();
+        }
+    }
+
     fn sync_download_preferences(&mut self) -> Result<bool, String> {
         let cbz_changed = self.cbz.load(Ordering::Relaxed) != self.export_cbz;
         let delay_changed = *self.delay.lock().unwrap() != self.request_delays;
@@ -1192,7 +1488,7 @@ impl App {
     fn sync_download_preferences_with_status(&mut self) {
         match self.sync_download_preferences() {
             Ok(true) => {
-                self.status = "Préférences enregistrées".into();
+                self.status = text("Préférences enregistrées", "Settings saved").into();
             }
             Ok(false) => {}
             Err(error) => {
@@ -1213,7 +1509,11 @@ impl App {
             let input = PathBuf::from(&self.download_directory);
             match self.apply_download_directory(input) {
                 Ok(true) => {
-                    self.status = "Dossier de téléchargement mis à jour".into();
+                    self.status = text(
+                        "Dossier de téléchargement mis à jour",
+                        "Download folder updated",
+                    )
+                    .into();
                 }
                 Ok(false) => {}
                 Err(error) => {
@@ -1225,14 +1525,26 @@ impl App {
 
     fn apply_download_directory(&mut self, directory: PathBuf) -> Result<bool, String> {
         let Some(directory) = normalize_directory_input(&directory.to_string_lossy()) else {
-            return Err("Indique un dossier de destination".into());
+            return Err(text(
+                "Indique un dossier de destination",
+                "Enter a destination folder",
+            )
+            .into());
         };
         if !directory.is_dir() {
-            std::fs::create_dir_all(&directory)
-                .map_err(|error| format!("Impossible de créer le dossier : {error}"))?;
+            std::fs::create_dir_all(&directory).map_err(|error| {
+                localized_format!(
+                    "Impossible de créer le dossier : {error}",
+                    "Could not create the folder: {error}"
+                )
+            })?;
         }
         if !directory.is_dir() {
-            return Err("Le chemin choisi n’est pas un dossier".into());
+            return Err(text(
+                "Le chemin choisi n’est pas un dossier",
+                "The selected path is not a folder",
+            )
+            .into());
         }
         let normalized_display = directory.display().to_string();
         let candidate = self.current_preferences_with_directory(normalized_display.clone());
@@ -1289,28 +1601,41 @@ impl App {
     }
 
     fn download_settings_ui(&mut self, ui: &mut egui::Ui) -> DownloadSettingsFrame {
-        ui.label(RichText::new("Téléchargements").strong().size(17.0));
+        ui.label(
+            RichText::new(text("Téléchargements", "Downloads"))
+                .strong()
+                .size(17.0),
+        );
         let cbz_response = ui.checkbox(
             &mut self.export_cbz,
-            "Créer une archive CBZ après le téléchargement",
+            text(
+                "Créer une archive CBZ après le téléchargement",
+                "Create a CBZ archive after downloading",
+            ),
         );
         if cbz_response.changed() {
             self.sync_download_preferences_with_status();
         }
         ui.add_space(8.0);
-        ui.label("Délai entre requêtes, réglable par source");
+        ui.label(text(
+            "Délai entre requêtes, réglable par source",
+            "Request delay by source",
+        ));
         let mut delay_committed = false;
         let mut first_delay_slider_rect = egui::Rect::NOTHING;
         for (index, (label, delay, minimum)) in [
             (
-                "WeebCentral (entre chapitres)",
+                text(
+                    "WeebCentral (entre chapitres)",
+                    "WeebCentral (between chapters)",
+                ),
                 &mut self.request_delays.weebcentral_ms,
                 0,
             ),
             ("MangaDex", &mut self.request_delays.mangadex_ms, 1600),
             ("MangaPill", &mut self.request_delays.mangapill_ms, 900),
             (
-                "Kagane (3 req/min min.)",
+                text("Kagane (3 req/min min.)", "Kagane (up to 3 requests/min)"),
                 &mut self.request_delays.kagane_ms,
                 20_000,
             ),
@@ -1338,21 +1663,23 @@ impl App {
             self.sync_download_preferences_with_status();
         }
         ui.label(
-            RichText::new("MangaDex garde un minimum de 1 600 ms. Kagane garde au moins 20 s entre les requêtes conformément au rythme de son extension.")
+            RichText::new(text("MangaDex garde un minimum de 1 600 ms. Kagane garde au moins 20 s entre les requêtes conformément au rythme de son extension.", "MangaDex waits at least 1,600 ms between requests. Kagane waits at least 20 seconds to match its extension."))
                 .small()
                 .color(ui.visuals().weak_text_color()),
         );
-        ui.label("Dossier de destination");
+        ui.label(text("Dossier de destination", "Destination folder"));
         let mut directory_sync_result = None;
         ui.horizontal_wrapped(|ui| {
             let path_edit = ui.text_edit_singleline(&mut self.download_directory);
-            let browse_clicked = ui.button("Parcourir…").clicked();
+            let browse_clicked = ui.button(text("Parcourir…", "Browse…")).clicked();
             let enter_pressed =
                 path_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let mut picked_folder = false;
             if browse_clicked {
-                let mut dialog =
-                    rfd::FileDialog::new().set_title("Choisir le dossier des mangas téléchargés");
+                let mut dialog = rfd::FileDialog::new().set_title(text(
+                    "Choisir le dossier des mangas téléchargés",
+                    "Choose a folder for manga downloads",
+                ));
                 if let Some(current) =
                     normalize_directory_input(&self.download_directory).filter(|path| path.is_dir())
                 {
@@ -1363,7 +1690,11 @@ impl App {
                     let result = self.apply_download_directory(path);
                     match &result {
                         Ok(_) => {
-                            self.status = "Dossier de téléchargement mis à jour".into();
+                            self.status = text(
+                                "Dossier de téléchargement mis à jour",
+                                "Download folder updated",
+                            )
+                            .into();
                         }
                         Err(error) => self.status = error.clone(),
                     }
@@ -1380,7 +1711,11 @@ impl App {
                 let result = self.apply_download_directory(directory);
                 match &result {
                     Ok(_) => {
-                        self.status = "Dossier de téléchargement mis à jour".into();
+                        self.status = text(
+                            "Dossier de téléchargement mis à jour",
+                            "Download folder updated",
+                        )
+                        .into();
                     }
                     Err(error) => self.status = error.clone(),
                 }
@@ -1388,9 +1723,12 @@ impl App {
             }
         });
         ui.label(
-            RichText::new("Téléchargement séquentiel pour limiter la charge du site.")
-                .small()
-                .color(ui.visuals().weak_text_color()),
+            RichText::new(text(
+                "Téléchargement séquentiel pour limiter la charge du site.",
+                "Chapters download one at a time to limit load on the source.",
+            ))
+            .small()
+            .color(ui.visuals().weak_text_color()),
         );
         #[cfg(not(test))]
         let _ = first_delay_slider_rect;
@@ -1409,8 +1747,9 @@ impl App {
             .iter()
             .filter(|chapter| !chapter.downloaded)
             .count();
-        self.status = format!(
+        self.status = localized_format!(
             "{} chapitre(s) · {} manquant(s)",
+            "{} chapter(s) · {} missing",
             self.chapters.len(),
             missing
         );
@@ -1419,28 +1758,28 @@ impl App {
     fn poll(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Message::Search(v) => {
-                    self.busy = false;
-                    self.search_in_progress = false;
-                    self.search_error = None;
-                    self.results = v;
-                    self.status = format!("{} résultat(s) trouvé(s)", self.results.len());
-                }
-                Message::Discovery(v) => {
-                    self.busy = false;
-                    let cache = DiscoveryCache {
-                        fetched_at: SystemTime::now(),
-                        series: v,
-                    };
-                    self.discovery_fetched_at = Some(cache.fetched_at);
-                    if let Err(error) = cache.save(&discovery_cache_path()) {
-                        eprintln!("Cache Découvrir : {error}");
+                Message::Search(id, result) => {
+                    if self.pending_search != Some(id) {
+                        continue;
                     }
-                    self.discoveries = cache.series;
-                    self.status = format!(
-                        "{} série(s) à découvrir sur WeebCentral",
-                        self.discoveries.len()
-                    );
+                    self.pending_search = None;
+                    match result {
+                        Ok(series) => {
+                            self.results = series;
+                            self.status = localized_format!(
+                                "{} résultat(s) trouvé(s)",
+                                "Results found: {}",
+                                self.results.len()
+                            );
+                        }
+                        Err(error) => {
+                            self.status = error.clone();
+                            self.search_error = Some(error);
+                        }
+                    }
+                }
+                Message::Discovery(source, result) => {
+                    self.discoveries[source as usize].finish(result, &source.cache_path());
                 }
                 Message::Chapters {
                     series_url,
@@ -1511,11 +1850,20 @@ impl App {
                         .is_some_and(|series| series.url == series_url)
                     {
                         self.busy = false;
-                        self.status = format!("Échec du chargement des chapitres : {error}");
+                        self.status = localized_format!(
+                            "Échec du chargement des chapitres : {error}",
+                            "Could not load chapters: {error}"
+                        );
                     } else if error.contains("429") || error.contains("Rate limit") {
                         self.status = error.clone();
                     }
-                    eprintln!("Contrôle des favoris : {error}");
+                    eprintln!(
+                        "{}",
+                        localized_format!(
+                            "Contrôle des favoris : {error}",
+                            "Could not check favorites: {error}"
+                        )
+                    );
                 }
                 Message::DownloadStarted(url) => {
                     if let Some(entry) = self.queue.iter_mut().find(|entry| entry.url == url) {
@@ -1528,7 +1876,10 @@ impl App {
                     }
                 }
                 Message::DownloadFailed(url, error) => {
-                    self.status = format!("Échec du téléchargement : {error}");
+                    self.status = localized_format!(
+                        "Échec du téléchargement : {error}",
+                        "Download failed: {error}"
+                    );
                     if let Some(entry) = self.queue.iter_mut().find(|entry| entry.url == url) {
                         entry.state = DownloadState::Failed(error);
                     }
@@ -1593,12 +1944,6 @@ impl App {
                         {
                             self.busy = false;
                         }
-                    } else {
-                        self.busy = false;
-                        if self.search_in_progress {
-                            self.search_in_progress = false;
-                            self.search_error = Some(error.clone());
-                        }
                     }
                     self.status = error;
                 }
@@ -1607,33 +1952,43 @@ impl App {
     }
     fn bookmark(&mut self, item: &Series) {
         if self.bookmarks.iter().any(|b| b.url == item.url) {
-            self.status = "Déjà dans les favoris".into();
+            self.status = text("Déjà dans les favoris", "Already in favorites").into();
             return;
         }
         let mut b = item.clone();
-        b.latest = "À vérifier".into();
+        b.latest = text("À vérifier", "Not yet checked").into();
         self.bookmarks.push(b);
         save_bookmarks(&self.bookmarks_path, &self.bookmarks);
-        self.status = "Série ajoutée aux favoris".into();
+        self.status = text("Série ajoutée aux favoris", "Series added to favorites").into();
     }
 
     fn import_hakuneko_bookmarks(&mut self) {
         let path = self.hakuneko_bookmarks_path.trim();
         if path.is_empty() {
-            self.status = "Indique le chemin du fichier hakuneko.bookmarks".into();
+            self.status = text(
+                "Indique le chemin du fichier hakuneko.bookmarks",
+                "Enter the path to the hakuneko.bookmarks file",
+            )
+            .into();
             return;
         }
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) => {
-                self.status = format!("Impossible de lire le fichier : {error}");
+                self.status = localized_format!(
+                    "Impossible de lire le fichier : {error}",
+                    "Could not read the file: {error}"
+                );
                 return;
             }
         };
         let report = match crate::bookmark_import::parse_hakuneko_bookmarks(&bytes) {
             Ok(report) => report,
             Err(error) => {
-                self.status = format!("Fichier HakuNeko invalide : {error}");
+                self.status = localized_format!(
+                    "Fichier HakuNeko invalide : {error}",
+                    "Invalid HakuNeko file: {error}"
+                );
                 return;
             }
         };
@@ -1662,7 +2017,7 @@ impl App {
             self.bookmarks.push(Series {
                 title: bookmark.title,
                 url: bookmark.url,
-                latest: "À vérifier".into(),
+                latest: text("À vérifier", "Not yet checked").into(),
                 provider: bookmark.provider,
                 cover_url: None,
                 latest_id: String::new(),
@@ -1676,12 +2031,16 @@ impl App {
             .map(|(connector, count)| format!("{count} {connector}"))
             .collect::<Vec<_>>()
             .join(", ");
-        self.status = format!(
+        self.status = localized_format!(
             "{imported} favori(s) importé(s), {duplicates} déjà présents{}",
+            "Favorites imported: {imported}. Already present: {duplicates}{}",
             if unsupported_connectors.is_empty() {
                 String::new()
             } else {
-                format!(" · ignorés : {unsupported_connectors}")
+                localized_format!(
+                    " · ignorés : {unsupported_connectors}",
+                    " · Skipped: {unsupported_connectors}"
+                )
             }
         );
     }
@@ -1695,7 +2054,13 @@ impl App {
                 self.reader = Some(state);
                 self.section = 5;
             }
-            _ => self.status = "Aucune page locale lisible dans ce chapitre".into(),
+            _ => {
+                self.status = text(
+                    "Aucune page locale lisible dans ce chapitre",
+                    "This chapter has no readable local pages",
+                )
+                .into()
+            }
         }
     }
 
@@ -1714,22 +2079,33 @@ impl App {
                             .inner_margin(16.0)
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
-                                ui.label(RichText::new("Ma bibliothèque").size(27.0).strong());
                                 ui.label(
-                                    RichText::new(format!(
+                                    RichText::new(text("Ma bibliothèque", "My library"))
+                                        .size(27.0)
+                                        .strong(),
+                                );
+                                ui.label(
+                                    RichText::new(localized_format!(
                                         "{} mangas suivis",
+                                        "Following {} manga",
                                         self.bookmarks.len()
                                     ))
                                     .color(ui.visuals().weak_text_color()),
                                 );
                                 ui.horizontal_wrapped(|ui| {
-                                    if ui.button("Ouvrir la bibliothèque").clicked() {
+                                    if ui
+                                        .button(text("Ouvrir la bibliothèque", "Open library"))
+                                        .clicked()
+                                    {
                                         self.section = 1;
                                     }
                                     if ui
                                         .add_enabled(
                                             self.scan_pending == 0 && !self.bookmarks.is_empty(),
-                                            egui::Button::new("Vérifier les nouveautés"),
+                                            egui::Button::new(text(
+                                                "Vérifier les nouveautés",
+                                                "Check for updates",
+                                            )),
                                         )
                                         .clicked()
                                     {
@@ -1739,12 +2115,15 @@ impl App {
                             });
 
                         ui.add_space(12.0);
-                        ui.heading("Nouveaux chapitres");
+                        ui.heading(text("Nouveaux chapitres", "New chapters"));
                         if self.dashboard_new_chapters.is_empty() {
                             dashboard_placeholder(
                                 ui,
-                                "Aucune nouveauté affichée",
-                                "Vérifie les mangas suivis pour actualiser cette rangée.",
+                                text("Aucune nouveauté affichée", "No updates to display"),
+                                text(
+                                    "Vérifie les mangas suivis pour actualiser cette rangée.",
+                                    "Check followed manga to update this row.",
+                                ),
                             );
                         } else {
                             let updates = self.dashboard_new_chapters.clone();
@@ -1757,7 +2136,7 @@ impl App {
                                                 ui,
                                                 &series.title,
                                                 chapter,
-                                                "Voir les chapitres",
+                                                text("Voir les chapitres", "View chapters"),
                                             )
                                             .clicked()
                                             {
@@ -1770,55 +2149,70 @@ impl App {
                                 });
                         }
 
-                        ui.add_space(12.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.heading("Découvrir");
-                            let delay = self.discovery_refresh_delay();
-                            let button = ui.add_enabled(
-                                !self.busy && delay.is_zero(),
-                                egui::Button::new("Actualiser WeebCentral"),
-                            );
-                            if button
-                                .on_disabled_hover_text(format!(
-                                    "Résultats en cache. Prochaine actualisation dans {} h.",
-                                    delay.as_secs().div_ceil(60 * 60)
-                                ))
-                                .clicked()
-                            {
-                                self.discovery_attempt = Some(Instant::now());
-                                let _ = self.scan_jobs.send(Job::Discover);
-                            }
-                        });
-                        if self.discoveries.is_empty() {
-                            dashboard_placeholder(
-                                ui,
-                                "Catalogue WeebCentral",
-                                "Actualise pour afficher une sélection de mangas.",
-                            );
-                        } else {
-                            let discoveries = self.discoveries.clone();
-                            egui::ScrollArea::horizontal()
-                                .id_salt("discover_row")
-                                .show(ui, |ui| {
-                                    dashboard_card_row(ui, |ui| {
-                                        for series in discoveries.iter().take(10) {
-                                            if dashboard_card(
-                                                ui,
-                                                &series.title,
-                                                series.provider.label(),
-                                                "Ouvrir",
-                                            )
-                                            .clicked()
-                                            {
-                                                self.section = 1;
-                                                self.select_series(series.clone());
-                                            }
-                                        }
-                                    });
-                                });
-                        }
+                        self.discovery_carousel(ui, DiscoverySource::WeebCentral);
+                        self.discovery_carousel(ui, DiscoverySource::MangaDex);
                     });
             });
+    }
+
+    fn discovery_carousel(&mut self, ui: &mut egui::Ui, source: DiscoverySource) {
+        let row = &mut self.discoveries[source as usize];
+        if row.take_initial_refresh(SystemTime::now()) {
+            self.refresh_discovery(source);
+        }
+        let row = &self.discoveries[source as usize];
+        let provider = source.provider();
+        ui.add_space(12.0);
+        let refresh_clicked = ui
+            .horizontal_wrapped(|ui| {
+                ui.heading(provider.label());
+                discovery_refresh_button(ui, row.pending).clicked()
+            })
+            .inner;
+        if let Some(error) = &row.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+
+        let mut selected = None;
+        if let Some(cache) = &row.cache {
+            egui::ScrollArea::horizontal()
+                .id_salt(("discover_row", provider.id()))
+                .show(ui, |ui| {
+                    dashboard_card_row(ui, |ui| {
+                        for series in cache.series.iter().take(DISCOVERY_CARD_LIMIT) {
+                            if dashboard_card(
+                                ui,
+                                &series.title,
+                                provider.label(),
+                                text("Ouvrir", "Open"),
+                            )
+                            .clicked()
+                            {
+                                selected = Some(series.clone());
+                            }
+                        }
+                    });
+                });
+        } else if row.error.is_none() {
+            ui.label(if row.pending {
+                text(
+                    "Chargement des mangas populaires…",
+                    "Loading popular manga…",
+                )
+            } else {
+                text(
+                    "Actualise pour afficher une sélection de mangas.",
+                    "Refresh to see a selection of manga.",
+                )
+            });
+        }
+        if refresh_clicked {
+            self.refresh_discovery(source);
+        }
+        if let Some(series) = selected {
+            self.section = 1;
+            self.select_series(series);
+        }
     }
 
     fn reader_view(&mut self, ctx: &egui::Context) {
@@ -1826,7 +2220,7 @@ impl App {
             .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(16.0))
             .show(ctx, |ui| {
                 let Some(reader) = self.reader.as_mut() else {
-                    ui.label("Aucun chapitre ouvert.");
+                    ui.label(text("Aucun chapitre ouvert.", "No chapter open."));
                     return;
                 };
                 if !ctx.wants_keyboard_input() {
@@ -1837,7 +2231,10 @@ impl App {
                     }
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("Retour bibliothèque").clicked() {
+                    if ui
+                        .button(text("Retour bibliothèque", "Back to library"))
+                        .clicked()
+                    {
                         self.section = 1;
                     }
                     ui.label(
@@ -1850,17 +2247,17 @@ impl App {
                         .strong(),
                     );
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Page suivante").clicked() {
+                        if ui.button(text("Page suivante", "Next page")).clicked() {
                             reader.next_page();
                         }
-                        if ui.button("Précédente").clicked() {
+                        if ui.button(text("Précédente", "Previous page")).clicked() {
                             reader.previous_page();
                         }
                         ui.separator();
                         for (mode, label) in [
-                            (FitMode::Original, "Originale"),
-                            (FitMode::Width, "Largeur"),
-                            (FitMode::Contain, "Ajuster"),
+                            (FitMode::Original, text("Originale", "Original")),
+                            (FitMode::Width, text("Largeur", "Fit width")),
+                            (FitMode::Contain, text("Ajuster", "Fit page")),
                         ] {
                             ui.selectable_value(&mut reader.fit_mode, mode, label);
                         }
@@ -1884,7 +2281,10 @@ impl App {
                         reader.current_image_uri().map(egui::Image::from_uri)
                     }
                     Err(error) => {
-                        ui.label(format!("Impossible d’ouvrir cette page : {error}"));
+                        ui.label(localized_format!(
+                            "Impossible d’ouvrir cette page : {error}",
+                            "Could not open this page: {error}"
+                        ));
                         None
                     }
                 };
@@ -1955,7 +2355,7 @@ fn missing_new_chapters<'a>(
 
 fn missing_chapter_summary(missing: &[&Chapter]) -> String {
     match missing {
-        [] => "Aucun nouveau chapitre".into(),
+        [] => text("Aucun nouveau chapitre", "No new chapters").into(),
         [chapter] => chapter.title.clone(),
         _ => format!(
             "{}-{}",
@@ -2101,7 +2501,7 @@ fn collect_local_chapters_cached(
                     let series = if segments.len() >= 2 {
                         segments[0].clone()
                     } else {
-                        "Téléchargements".to_owned()
+                        text("Téléchargements", "Downloads").to_owned()
                     };
                     let chapter = segments.last().cloned().unwrap_or_default();
                     chapters.push((id, series, chapter, directory.to_path_buf(), count));
@@ -2155,7 +2555,7 @@ fn collect_local_chapters_cached(
                     let series = if segments.len() >= 2 {
                         segments[0].clone()
                     } else {
-                        "Téléchargements".to_owned()
+                        text("Téléchargements", "Downloads").to_owned()
                     };
                     let chapter = segments.last().cloned().unwrap_or_default();
                     chapters.push((
@@ -2197,17 +2597,59 @@ fn dashboard_card_row<R>(
     ui.horizontal_top(add_contents)
 }
 
+fn discovery_refresh_button(ui: &mut egui::Ui, pending: bool) -> egui::Response {
+    let response = ui.add_enabled(!pending, egui::Button::new("").min_size(Vec2::splat(27.0)));
+    let label = if pending {
+        text("Actualisation…", "Refreshing…")
+    } else {
+        text("Actualiser", "Refresh")
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, !pending, label));
+    if ui.is_rect_visible(response.rect) {
+        let rotation = if pending {
+            ui.ctx().request_repaint();
+            ui.input(|input| (input.time % 0.9) as f32 / 0.9) * std::f32::consts::TAU
+        } else {
+            0.0
+        };
+        let center = response.rect.center();
+        let end_angle = rotation + 5.0;
+        let points = (0..=16)
+            .map(|step| {
+                let angle = rotation + step as f32 * 5.0 / 16.0;
+                center + Vec2::angled(angle) * 6.0
+            })
+            .collect();
+        let tip = center + Vec2::angled(end_angle) * 6.0;
+        let tail = tip - Vec2::angled(end_angle + std::f32::consts::FRAC_PI_2) * 3.5;
+        let wing = Vec2::angled(end_angle) * 2.5;
+        let stroke = Stroke::new(1.5_f32, ui.style().interact(&response).fg_stroke.color);
+        ui.painter().add(egui::Shape::line(points, stroke));
+        ui.painter().line_segment([tail + wing, tip], stroke);
+        ui.painter().line_segment([tail - wing, tip], stroke);
+    }
+    if pending {
+        response.on_disabled_hover_text(label)
+    } else {
+        response.on_hover_text(label)
+    }
+}
+
 fn search_input(ui: &mut egui::Ui, query: &mut String) -> egui::Response {
     ui.add_enabled_ui(true, |ui| {
         ui.add(
             egui::TextEdit::singleline(query)
-                .hint_text("Rechercher un manga…")
+                .id_salt("connector-query")
+                .hint_text(text("Rechercher un manga…", "Search for manga…"))
                 .desired_width(f32::INFINITY)
                 .margin(Vec2::new(10.0, 8.0)),
         )
     })
     .inner
-    .on_hover_text("Saisis un titre, puis appuie sur Entrée pour rechercher")
+    .on_hover_text(text(
+        "Saisis un titre, puis appuie sur Entrée pour rechercher",
+        "Enter a title, then press Enter to search",
+    ))
 }
 
 fn search_submitted_by_keyboard(input: &egui::Response) -> bool {
@@ -2304,6 +2746,64 @@ struct DiscoveryCache {
     series: Vec<Series>,
 }
 
+#[derive(Default)]
+struct DiscoveryRow {
+    cache: Option<DiscoveryCache>,
+    pending: bool,
+    checked_on_open: bool,
+    error: Option<String>,
+}
+
+impl DiscoveryRow {
+    fn load(path: &Path) -> Self {
+        let cache = std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<DiscoveryCache>(&bytes).ok())
+            .filter(|cache| !cache.series.is_empty());
+        Self {
+            cache,
+            ..Self::default()
+        }
+    }
+
+    fn take_initial_refresh(&mut self, now: SystemTime) -> bool {
+        if self.checked_on_open {
+            return false;
+        }
+        self.checked_on_open = true;
+        let fetched_at = self.cache.as_ref().map(|cache| cache.fetched_at);
+        remaining_discovery_cache_ttl(fetched_at, now).is_zero()
+    }
+
+    fn finish(&mut self, result: Result<Vec<Series>, String>, path: &Path) {
+        self.pending = false;
+        self.error = match result {
+            Ok(series) if !series.is_empty() => {
+                let cache = DiscoveryCache {
+                    fetched_at: SystemTime::now(),
+                    series,
+                };
+                let error = cache.save(path).err().map(|error| {
+                    localized_format!(
+                        "Impossible d’enregistrer le catalogue : {error}",
+                        "Could not save the catalog: {error}"
+                    )
+                });
+                self.cache = Some(cache);
+                error
+            }
+            Ok(_) => Some(
+                text(
+                    "Le connecteur n’a renvoyé aucun manga",
+                    "The connector returned no manga",
+                )
+                .into(),
+            ),
+            Err(error) => Some(error),
+        };
+    }
+}
+
 impl DiscoveryCache {
     fn save(&self, path: &Path) -> anyhow::Result<()> {
         write_cache_json(path, self)
@@ -2379,10 +2879,6 @@ fn save_last_scan(path: &Path, checked_at: Option<SystemTime>) -> anyhow::Result
     write_cache_json(path, &checked_at)
 }
 
-fn discovery_cache_path() -> PathBuf {
-    data_path().with_file_name("discovery.json")
-}
-
 fn progress_path() -> PathBuf {
     dirs_next::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)
@@ -2394,21 +2890,37 @@ fn pack_color(value: Color32) -> u32 {
 }
 
 fn is_error_status(status: &str) -> bool {
-    status.starts_with("Impossible")
-        || status.starts_with("Indique")
-        || status.starts_with("Le chemin")
-        || status.starts_with("Dossier de téléchargement indisponible")
-        || status.starts_with("Échec")
-        || status.starts_with("L’emplacement")
-        || status.starts_with("Choisis")
-        || status.starts_with("Fichier HakuNeko invalide")
-        || status.starts_with("Le connecteur")
-        || status.starts_with("Aucune page locale")
-        || status.starts_with("Rate limit")
-        || status.starts_with("Erreur HTTP")
-        || status.starts_with("Délai d’attente")
-        || status.starts_with("Import du thème")
-        || status.starts_with("Export du thème")
+    [
+        "Impossible",
+        "Could not",
+        "Indique",
+        "Enter ",
+        "Le chemin",
+        "The selected path",
+        "Dossier de téléchargement indisponible",
+        "Download directory unavailable",
+        "Échec",
+        "Download failed",
+        "L’emplacement",
+        "The bookmarks location",
+        "Choisis",
+        "Choose ",
+        "Fichier HakuNeko invalide",
+        "Invalid HakuNeko file",
+        "Le connecteur",
+        "The connector",
+        "Aucune page locale",
+        "This chapter has no readable local pages",
+        "Rate limit",
+        "Erreur HTTP",
+        "HTTP error",
+        "Délai d’attente",
+        "The network request timed out",
+        "Import du thème",
+        "Export du thème",
+    ]
+    .iter()
+    .any(|prefix| status.starts_with(prefix))
 }
 
 impl eframe::App for App {
@@ -2420,13 +2932,17 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        set_language(*self.language.lock().unwrap());
         self.poll();
         if let Some(deadline) = self.theme_save_deadline {
             let now = Instant::now();
             if now >= deadline {
                 self.theme_save_deadline = None;
                 if let Err(error) = self.theme_config.save() {
-                    self.status = format!("Impossible d’enregistrer le thème : {error}");
+                    self.status = localized_format!(
+                        "Impossible d’enregistrer le thème : {error}",
+                        "Could not save the theme: {error}"
+                    );
                 }
             } else {
                 ctx.request_repaint_after(deadline.saturating_duration_since(now));
@@ -2475,18 +2991,25 @@ impl eframe::App for App {
                                     .format("%d/%m/%Y %H:%M")
                                     .to_string()
                             })
-                            .unwrap_or_else(|| "Jamais".into());
+                            .unwrap_or_else(|| text("Jamais", "Never").into());
                         ui.label(
                             RichText::new(last_check)
                                 .small()
                                 .color(ui.visuals().weak_text_color()),
                         )
-                        .on_hover_text("Date du dernier contrôle terminé");
+                        .on_hover_text(text(
+                            "Date du dernier contrôle terminé",
+                            "Date of the last completed check",
+                        ));
                         let check_label = if self.scan_pending == 0 {
-                            "Vérifier".to_string()
+                            text("Vérifier", "Check").to_string()
                         } else {
                             let checked = self.scan_total.saturating_sub(self.scan_pending);
-                            format!("Vérification… {checked}/{}", self.scan_total)
+                            localized_format!(
+                                "Vérification… {checked}/{}",
+                                "Checking… {checked}/{}",
+                                self.scan_total
+                            )
                         };
                         if ui
                             .add_enabled(
@@ -2502,9 +3025,12 @@ impl eframe::App for App {
                                 self.verified_this_session
                                     && self.scan_pending == 0
                                     && !self.new_chapters.is_empty(),
-                                egui::Button::new("Tout télécharger"),
+                                egui::Button::new(text("Tout télécharger", "Download all")),
                             )
-                            .on_hover_text("Télécharger tous les nouveaux chapitres détectés")
+                            .on_hover_text(text(
+                                "Télécharger tous les nouveaux chapitres détectés",
+                                "Download all newly detected chapters",
+                            ))
                             .clicked()
                         {
                             self.download_all_new_chapters();
@@ -2517,7 +3043,7 @@ impl eframe::App for App {
         }
         if self.notifications_open {
             let mut open = true;
-            egui::Window::new("Nouveaux chapitres")
+            egui::Window::new(text("Nouveaux chapitres", "New chapters"))
                 .anchor(
                     egui::Align2::RIGHT_TOP,
                     [-65.0, header.response.rect.bottom() + 6.0],
@@ -2526,16 +3052,24 @@ impl eframe::App for App {
                 .open(&mut open)
                 .show(ctx, |ui| {
                     if self.scan_pending > 0 {
-                        ui.label(format!("{} manga(s) à vérifier", self.scan_pending));
+                        ui.label(localized_format!(
+                            "{} manga(s) à vérifier",
+                            "Manga left to check: {}",
+                            self.scan_pending
+                        ));
                     }
                     if self.scan_errors > 0 {
-                        ui.label(format!(
+                        ui.label(localized_format!(
                             "{} source(s) ou série(s) inaccessible(s)",
+                            "Unavailable sources or series: {}",
                             self.scan_errors
                         ));
                     }
                     if self.new_chapters.is_empty() && self.scan_pending == 0 {
-                        ui.label("Aucune nouveauté manquante détectée.");
+                        ui.label(text(
+                            "Aucune nouveauté manquante détectée.",
+                            "No new missing chapters found.",
+                        ));
                     }
                     egui::ScrollArea::vertical()
                         .max_height(280.0)
@@ -2571,17 +3105,24 @@ impl eframe::App for App {
                         ui.set_min_height(drawer_height);
                         ui.set_max_height(drawer_height);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Téléchargements").size(16.0).strong());
+                            ui.label(
+                                RichText::new(text("Téléchargements", "Downloads"))
+                                    .size(16.0)
+                                    .strong(),
+                            );
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                 close_queue = ui.button("X").clicked();
                                 clear_queue = ui
-                                    .add_enabled(!self.queue.is_empty(), egui::Button::new("Vider"))
+                                    .add_enabled(
+                                        !self.queue.is_empty(),
+                                        egui::Button::new(text("Vider", "Clear")),
+                                    )
                                     .clicked();
                             });
                         });
                         ui.separator();
                         if self.queue.is_empty() {
-                            ui.label("La file est vide.");
+                            ui.label(text("La file est vide.", "The queue is empty."));
                         }
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             for entry in self.queue.iter().rev() {
@@ -2590,12 +3131,12 @@ impl eframe::App for App {
                                     ui.label(RichText::new(&entry.title).strong());
                                     match &entry.state {
                                         DownloadState::Queued => {
-                                            ui.label("En attente");
+                                            ui.label(text("En attente", "Queued"));
                                         }
                                         DownloadState::Running => {
                                             if let Some((completed, total)) = entry.pages {
                                                 let label = if completed == total {
-                                                    "Finalisation…".to_owned()
+                                                    text("Finalisation…", "Finishing…").to_owned()
                                                 } else {
                                                     format!("{completed} / {total} pages")
                                                 };
@@ -2608,17 +3149,23 @@ impl eframe::App for App {
                                             } else {
                                                 ui.horizontal(|ui| {
                                                     ui.spinner();
-                                                    ui.label("Chargement des pages…");
+                                                    ui.label(text(
+                                                        "Chargement des pages…",
+                                                        "Loading pages…",
+                                                    ));
                                                 });
                                             }
                                         }
                                         DownloadState::Complete(_) => {
-                                            ui.label("Terminé");
+                                            ui.label(text("Terminé", "Complete"));
                                         }
                                         DownloadState::Failed(error) => {
                                             ui.colored_label(
                                                 ui.visuals().error_fg_color,
-                                                format!("Échec : {error}"),
+                                                localized_format!(
+                                                    "Échec : {error}",
+                                                    "Failed: {error}"
+                                                ),
                                             );
                                         }
                                     }
@@ -2665,8 +3212,9 @@ impl eframe::App for App {
                                 let mins = remaining / 60;
                                 let secs = remaining % 60;
                                 ui.label(
-                                    RichText::new(format!(
-                                        "Prochaine vérification : {mins:02}:{secs:02}"
+                                    RichText::new(localized_format!(
+                                        "Prochaine vérification : {mins:02}:{secs:02}",
+                                        "Next check: {mins:02}:{secs:02}"
                                     ))
                                     .small()
                                     .color(ui.visuals().weak_text_color()),
@@ -2674,9 +3222,12 @@ impl eframe::App for App {
                             }
                             if let Some(path) = self.downloads.first() {
                                 ui.label(
-                                    RichText::new(format!("Dernier téléchargement · {path}"))
-                                        .small()
-                                        .color(Color32::from_rgb(113, 211, 167)),
+                                    RichText::new(localized_format!(
+                                        "Dernier téléchargement · {path}",
+                                        "Last download · {path}"
+                                    ))
+                                    .small()
+                                    .color(Color32::from_rgb(113, 211, 167)),
                                 );
                             }
                         });
@@ -2698,21 +3249,21 @@ impl eframe::App for App {
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.set_max_width(panel_width);
-                            ui.label(RichText::new("Thèmes").size(24.0).strong());
+                            ui.label(RichText::new(text("Thèmes", "Themes")).size(24.0).strong());
                             ui.label(
-                                RichText::new("Choisis une palette. Elle s’applique et s’enregistre immédiatement.")
+                                RichText::new(text("Choisis une palette. Elle s’applique et s’enregistre immédiatement.", "Choose a palette to apply and save it immediately."))
                                     .small()
                                     .color(ui.visuals().weak_text_color()),
                             );
                             ui.add_space(8.0);
                             ui.horizontal_wrapped(|ui| {
-                                if ui.button("Importer un thème…").clicked() {
+                                if ui.button(text("Importer un thème…", "Import theme…")).clicked() {
                                     if let Some(path) = rfd::FileDialog::new()
-                                        .add_filter("Thème JSON", &["json"])
+                                        .add_filter(text("Thème JSON", "Theme JSON"), &["json"])
                                         .pick_file()
                                     {
                                         match std::fs::read(&path)
-                                            .map_err(|e| format!("Lecture impossible : {e}"))
+                                            .map_err(|e| localized_format!("Lecture impossible : {e}", "Could not read the file: {e}"))
                                             .and_then(|bytes| crate::theme::parse_theme_json(&bytes))
                                         {
                                             Ok(colors) => {
@@ -2722,22 +3273,22 @@ impl eframe::App for App {
                                                 self.theme_json_input = serde_json::to_string_pretty(&self.theme_config.colors()).unwrap_or_default();
                                                 match self.theme_config.save() {
                                                     Ok(()) => {
-                                                        self.status = "Thème personnalisé importé et appliqué".into();
+                                                        self.status = text("Thème personnalisé importé et appliqué", "Custom theme imported and applied").into();
                                                     }
                                                     Err(error) => {
-                                                        self.status = format!("Impossible d’enregistrer le thème : {error}");
+                                                        self.status = localized_format!("Impossible d’enregistrer le thème : {error}", "Could not save the theme: {error}");
                                                     }
                                                 }
                                             }
                                             Err(error) => {
-                                                self.status = format!("Import du thème impossible : {error}");
+                                                self.status = localized_format!("Import du thème impossible : {error}", "Could not import the theme: {error}");
                                             }
                                         }
                                     }
                                 }
-                                if ui.button("Exporter le thème…").clicked() {
+                                if ui.button(text("Exporter le thème…", "Export theme…")).clicked() {
                                     if let Some(path) = rfd::FileDialog::new()
-                                        .add_filter("Thème JSON", &["json"])
+                                        .add_filter(text("Thème JSON", "Theme JSON"), &["json"])
                                         .set_file_name("rustyneko-theme.json")
                                         .save_file()
                                     {
@@ -2747,10 +3298,10 @@ impl eframe::App for App {
                                         };
                                         match export.save_to(&path) {
                                             Ok(()) => {
-                                                self.status = format!("Thème exporté vers {}", path.display());
+                                                self.status = localized_format!("Thème exporté vers {}", "Theme exported to {}", path.display());
                                             }
                                             Err(error) => {
-                                                self.status = format!("Export du thème impossible : {error}");
+                                                self.status = localized_format!("Export du thème impossible : {error}", "Could not export the theme: {error}");
                                             }
                                         }
                                     }
@@ -2874,8 +3425,7 @@ impl eframe::App for App {
                                             self.theme_config.apply(ctx);
                                             self.theme_json_input = serde_json::to_string_pretty(&self.theme_config.colors()).unwrap_or_default();
                                             if let Err(error) = self.theme_config.save() {
-                                                self.status = format!(
-                                                    "Impossible d’enregistrer le thème : {error}"
+                                                self.status = localized_format!("Impossible d’enregistrer le thème : {error}", "Could not save the theme: {error}"
                                                 );
                                             }
                                         }
@@ -2891,9 +3441,9 @@ impl eframe::App for App {
                                 .inner_margin(12.0)
                                 .show(ui, |ui| {
                                     ui.set_min_width((available - 26.0).max(160.0));
-                                    ui.label(RichText::new("Code thème personnalisé (JSON)").strong());
+                                    ui.label(RichText::new(text("Code thème personnalisé (JSON)", "Custom theme code (JSON)")).strong());
                                     ui.label(
-                                        RichText::new("Colle ici du JSON de thème puis clique sur Appliquer le code.")
+                                        RichText::new(text("Colle ici du JSON de thème puis clique sur Appliquer le code.", "Paste your theme JSON here and click Apply code."))
                                             .small()
                                             .color(ui.visuals().weak_text_color()),
                                     );
@@ -2905,7 +3455,7 @@ impl eframe::App for App {
                                             .desired_width((available - 30.0).max(160.0)),
                                     );
                                     ui.add_space(6.0);
-                                    if ui.button("Appliquer le code").clicked() {
+                                    if ui.button(text("Appliquer le code", "Apply code")).clicked() {
                                         match crate::theme::parse_theme_json(
                                             self.theme_json_input.as_bytes(),
                                         ) {
@@ -2916,15 +3466,15 @@ impl eframe::App for App {
                                                 self.theme_json_input = serde_json::to_string_pretty(&self.theme_config.colors()).unwrap_or_default();
                                                 match self.theme_config.save() {
                                                     Ok(()) => {
-                                                        self.status = "Code thème personnalisé appliqué et enregistré".into();
+                                                        self.status = text("Code thème personnalisé appliqué et enregistré", "Custom theme code applied and saved").into();
                                                     }
                                                     Err(error) => {
-                                                        self.status = format!("Impossible d’enregistrer le thème : {error}");
+                                                        self.status = localized_format!("Impossible d’enregistrer le thème : {error}", "Could not save the theme: {error}");
                                                     }
                                                 }
                                             }
                                             Err(error) => {
-                                                self.status = format!("Import du thème impossible : {error}");
+                                                self.status = localized_format!("Import du thème impossible : {error}", "Could not import the theme: {error}");
                                             }
                                         }
                                     }
@@ -2937,9 +3487,9 @@ impl eframe::App for App {
                                     .rounding(10.0)
                                     .inner_margin(12.0)
                                     .show(ui, |ui| {
-                                        ui.label(RichText::new("Palette personnalisée").strong());
+                                        ui.label(RichText::new(text("Palette personnalisée", "Custom palette")).strong());
                                         ui.label(
-                                            RichText::new("Chaque couleur est modifiable ; les changements sont enregistrés automatiquement.")
+                                            RichText::new(text("Chaque couleur est modifiable ; les changements sont enregistrés automatiquement.", "Edit any color. Changes save automatically."))
                                                 .small()
                                                 .color(ui.visuals().weak_text_color()),
                                         );
@@ -2957,15 +3507,15 @@ impl eframe::App for App {
                                             original.success,
                                         ];
                                         let labels = [
-                                            "Fond",
+                                            text("Fond", "Background"),
                                             "Surface",
-                                            "Surface secondaire",
-                                            "Bordure",
-                                            "Texte",
-                                            "Texte atténué",
+                                            text("Surface secondaire", "Secondary surface"),
+                                            text("Bordure", "Border"),
+                                            text("Texte", "Text"),
+                                            text("Texte atténué", "Muted text"),
                                             "Accent",
-                                            "Accent survolé",
-                                            "Succès",
+                                            text("Accent survolé", "Hover accent"),
+                                            text("Succès", "Success"),
                                         ];
                                         egui::Grid::new("custom-theme-colors")
                                             .num_columns(3)
@@ -2985,14 +3535,13 @@ impl eframe::App for App {
                                                 }
                                             });
 
-                                        if ui.button("Réinitialiser la palette").clicked() {
+                                        if ui.button(text("Réinitialiser la palette", "Reset palette")).clicked() {
                                             self.theme_config.custom = ThemeColors::midnight();
                                             self.theme_config.apply(ctx);
                                             self.theme_json_input = serde_json::to_string_pretty(&self.theme_config.colors()).unwrap_or_default();
                                             self.theme_save_deadline = None;
                                             if let Err(error) = self.theme_config.save() {
-                                                self.status = format!(
-                                                    "Impossible d’enregistrer le thème : {error}"
+                                                self.status = localized_format!("Impossible d’enregistrer le thème : {error}", "Could not save the theme: {error}"
                                                 );
                                             }
                                         } else if values
@@ -3037,7 +3586,7 @@ impl eframe::App for App {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.label(RichText::new("Préférences").size(24.0).strong());
+                            ui.label(RichText::new(text("Préférences", "Settings")).size(24.0).strong());
                             ui.label(
                                 RichText::new(app_version_label())
                                     .small()
@@ -3049,17 +3598,19 @@ impl eframe::App for App {
                                 .rounding(12.0)
                                 .inner_margin(18.0)
                                 .show(ui, |ui| {
+                                    self.language_setting(ui);
+                                    ui.separator();
                                     let directory_sync_result =
                                         self.download_settings_ui(ui).directory_sync;
                                     ui.add_space(12.0);
                                     ui.separator();
-                                    ui.label("Fichier de favoris");
+                                    ui.label(text("Fichier de favoris", "Bookmarks file"));
                                     ui.horizontal_wrapped(|ui| {
                                         ui.text_edit_singleline(&mut self.bookmarks_file);
-                                        if ui.button("Choisir l’emplacement…").clicked() {
+                                        if ui.button(text("Choisir l’emplacement…", "Choose location…")).clicked() {
                                             let mut dialog = rfd::FileDialog::new()
-                                                .set_title("Choisir le fichier de favoris RustyNeko")
-                                                .add_filter("Favoris JSON", &["json"])
+                                                .set_title(text("Choisir le fichier de favoris RustyNeko", "Choose the RustyNeko bookmarks file"))
+                                                .add_filter(text("Favoris JSON", "Bookmarks JSON"), &["json"])
                                                 .set_file_name("bookmarks.json");
                                             let current = PathBuf::from(&self.bookmarks_file);
                                             if let Some(parent) = current.parent().filter(|p| p.is_dir()) {
@@ -3071,24 +3622,24 @@ impl eframe::App for App {
                                         }
                                     });
                                     ui.label(
-                                        RichText::new("Au changement d’emplacement, les favoris actuels sont fusionnés avec le fichier choisi.")
+                                        RichText::new(text("Au changement d’emplacement, les favoris actuels sont fusionnés avec le fichier choisi.", "Changing the location merges your current bookmarks into the selected file."))
                                             .small()
                                             .color(ui.visuals().weak_text_color()),
                                     );
                                     ui.add_space(12.0);
                                     ui.separator();
                                     ui.label(
-                                        RichText::new("Favoris HakuNeko")
+                                        RichText::new(text("Favoris HakuNeko", "HakuNeko bookmarks"))
                                             .strong()
                                             .size(17.0),
                                     );
-                                    ui.label("Chemin vers le fichier JSON hakuneko.bookmarks");
+                                    ui.label(text("Chemin vers le fichier JSON hakuneko.bookmarks", "Path to the hakuneko.bookmarks JSON file"));
                                     ui.horizontal_wrapped(|ui| {
                                         ui.text_edit_singleline(&mut self.hakuneko_bookmarks_path);
-                                        if ui.button("Choisir un fichier…").clicked() {
+                                        if ui.button(text("Choisir un fichier…", "Choose file…")).clicked() {
                                             if let Some(path) = rfd::FileDialog::new()
                                                 .add_filter(
-                                                    "Favoris HakuNeko",
+                                                    text("Favoris HakuNeko", "HakuNeko bookmarks"),
                                                     &["bookmarks", "json"],
                                                 )
                                                 .pick_file()
@@ -3098,30 +3649,30 @@ impl eframe::App for App {
                                             }
                                         }
                                     });
-                                    if ui.button("Importer les favoris compatibles").clicked() {
+                                    if ui.button(text("Importer les favoris compatibles", "Import supported bookmarks")).clicked() {
                                         self.import_hakuneko_bookmarks();
                                     }
                                     ui.label(
-                                        RichText::new("Seuls les connecteurs déjà pris en charge sont importés. Les autres favoris sont comptés comme ignorés; le fichier d’origine n’est pas modifié.")
+                                        RichText::new(text("Seuls les connecteurs déjà pris en charge sont importés. Les autres favoris sont comptés comme ignorés; le fichier d’origine n’est pas modifié.", "Bookmarks from supported connectors are imported. Other bookmarks are counted as skipped. The source file is preserved."))
                                             .small()
                                             .color(ui.visuals().weak_text_color()),
                                     );
                                     ui.add_space(12.0);
                                     ui.separator();
                                     ui.label(
-                                        RichText::new("Règles et paramètres JSON")
+                                        RichText::new(text("Règles et paramètres JSON", "Rules and settings JSON"))
                                             .strong()
                                             .size(17.0),
                                     );
                                     ui.label(
-                                        RichText::new("Importe ou exporte les réglages (délais, CBZ, dossier global et dossiers personnalisés par manga).")
+                                        RichText::new(text("Importe ou exporte les réglages (délais, CBZ, dossier global et dossiers personnalisés par manga).", "Import or export settings for request delays, CBZ and global or per-manga download folders."))
                                             .small()
                                             .color(ui.visuals().weak_text_color()),
                                     );
                                     ui.horizontal_wrapped(|ui| {
-                                        if ui.button("Importer règles / paramètres…").clicked() {
+                                        if ui.button(text("Importer règles / paramètres…", "Import rules and settings…")).clicked() {
                                             if let Some(path) = rfd::FileDialog::new()
-                                                .add_filter("Paramètres JSON", &["json"])
+                                                .add_filter(text("Paramètres JSON", "Settings JSON"), &["json"])
                                                 .pick_file()
                                             {
                                                 if let Err(error) = self.import_preferences_file(&path) {
@@ -3129,16 +3680,15 @@ impl eframe::App for App {
                                                 }
                                             }
                                         }
-                                        if ui.button("Exporter les paramètres…").clicked() {
+                                        if ui.button(text("Exporter les paramètres…", "Export settings…")).clicked() {
                                             if let Some(path) = rfd::FileDialog::new()
-                                                .add_filter("Paramètres JSON", &["json"])
+                                                .add_filter(text("Paramètres JSON", "Settings JSON"), &["json"])
                                                 .set_file_name("rustyneko-preferences.json")
                                                 .save_file()
                                             {
                                                 match self.export_preferences_file(&path) {
                                                     Ok(()) => {
-                                                        self.status = format!(
-                                                            "Paramètres exportés vers {}",
+                                                        self.status = localized_format!("Paramètres exportés vers {}", "Settings exported to {}",
                                                             path.display()
                                                         );
                                                     }
@@ -3152,7 +3702,7 @@ impl eframe::App for App {
                                     ui.add_space(12.0);
                                     ui.separator();
                                     ui.label(
-                                        RichText::new("Vérification automatique et notifications")
+                                        RichText::new(text("Vérification automatique et notifications", "Automatic checks and notifications"))
                                             .strong()
                                             .size(17.0),
                                     );
@@ -3160,7 +3710,7 @@ impl eframe::App for App {
                                     if ui
                                         .checkbox(
                                             &mut self.auto_scan_enabled,
-                                            "Activer la vérification automatique au démarrage",
+                                            text("Activer la vérification automatique au démarrage", "Enable automatic checks"),
                                         )
                                         .changed()
                                     {
@@ -3168,7 +3718,7 @@ impl eframe::App for App {
                                     }
                                     ui.add_enabled_ui(self.auto_scan_enabled, |ui| {
                                         ui.horizontal(|ui| {
-                                            ui.label("Intervalle (minutes)");
+                                            ui.label(text("Intervalle (minutes)", "Interval (minutes)"));
                                             if ui
                                                 .add(
                                                     egui::DragValue::new(
@@ -3197,7 +3747,7 @@ impl eframe::App for App {
                                     if ui
                                         .checkbox(
                                             &mut self.desktop_notifications,
-                                            "Notifier sur Windows lors de nouveaux chapitres",
+                                            text("Notifier sur Windows lors de nouveaux chapitres", "Send Windows notifications for new chapters"),
                                         )
                                         .changed()
                                     {
@@ -3206,9 +3756,9 @@ impl eframe::App for App {
                                         }
                                     }
                                     ui.add_space(12.0);
-                                    ui.label(RichText::new("Apparence").strong().size(17.0));
+                                    ui.label(RichText::new(text("Apparence", "Appearance")).strong().size(17.0));
                                     ui.horizontal_wrapped(|ui| {
-                                        egui::ComboBox::from_label("Thème")
+                                        egui::ComboBox::from_label(text("Thème", "Theme"))
                                             .selected_text(self.theme_config.choice.label())
                                             .show_ui(ui, |ui| {
                                                 for choice in ThemeChoice::ALL {
@@ -3222,14 +3772,13 @@ impl eframe::App for App {
                                                     }
                                                 }
                                             });
-                                        if ui.button("Gérer les thèmes").clicked() {
+                                        if ui.button(text("Gérer les thèmes", "Manage themes")).clicked() {
                                             self.section = 6;
                                         }
                                     });
-                                    if ui.button("Enregistrer").clicked() {
+                                    if ui.button(text("Enregistrer", "Save")).clicked() {
                                         if let Err(error) = self.theme_config.save() {
-                                            self.status = format!(
-                                                "Impossible d’enregistrer le thème : {error}"
+                                            self.status = localized_format!("Impossible d’enregistrer le thème : {error}", "Could not save the theme: {error}"
                                             );
                                         } else {
                                             self.theme_save_deadline = None;
@@ -3260,7 +3809,7 @@ impl eframe::App for App {
                                                                 Ok(()) => {
                                                                     *self.delay.lock().unwrap() = self.request_delays;
                                                                     self.cbz.store(self.export_cbz, Ordering::Relaxed);
-                                                                    self.status = "Préférences enregistrées".into();
+                                                                    self.status = text("Préférences enregistrées", "Settings saved").into();
                                                                     if changed_folder && self.chapters.is_empty() {
                                                                         if let Some(series) = self.selected.clone() {
                                                                             self.select_series(series);
@@ -3293,116 +3842,12 @@ impl eframe::App for App {
                         .inner_margin(13.0),
                 )
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Liste des mangas").size(19.0).strong());
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .selectable_label(
-                                    self.section == 2,
-                                    format!("Favoris {}", self.bookmarks.len()),
-                                )
-                                .clicked()
-                            {
-                                self.section = 2;
-                            }
-                            if ui
-                                .selectable_label(
-                                    self.section == 3,
-                                    format!("Résultats {}", self.results.len()),
-                                )
-                                .clicked()
-                            {
-                                self.section = 3;
-                            }
-                        });
-                    });
-                    ui.add_space(8.0);
-                    if self.section == 3 {
-                        ui.horizontal(|ui| {
-                            ui.label("Source");
-                            egui::ComboBox::from_id_salt("manga-search-provider")
-                                .selected_text(self.search_provider.label())
-                                .show_ui(ui, |ui| {
-                                    for provider in [
-                                        Provider::WeebCentral,
-                                        Provider::MangaDex,
-                                        Provider::MangaPill,
-                                        Provider::Kagane,
-                                        Provider::MangaDot,
-                                    ] {
-                                        if ui
-                                            .selectable_value(
-                                                &mut self.search_provider,
-                                                provider,
-                                                provider.label(),
-                                            )
-                                            .changed()
-                                        {
-                                            self.results.clear();
-                                        }
-                                    }
-                                });
-                        });
-                        let search_input = search_input(ui, &mut self.query);
-                        let submit_with_enter = search_submitted_by_keyboard(&search_input);
-                        let submit_with_button = ui
-                            .add_enabled(
-                                !self.busy && !self.query.trim().is_empty(),
-                                egui::Button::new(format!(
-                                    "Rechercher sur {}",
-                                    self.search_provider.label()
-                                ))
-                                .min_size(Vec2::new(ui.available_width(), 32.0)),
-                            )
-                            .on_hover_text(format!(
-                                "Rechercher sur {}",
-                                self.search_provider.label()
-                            ))
-                            .clicked();
-                        if submit_with_button || submit_with_enter {
-                            self.submit_search();
-                        }
-                    } else {
-                        ui.horizontal(|ui| {
-                            ui.label("Source");
-                            let selected_label = self
-                                .bookmark_source_filter
-                                .map(|p| p.label())
-                                .unwrap_or("Toutes");
-                            egui::ComboBox::from_id_salt("bookmark-source-filter")
-                                .selected_text(selected_label)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut self.bookmark_source_filter,
-                                        None,
-                                        "Toutes",
-                                    );
-                                    for provider in [
-                                        Provider::WeebCentral,
-                                        Provider::MangaDex,
-                                        Provider::MangaPill,
-                                        Provider::Kagane,
-                                        Provider::MangaDot,
-                                    ] {
-                                        ui.selectable_value(
-                                            &mut self.bookmark_source_filter,
-                                            Some(provider),
-                                            provider.label(),
-                                        );
-                                    }
-                                });
-                        });
-                        ui.add_sized(
-                            [ui.available_width(), 30.0],
-                            egui::TextEdit::singleline(&mut self.bookmark_filter)
-                                .hint_text("Filtrer les favoris…"),
-                        );
-                    }
+                    self.search_controls(ui);
                     ui.label(
                         RichText::new(if self.section == 3 {
-                            "Résultats de recherche"
+                            text("Résultats de recherche", "Search results")
                         } else {
-                            "Bibliothèque"
+                            text("Bibliothèque", "Library")
                         })
                         .small()
                         .color(ui.visuals().weak_text_color()),
@@ -3429,39 +3874,65 @@ impl eframe::App for App {
                             if items.is_empty() {
                                 ui.add_space(22.0);
                                 if self.section == 3 {
-                                    if self.search_in_progress {
-                                        ui.label(RichText::new("Recherche en cours…").strong());
+                                    if self.pending_search.is_some() {
                                         ui.label(
-                                            RichText::new(format!(
+                                            RichText::new(text(
+                                                "Recherche en cours…",
+                                                "Searching…",
+                                            ))
+                                            .strong(),
+                                        );
+                                        ui.label(
+                                            RichText::new(localized_format!(
                                                 "Le connecteur {} traite ta demande.",
+                                                "{} is processing your search.",
                                                 self.search_provider.label()
                                             ))
                                             .small()
                                             .color(ui.visuals().weak_text_color()),
                                         );
                                     } else if let Some(error) = &self.search_error {
-                                        ui.label(RichText::new("La recherche a échoué").strong());
+                                        ui.label(
+                                            RichText::new(text(
+                                                "La recherche a échoué",
+                                                "Search failed",
+                                            ))
+                                            .strong(),
+                                        );
                                         ui.label(
                                             RichText::new(error)
                                                 .small()
                                                 .color(ui.visuals().error_fg_color),
                                         );
                                     } else {
-                                        ui.label(RichText::new("Aucun résultat").strong());
                                         ui.label(
-                                            RichText::new(
+                                            RichText::new(text("Aucun résultat", "No results"))
+                                                .strong(),
+                                        );
+                                        ui.label(
+                                            RichText::new(text(
                                                 "Lance une recherche ou essaie un autre titre.",
-                                            )
+                                                "Run a search or try another title.",
+                                            ))
                                             .small()
                                             .color(ui.visuals().weak_text_color()),
                                         );
                                     }
                                 } else {
-                                    ui.label(RichText::new("Pas encore de favoris").strong());
                                     ui.label(
-                                        RichText::new("Recherche un titre pour commencer.")
-                                            .small()
-                                            .color(ui.visuals().weak_text_color()),
+                                        RichText::new(text(
+                                            "Pas encore de favoris",
+                                            "No favorites yet",
+                                        ))
+                                        .strong(),
+                                    );
+                                    ui.label(
+                                        RichText::new(text(
+                                            "Recherche un titre pour commencer.",
+                                            "Search for a title to get started.",
+                                        ))
+                                        .small()
+                                        .color(ui.visuals().weak_text_color()),
                                     );
                                 }
                             }
@@ -3515,9 +3986,9 @@ impl eframe::App for App {
                                             .iter()
                                             .any(|entry| entry.url == item.url);
                                         let label = if is_saved {
-                                            "Déjà dans les favoris"
+                                            text("Déjà dans les favoris", "Already in favorites")
                                         } else {
-                                            "Ajouter aux favoris"
+                                            text("Ajouter aux favoris", "Add to favorites")
                                         };
                                         if ui.button(label).clicked() && !is_saved {
                                             self.bookmark(&item);
@@ -3532,13 +4003,19 @@ impl eframe::App for App {
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            ui.label(RichText::new("Liste des chapitres").size(20.0).strong());
+                            ui.label(
+                                RichText::new(text("Liste des chapitres", "Chapters"))
+                                    .size(20.0)
+                                    .strong(),
+                            );
                             ui.label(
                                 RichText::new(
-                                    self.selected
-                                        .as_ref()
-                                        .map(|m| m.title.as_str())
-                                        .unwrap_or("Sélectionne un manga à gauche"),
+                                    self.selected.as_ref().map(|m| m.title.as_str()).unwrap_or(
+                                        text(
+                                            "Sélectionne un manga à gauche",
+                                            "Select a manga from the left panel",
+                                        ),
+                                    ),
                                 )
                                 .small()
                                 .color(ui.visuals().weak_text_color()),
@@ -3551,15 +4028,21 @@ impl eframe::App for App {
                                     self.bookmarks.iter().any(|entry| entry.url == item.url);
                                 if saved {
                                     ui.label(
-                                        RichText::new("Dans les favoris")
+                                        RichText::new(text("Dans les favoris", "In favorites"))
                                             .small()
                                             .color(Color32::from_rgb(113, 211, 167)),
                                     );
-                                } else if ui.button("Ajouter aux favoris").clicked() {
+                                } else if ui
+                                    .button(text("Ajouter aux favoris", "Add to favorites"))
+                                    .clicked()
+                                {
                                     self.bookmark(item);
                                 }
                                 if ui
-                                    .add_enabled(!self.busy, egui::Button::new("Actualiser"))
+                                    .add_enabled(
+                                        !self.busy,
+                                        egui::Button::new(text("Actualiser", "Refresh")),
+                                    )
                                     .clicked()
                                 {
                                     self.request_chapters(item);
@@ -3576,22 +4059,57 @@ impl eframe::App for App {
                     let missing = self.chapters.len().saturating_sub(downloaded);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("{} chapitres", self.chapters.len()))
-                                .small()
-                                .color(ui.visuals().weak_text_color()),
+                            RichText::new(localized_format!(
+                                "{} chapitres",
+                                "{} chapters",
+                                self.chapters.len()
+                            ))
+                            .small()
+                            .color(ui.visuals().weak_text_color()),
                         );
                         ui.label(
-                            RichText::new(format!("{downloaded} téléchargés"))
-                                .small()
-                                .color(Color32::from_rgb(113, 211, 167)),
+                            RichText::new(localized_format!(
+                                "{downloaded} téléchargés",
+                                "{downloaded} downloaded"
+                            ))
+                            .small()
+                            .color(Color32::from_rgb(113, 211, 167)),
                         );
                         ui.label(
-                            RichText::new(format!("{missing} manquants"))
-                                .small()
-                                .color(Color32::from_rgb(241, 190, 104)),
+                            RichText::new(localized_format!(
+                                "{missing} manquants",
+                                "{missing} missing"
+                            ))
+                            .small()
+                            .color(Color32::from_rgb(241, 190, 104)),
                         );
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            ui.checkbox(&mut self.only_missing, "Manquants uniquement");
+                            if self.selected.is_some() {
+                                let order = self.chapter_order;
+                                let next = order.next();
+                                let label = localized_format!(
+                                    "Tri des chapitres : {}. Cliquer pour passer à {}.",
+                                    "Chapter sort: {}. Click to switch to {}.",
+                                    order.label(),
+                                    next.label(),
+                                );
+                                let response = ui.small_button(order.icon()).on_hover_text(&label);
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        true,
+                                        &label,
+                                    )
+                                });
+                                if response.clicked() {
+                                    self.chapter_order = next;
+                                    self.reset_chapter_scroll = true;
+                                }
+                            }
+                            ui.checkbox(
+                                &mut self.only_missing,
+                                text("Manquants uniquement", "Missing only"),
+                            );
                         });
                     });
                     ui.separator();
@@ -3599,20 +4117,24 @@ impl eframe::App for App {
                         ui.vertical_centered(|ui| {
                             ui.add_space(80.0);
                             ui.label(
-                                RichText::new("Ta bibliothèque, au même endroit")
-                                    .size(22.0)
-                                    .strong(),
+                                RichText::new(text(
+                                    "Ta bibliothèque, au même endroit",
+                                    "Your library in one place",
+                                ))
+                                .size(22.0)
+                                .strong(),
                             );
                             ui.label(
-                                RichText::new(
+                                RichText::new(text(
                                     "Choisis un manga à gauche pour parcourir ses chapitres.",
-                                )
+                                    "Select a manga from the left panel to browse its chapters.",
+                                ))
                                 .color(ui.visuals().weak_text_color()),
                             );
                         });
                     } else if self.chapters.is_empty() && self.busy {
                         ui.spinner();
-                        ui.label("Chargement des chapitres…");
+                        ui.label(text("Chargement des chapitres…", "Loading chapters…"));
                     } else {
                         let title = self
                             .selected
@@ -3634,6 +4156,7 @@ impl eframe::App for App {
                                 series_title: &title,
                                 only_missing: &mut self.only_missing,
                                 reset_scroll: &mut self.reset_chapter_scroll,
+                                order: self.chapter_order,
                             },
                         );
                     }
@@ -3647,7 +4170,7 @@ impl eframe::App for App {
         let needs_poll = !self.has_event_wakeup
             && background_poll_needed(
                 self.busy,
-                self.search_in_progress,
+                self.pending_search.is_some() || self.discoveries.iter().any(|row| row.pending),
                 !self.chapter_requests_in_flight.is_empty(),
                 self.scan_pending,
                 download_active,
@@ -3728,21 +4251,83 @@ fn manga_row(
         ui.label(&item.title);
         ui.label(item.provider.label());
         ui.separator();
-        if ui.button("Changer le dossier de ce manga…").clicked() {
+        if ui
+            .button(text(
+                "Changer le dossier de ce manga…",
+                "Change folder for this manga…",
+            ))
+            .clicked()
+        {
             action.change_folder = true;
             ui.close_menu();
         }
-        if has_custom_folder && ui.button("Réinitialiser le dossier").clicked() {
+        if has_custom_folder
+            && ui
+                .button(text("Réinitialiser le dossier", "Reset folder"))
+                .clicked()
+        {
             action.reset_folder = true;
             ui.close_menu();
         }
-        if is_bookmark && ui.button("Retirer des favoris").clicked() {
+        if is_bookmark
+            && ui
+                .button(text("Retirer des favoris", "Remove from favorites"))
+                .clicked()
+        {
             action.remove = true;
             ui.close_menu();
         }
     });
     action.open = response.on_hover_text(&item.title).clicked();
     action
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ChapterOrder {
+    #[default]
+    Connector,
+    ReverseConnector,
+    Alphabetical,
+    ReverseAlphabetical,
+}
+
+impl ChapterOrder {
+    fn next(self) -> Self {
+        match self {
+            Self::Connector => Self::ReverseConnector,
+            Self::ReverseConnector => Self::Alphabetical,
+            Self::Alphabetical => Self::ReverseAlphabetical,
+            Self::ReverseAlphabetical => Self::Connector,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Connector => text("ordre du connecteur", "connector order"),
+            Self::ReverseConnector => {
+                text("ordre du connecteur inversé", "reverse connector order")
+            }
+            Self::Alphabetical => "A–Z",
+            Self::ReverseAlphabetical => "Z–A",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Connector => "↓",
+            Self::ReverseConnector => "↑",
+            Self::Alphabetical | Self::ReverseAlphabetical => self.label(),
+        }
+    }
+
+    fn apply(self, chapters: &mut [&Chapter]) {
+        match self {
+            Self::Connector => {}
+            Self::ReverseConnector => chapters.reverse(),
+            Self::Alphabetical => chapters.sort_by(|a, b| natural_cmp(&a.title, &b.title)),
+            Self::ReverseAlphabetical => chapters.sort_by(|a, b| natural_cmp(&b.title, &a.title)),
+        }
+    }
 }
 
 struct ChapterListContext<'a> {
@@ -3752,6 +4337,7 @@ struct ChapterListContext<'a> {
     series_title: &'a str,
     only_missing: &'a mut bool,
     reset_scroll: &'a mut bool,
+    order: ChapterOrder,
 }
 
 fn chapter_list(ui: &mut egui::Ui, chapters: &[Chapter], ctx: ChapterListContext<'_>) {
@@ -3762,8 +4348,9 @@ fn chapter_list(ui: &mut egui::Ui, chapters: &[Chapter], ctx: ChapterListContext
         series_title,
         only_missing,
         reset_scroll,
+        order,
     } = ctx;
-    let visible: Vec<_> = chapters
+    let mut visible: Vec<_> = chapters
         .iter()
         .filter(|c| !*only_missing || !c.downloaded)
         .collect();
@@ -3771,13 +4358,14 @@ fn chapter_list(ui: &mut egui::Ui, chapters: &[Chapter], ctx: ChapterListContext
         *reset_scroll = false;
         ui.centered_and_justified(|ui| {
             ui.label(if *only_missing {
-                "Aucun chapitre manquant"
+                text("Aucun chapitre manquant", "No missing chapters")
             } else {
-                "Aucun chapitre disponible"
+                text("Aucun chapitre disponible", "No chapters available")
             });
         });
         return;
     }
+    order.apply(&mut visible);
     let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
     if *reset_scroll {
         scroll = scroll.vertical_scroll_offset(0.0);
@@ -3798,7 +4386,7 @@ fn chapter_list(ui: &mut egui::Ui, chapters: &[Chapter], ctx: ChapterListContext
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if c.downloaded {
                         ui.label(
-                            RichText::new("Téléchargé")
+                            RichText::new(text("Téléchargé", "Downloaded"))
                                 .small()
                                 .color(Color32::from_rgb(113, 211, 167)),
                         );
@@ -3807,11 +4395,14 @@ fn chapter_list(ui: &mut egui::Ui, chapters: &[Chapter], ctx: ChapterListContext
                         .find(|entry| entry.url == c.url && entry.state.active())
                     {
                         ui.label(match entry.state {
-                            DownloadState::Running => "En cours",
-                            _ => "En attente",
+                            DownloadState::Running => text("En cours", "In progress"),
+                            _ => text("En attente", "Queued"),
                         });
                     } else if ui
-                        .add_sized(CHAPTER_ACTION_BUTTON_SIZE, egui::Button::new("Télécharger"))
+                        .add_sized(
+                            CHAPTER_ACTION_BUTTON_SIZE,
+                            egui::Button::new(text("Télécharger", "Download")),
+                        )
                         .clicked()
                     {
                         let queued = jobs.send(Job::Download {
@@ -3831,7 +4422,13 @@ fn chapter_list(ui: &mut egui::Ui, chapters: &[Chapter], ctx: ChapterListContext
                             state: if queued.is_ok() {
                                 DownloadState::Queued
                             } else {
-                                DownloadState::Failed("File de téléchargement indisponible".into())
+                                DownloadState::Failed(
+                                    text(
+                                        "File de téléchargement indisponible",
+                                        "The download queue is unavailable",
+                                    )
+                                    .into(),
+                                )
                             },
                         });
                     }
@@ -3922,38 +4519,68 @@ fn load_bookmarks(path: &Path) -> Vec<Series> {
 }
 fn save_bookmarks(path: &Path, items: &[Series]) {
     if let Err(error) = write_pretty_json(path, items) {
-        eprintln!("Impossible d’enregistrer les favoris : {error}");
+        eprintln!(
+            "{}",
+            localized_format!(
+                "Impossible d’enregistrer les favoris : {error}",
+                "Could not save bookmarks: {error}"
+            )
+        );
     }
 }
 
 fn normalized_bookmarks_path(raw: &str) -> Result<PathBuf, String> {
     let raw = raw.trim();
     if raw.is_empty() {
-        return Err("Indique un emplacement pour le fichier de favoris".into());
+        return Err(text(
+            "Indique un emplacement pour le fichier de favoris",
+            "Enter a location for the bookmarks file",
+        )
+        .into());
     }
     let path = PathBuf::from(raw);
     let path = if path.is_absolute() {
         path
     } else {
         std::env::current_dir()
-            .map_err(|error| format!("Impossible de résoudre le chemin : {error}"))?
+            .map_err(|error| {
+                localized_format!(
+                    "Impossible de résoudre le chemin : {error}",
+                    "Could not resolve the path: {error}"
+                )
+            })?
             .join(path)
     };
     if path.file_name().is_none() {
-        return Err("L’emplacement des favoris doit être un fichier".into());
+        return Err(text(
+            "L’emplacement des favoris doit être un fichier",
+            "The bookmarks location must be a file",
+        )
+        .into());
     }
     Ok(path)
 }
 
 fn save_bookmarks_to_new_path(current: &[Series], path: &Path) -> Result<Vec<Series>, String> {
     if path.file_name().is_none() {
-        return Err("Choisis un chemin de fichier pour les favoris".into());
+        return Err(text(
+            "Choisis un chemin de fichier pour les favoris",
+            "Choose a file path for bookmarks",
+        )
+        .into());
     }
     let mut merged = if path.exists() {
-        let bytes = std::fs::read(path)
-            .map_err(|error| format!("Impossible de lire le fichier choisi : {error}"))?;
+        let bytes = std::fs::read(path).map_err(|error| {
+            localized_format!(
+                "Impossible de lire le fichier choisi : {error}",
+                "Could not read the selected file: {error}"
+            )
+        })?;
         serde_json::from_slice::<Vec<Series>>(&bytes).map_err(|error| {
-            format!("Le fichier choisi n’est pas un JSON de favoris valide : {error}")
+            localized_format!(
+                "Le fichier choisi n’est pas un JSON de favoris valide : {error}",
+                "The selected file is not valid bookmarks JSON: {error}"
+            )
         })?
     } else {
         Vec::new()
@@ -3964,7 +4591,10 @@ fn save_bookmarks_to_new_path(current: &[Series], path: &Path) -> Result<Vec<Ser
         }
     }
     write_pretty_json(path, &merged).map_err(|error| {
-        format!("Impossible d’enregistrer les favoris au nouvel emplacement : {error}")
+        localized_format!(
+            "Impossible d’enregistrer les favoris au nouvel emplacement : {error}",
+            "Could not save bookmarks at the new location: {error}"
+        )
     })?;
     Ok(merged)
 }
@@ -4002,7 +4632,7 @@ async fn download_image_pages(
         kagane_origin,
     } = request;
     if pages.is_empty() {
-        return Err("Aucune page d’image trouvée".into());
+        return Err(text("Aucune page d’image trouvée", "No image pages found").into());
     }
     let chapter_directory = crate::archive::chapter_output_directory(
         output_directory,
@@ -4131,18 +4761,43 @@ fn save_preferences_to(path: &Path, value: &Preferences) -> Result<(), String> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)
-        .map_err(|error| format!("Impossible d’enregistrer les préférences : {error}"))?;
-    let bytes = serde_json::to_vec_pretty(value)
-        .map_err(|error| format!("Impossible d’enregistrer les préférences : {error}"))?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|error| format!("Impossible d’enregistrer les préférences : {error}"))?;
-    temp.write_all(&bytes)
-        .map_err(|error| format!("Impossible d’enregistrer les préférences : {error}"))?;
-    temp.flush()
-        .map_err(|error| format!("Impossible d’enregistrer les préférences : {error}"))?;
-    temp.persist(path)
-        .map_err(|error| format!("Impossible d’enregistrer les préférences : {}", error.error))?;
+    std::fs::create_dir_all(parent).map_err(|error| {
+        localized_format!(
+            "Impossible d’enregistrer les préférences : {error}",
+            "Could not save settings: {error}"
+        )
+    })?;
+    let bytes = serde_json::to_vec_pretty(value).map_err(|error| {
+        localized_format!(
+            "Impossible d’enregistrer les préférences : {error}",
+            "Could not save settings: {error}"
+        )
+    })?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|error| {
+        localized_format!(
+            "Impossible d’enregistrer les préférences : {error}",
+            "Could not save settings: {error}"
+        )
+    })?;
+    temp.write_all(&bytes).map_err(|error| {
+        localized_format!(
+            "Impossible d’enregistrer les préférences : {error}",
+            "Could not save settings: {error}"
+        )
+    })?;
+    temp.flush().map_err(|error| {
+        localized_format!(
+            "Impossible d’enregistrer les préférences : {error}",
+            "Could not save settings: {error}"
+        )
+    })?;
+    temp.persist(path).map_err(|error| {
+        localized_format!(
+            "Impossible d’enregistrer les préférences : {}",
+            "Could not save settings: {}",
+            error.error
+        )
+    })?;
     Ok(())
 }
 #[cfg(target_os = "windows")]
@@ -4184,7 +4839,11 @@ fn send_windows_notification(_title: &str, _body: &str) {}
 
 fn format_request_error(error: reqwest::Error) -> String {
     if error.is_timeout() {
-        "Délai d’attente dépassé (timeout réseau)".into()
+        text(
+            "Délai d’attente dépassé (timeout réseau)",
+            "The network request timed out",
+        )
+        .into()
     } else {
         error.to_string()
     }
@@ -4203,14 +4862,24 @@ fn check_http_response(response: reqwest::Response) -> Result<reqwest::Response,
             .map(str::trim)
             .filter(|value| !value.is_empty());
         return Err(match retry {
-            Some(delay) => format!("Rate limit (HTTP 429) — patienter {delay} s"),
-            None => "Rate limit (HTTP 429) — trop de requêtes, réessaie dans un moment".into(),
+            Some(delay) => localized_format!(
+                "Rate limit (HTTP 429) — patienter {delay} s",
+                "Rate limit (HTTP 429). Wait {delay} seconds."
+            ),
+            None => text(
+                "Rate limit (HTTP 429) — trop de requêtes, réessaie dans un moment",
+                "Rate limit (HTTP 429). Try again in a moment.",
+            )
+            .into(),
         });
     }
-    Err(format!(
+    Err(localized_format!(
         "Erreur HTTP {} ({})",
+        "HTTP error {} ({})",
         status.as_u16(),
-        status.canonical_reason().unwrap_or("requête refusée")
+        status
+            .canonical_reason()
+            .unwrap_or(text("requête refusée", "request rejected"))
     ))
 }
 
@@ -4225,12 +4894,20 @@ async fn read_text_with_gzip(response: reqwest::Response) -> Result<String, Stri
         use std::io::Read as _;
         let mut decoder = flate2::read::GzDecoder::new(&bytes[..]);
         let mut out = String::new();
-        decoder
-            .read_to_string(&mut out)
-            .map_err(|e| format!("Décompression gzip impossible : {e}"))?;
+        decoder.read_to_string(&mut out).map_err(|e| {
+            localized_format!(
+                "Décompression gzip impossible : {e}",
+                "Could not decompress gzip response: {e}"
+            )
+        })?;
         Ok(out)
     } else {
-        String::from_utf8(bytes.to_vec()).map_err(|e| format!("Encodage UTF-8 invalide : {e}"))
+        String::from_utf8(bytes.to_vec()).map_err(|e| {
+            localized_format!(
+                "Encodage UTF-8 invalide : {e}",
+                "Invalid UTF-8 encoding: {e}"
+            )
+        })
     }
 }
 
@@ -4245,7 +4922,8 @@ async fn run_job(
     let scan = matches!(&job, Job::Check { .. });
     let result: Result<Message, String> = async {
         match job {
-            Job::Discover => {
+            Job::Discover(source @ DiscoverySource::WeebCentral) => {
+                tokio::time::sleep(Duration::from_millis(request_delay_ms.max(900))).await;
                 let url = Url::parse(BASE).map_err(|error| error.to_string())?;
                 let response = client
                     .get(url.clone())
@@ -4257,9 +4935,26 @@ async fn run_job(
                     .map_err(|error| error.to_string())?;
                 let body = response.text().await.map_err(|error| error.to_string())?;
                 let out = parse_discovery_response(&body, &url)?;
-                Ok(Message::Discovery(out))
+                Ok(Message::Discovery(source, Ok(out)))
             }
-            Job::Search { provider, query } => {
+            Job::Discover(source @ DiscoverySource::MangaDex) => {
+                let series = mangadex::popular(
+                    client,
+                    DISCOVERY_CARD_LIMIT,
+                    Duration::from_millis(request_delay_ms),
+                )
+                .await
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .map(mangadex_series)
+                .collect();
+                Ok(Message::Discovery(source, Ok(series)))
+            }
+            Job::Search {
+                id,
+                provider,
+                query,
+            } => {
                 let out = match provider {
                     Provider::WeebCentral => {
                         let url = Url::parse_with_params(
@@ -4302,14 +4997,7 @@ async fn run_job(
                         .await
                         .map_err(|error| error.to_string())?
                         .into_iter()
-                        .map(|manga| Series {
-                            title: manga.title,
-                            url: format!("https://mangadex.org/title/{}", manga.id),
-                            latest: String::new(),
-                            provider,
-                            cover_url: None,
-                            latest_id: String::new(),
-                        })
+                        .map(mangadex_series)
                         .collect(),
                     Provider::MangaPill => mangapill::search(client, &query, 32)
                         .await
@@ -4356,7 +5044,7 @@ async fn run_job(
                     })
                     .collect(),
                 };
-                Ok(Message::Search(out))
+                Ok(Message::Search(id, Ok(out)))
             }
             Job::Chapters {
                 provider,
@@ -4369,9 +5057,13 @@ async fn run_job(
                 series_title,
             } => {
                 let u = Url::parse(&series_url).map_err(|e| e.to_string())?;
-                let series_id = provider
-                    .series_id_from_url(&u)
-                    .ok_or_else(|| format!("URL de série {} invalide", provider.label()))?;
+                let series_id = provider.series_id_from_url(&u).ok_or_else(|| {
+                    localized_format!(
+                        "URL de série {} invalide",
+                        "Invalid {} series URL",
+                        provider.label()
+                    )
+                })?;
                 let fetched = match provider {
                     Provider::WeebCentral => {
                         let list = u
@@ -4520,12 +5212,16 @@ async fn run_job(
                 let saved_path = match provider {
                     Provider::WeebCentral => {
                         if connector::chapter_id_from_url(&u).is_none() {
-                            return Err("URL de chapitre WeebCentral invalide".into());
+                            return Err(text(
+                                "URL de chapitre WeebCentral invalide",
+                                "Invalid WeebCentral chapter URL",
+                            )
+                            .into());
                         }
                         let mut images = u.clone();
                         images
                             .path_segments_mut()
-                            .map_err(|_| "URL invalide".to_string())?
+                            .map_err(|_| text("URL invalide", "Invalid URL").to_string())?
                             .pop_if_empty()
                             .push("images");
                         images.set_query(Some(
@@ -4620,9 +5316,13 @@ async fn run_job(
                         saved_path
                     }
                     Provider::MangaDex => {
-                        let chapter_id = provider
-                            .chapter_id_from_url(&u)
-                            .ok_or_else(|| "URL de chapitre MangaDex invalide".to_owned())?;
+                        let chapter_id = provider.chapter_id_from_url(&u).ok_or_else(|| {
+                            text(
+                                "URL de chapitre MangaDex invalide",
+                                "Invalid MangaDex chapter URL",
+                            )
+                            .to_owned()
+                        })?;
                         let pages = mangadex::chapter_pages(client, &chapter_id)
                             .await
                             .map_err(|error| error.to_string())?;
@@ -4730,9 +5430,13 @@ async fn run_job(
                         saved_path
                     }
                     Provider::MangaPill => {
-                        let chapter_id = provider
-                            .chapter_id_from_url(&u)
-                            .ok_or_else(|| "URL de chapitre MangaPill invalide".to_owned())?;
+                        let chapter_id = provider.chapter_id_from_url(&u).ok_or_else(|| {
+                            text(
+                                "URL de chapitre MangaPill invalide",
+                                "Invalid MangaPill chapter URL",
+                            )
+                            .to_owned()
+                        })?;
                         let pages = mangapill::page_urls(client, u.as_str())
                             .await
                             .map_err(|error| error.to_string())?;
@@ -4821,9 +5525,13 @@ async fn run_job(
                         saved_path
                     }
                     Provider::MangaDot => {
-                        let chapter_id = provider
-                            .chapter_id_from_url(&u)
-                            .ok_or_else(|| "URL de chapitre MangaDot invalide".to_owned())?;
+                        let chapter_id = provider.chapter_id_from_url(&u).ok_or_else(|| {
+                            text(
+                                "URL de chapitre MangaDot invalide",
+                                "Invalid MangaDot chapter URL",
+                            )
+                            .to_owned()
+                        })?;
                         let pages = mangadot::page_urls(client, u.as_str())
                             .await
                             .map_err(|error| error.to_string())?;
@@ -4847,9 +5555,13 @@ async fn run_job(
                         .await?
                     }
                     Provider::Kagane => {
-                        let chapter_id = provider
-                            .chapter_id_from_url(&u)
-                            .ok_or_else(|| "URL de chapitre Kagane invalide".to_owned())?;
+                        let chapter_id = provider.chapter_id_from_url(&u).ok_or_else(|| {
+                            text(
+                                "URL de chapitre Kagane invalide",
+                                "Invalid Kagane chapter URL",
+                            )
+                            .to_owned()
+                        })?;
                         let pages = kagane::page_urls_with_delay(
                             client,
                             u.as_str(),
@@ -4895,10 +5607,286 @@ async fn run_job(
 mod download_detection_tests {
     use super::*;
 
+    fn control_position(frame: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        frame
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == label => {
+                    Some(shape.pos + shape.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected visible control: {label}"))
+    }
+
+    #[test]
+    fn connector_controls_submit_with_enter_and_click_while_chapters_load() {
+        let ctx = egui::Context::default();
+        let mut app = App::new();
+        set_language(Language::French);
+        let (jobs, requests) = mpsc::channel();
+        let (responses, rx) = mpsc::channel();
+        app.search_jobs = jobs;
+        app.rx = rx;
+        app.section = 1;
+        app.bookmark_filter = "my favorites".into();
+        app.busy = true;
+
+        let render = |app: &mut App, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(380.0, 360.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.search_controls(ui));
+                },
+            )
+        };
+        let click = |app: &mut App, pos: egui::Pos2| {
+            for pressed in [true, false] {
+                render(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        let initial = render(&mut app, Vec::new());
+        click(&mut app, control_position(&initial, "Connecteurs"));
+        let connector_mode = render(&mut app, Vec::new());
+        click(
+            &mut app,
+            control_position(&connector_mode, "Rechercher un manga…"),
+        );
+        render(&mut app, vec![egui::Event::Text("Berserk".into())]);
+        render(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let Job::Search {
+            id: first,
+            provider: Provider::WeebCentral,
+            query,
+        } = requests.try_recv().unwrap()
+        else {
+            panic!("expected WeebCentral search");
+        };
+        assert_eq!(query, "Berserk");
+
+        app.select_search_provider(Provider::MangaDex);
+        let manga_dex = render(&mut app, Vec::new());
+        click(
+            &mut app,
+            control_position(&manga_dex, "Rechercher sur MangaDex"),
+        );
+        let Job::Search {
+            id: second,
+            provider: Provider::MangaDex,
+            query,
+        } = requests.try_recv().unwrap()
+        else {
+            panic!("expected MangaDex search");
+        };
+        assert_eq!(query, "Berserk");
+        let frame = render(&mut app, Vec::new());
+        click(&mut app, control_position(&frame, "Favoris"));
+        assert_eq!(app.bookmark_filter, "my favorites");
+        assert_eq!(app.query, "Berserk");
+
+        responses
+            .send(Message::Search(first, Err("outdated error".into())))
+            .unwrap();
+        responses
+            .send(Message::Search(first, Ok(Vec::new())))
+            .unwrap();
+        app.poll();
+        assert_eq!(app.pending_search, Some(second));
+        assert!(app.search_error.is_none());
+        responses
+            .send(Message::Search(second, Ok(Vec::new())))
+            .unwrap();
+        app.poll();
+        assert!(app.pending_search.is_none());
+        assert!(app.results.is_empty());
+        assert!(app.busy);
+    }
+
+    #[test]
+    fn manual_discovery_refresh_uses_fresh_cache_until_a_new_result_arrives() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("discovery.json");
+        let mut app = App::new();
+        let (jobs, requests) = mpsc::channel();
+        app.discovery_jobs = jobs;
+        let series = mangadex_series(mangadex::MangaResult {
+            id: "801513ba-a712-498c-8f57-cae55b38cc92".into(),
+            title: "Berserk".into(),
+        });
+        app.discoveries[DiscoverySource::MangaDex as usize].finish(Ok(vec![series]), &path);
+        let row = &mut app.discoveries[DiscoverySource::MangaDex as usize];
+        assert!(!row.take_initial_refresh(SystemTime::now()));
+        assert!(DiscoveryRow::default().take_initial_refresh(SystemTime::now()));
+        assert!(
+            DiscoveryRow::load(&path).take_initial_refresh(SystemTime::now() + DISCOVERY_CACHE_TTL)
+        );
+        app.refresh_discovery(DiscoverySource::MangaDex);
+        app.refresh_discovery(DiscoverySource::MangaDex);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Discover(DiscoverySource::MangaDex))
+        ));
+        assert!(requests.try_recv().is_err());
+        assert!(!app.discoveries[DiscoverySource::WeebCentral as usize].pending);
+        let row = &mut app.discoveries[DiscoverySource::MangaDex as usize];
+        row.finish(Err("offline".into()), &path);
+        assert!(!row.pending);
+        assert_eq!(row.error.as_deref(), Some("offline"));
+        row.finish(Ok(Vec::new()), &path);
+        assert_eq!(row.cache.as_ref().unwrap().series[0].title, "Berserk");
+        assert_eq!(
+            DiscoveryRow::load(&path).cache.unwrap().series[0].title,
+            "Berserk"
+        );
+    }
+
+    #[test]
+    fn discovery_cards_open_their_series_in_the_library() {
+        let mut app = App::new();
+        let (jobs, requests) = mpsc::channel();
+        app.jobs = jobs;
+        for source in [DiscoverySource::WeebCentral, DiscoverySource::MangaDex] {
+            let provider = source.provider();
+            let url = match source {
+                DiscoverySource::WeebCentral => {
+                    "https://weebcentral.com/series/01J76XY7EF75DJNQCV04HTPDZK/Berserk"
+                }
+                DiscoverySource::MangaDex => {
+                    "https://mangadex.org/title/801513ba-a712-498c-8f57-cae55b38cc92"
+                }
+            };
+            app.discoveries[source as usize].cache = Some(DiscoveryCache {
+                fetched_at: SystemTime::now(),
+                series: vec![Series {
+                    title: "Berserk".into(),
+                    url: url.into(),
+                    latest: String::new(),
+                    provider,
+                    cover_url: None,
+                    latest_id: String::new(),
+                }],
+            });
+            let ctx = egui::Context::default();
+            let render = |app: &mut App, events| {
+                ctx.run(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .show(ctx, |ui| app.discovery_carousel(ui, source));
+                    },
+                )
+            };
+            app.section = 0;
+            let position = control_position(&render(&mut app, Vec::new()), "Ouvrir");
+            for pressed in [true, false] {
+                render(
+                    &mut app,
+                    vec![
+                        egui::Event::PointerMoved(position),
+                        egui::Event::PointerButton {
+                            pos: position,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            assert_eq!(app.section, 1);
+            assert!(matches!(
+                requests.try_recv(),
+                Ok(Job::Chapters { provider: selected, series_url, .. })
+                    if selected == provider && series_url == url
+            ));
+        }
+    }
+
+    #[test]
+    fn chapter_sort_cycles_and_preserves_connector_order() {
+        let chapters = ["Chapter 10", "Epilogue", "Chapter 2"].map(|title| Chapter {
+            title: title.into(),
+            url: String::new(),
+            downloaded: false,
+            provider: Provider::WeebCentral,
+            scanlation_group_id: None,
+            scanlation_group_name: None,
+        });
+        let mut order = ChapterOrder::default();
+        for expected in [
+            ["Chapter 10", "Epilogue", "Chapter 2"],
+            ["Chapter 2", "Epilogue", "Chapter 10"],
+            ["Chapter 2", "Chapter 10", "Epilogue"],
+            ["Epilogue", "Chapter 10", "Chapter 2"],
+        ] {
+            let mut display = [&chapters[0], &chapters[1], &chapters[2]];
+            order.apply(&mut display);
+            assert_eq!(display.map(|chapter| chapter.title.as_str()), expected);
+            order = order.next();
+        }
+        assert!(order == ChapterOrder::Connector);
+    }
+
+    #[test]
+    fn interface_language_is_persisted_and_legacy_settings_default_to_french() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new();
+        app.preferences_path = dir.path().join("preferences.json");
+        std::fs::write(&app.preferences_path, "{}").unwrap();
+        assert_eq!(
+            load_preferences_from(&app.preferences_path).language,
+            Language::French
+        );
+        app.select_language(Language::English);
+        assert_eq!(app.status, "Language saved");
+        assert_eq!(
+            load_preferences_from(&app.preferences_path).language,
+            Language::English
+        );
+        assert_eq!(
+            search_job(0, Provider::WeebCentral, "").err().unwrap(),
+            "Enter a title to search"
+        );
+        app.select_language(Language::French);
+        assert_eq!(app.status, "Langue enregistrée");
+    }
+
     #[test]
     fn search_job_trims_the_query_and_preserves_the_selected_source() {
-        match search_job(Provider::MangaPill, "  Berserk  ").unwrap() {
-            Job::Search { provider, query } => {
+        match search_job(0, Provider::MangaPill, "  Berserk  ").unwrap() {
+            Job::Search {
+                provider, query, ..
+            } => {
                 assert_eq!(provider, Provider::MangaPill);
                 assert_eq!(query, "Berserk");
             }
@@ -4909,7 +5897,7 @@ mod download_detection_tests {
     #[test]
     fn empty_search_query_returns_a_visible_validation_message() {
         assert!(matches!(
-            search_job(Provider::WeebCentral, "  "),
+            search_job(0, Provider::WeebCentral, "  "),
             Err(error) if error == "Saisis un titre à rechercher"
         ));
     }
@@ -5037,7 +6025,7 @@ mod download_detection_tests {
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         if search_submitted_by_keyboard(&search_input(ui, &mut query)) {
-                            jobs.push(search_job(Provider::WeebCentral, &query).unwrap());
+                            jobs.push(search_job(0, Provider::WeebCentral, &query).unwrap());
                         }
                     });
                 },
@@ -5045,7 +6033,7 @@ mod download_detection_tests {
         }
         assert!(matches!(
             jobs.as_slice(),
-            [Job::Search { provider: Provider::WeebCentral, query }] if query == "Berserk"
+            [Job::Search { provider: Provider::WeebCentral, query, .. }] if query == "Berserk"
         ));
     }
 
@@ -5522,8 +6510,8 @@ mod download_detection_tests {
     }
 
     #[tokio::test]
-    #[ignore = "queries the live WeebCentral homepage"]
-    async fn discovery_refresh_reads_weebcentral_and_persists_results() {
+    #[ignore = "queries the live WeebCentral and MangaDex catalogs"]
+    async fn discovery_refresh_reads_both_catalogs_and_persists_results() {
         let client = Client::builder()
             .user_agent("Mozilla/5.0 RustyNeko/0.1")
             .timeout(Duration::from_secs(30))
@@ -5532,28 +6520,55 @@ mod download_detection_tests {
         let root = tempfile::tempdir().unwrap();
         let (tx, rx) = mpsc::channel();
         let tx = NotifySender { tx, ctx: None };
-        run_job(&client, Job::Discover, &tx, 1200, true, root.path().into())
+        for source in [DiscoverySource::WeebCentral, DiscoverySource::MangaDex] {
+            run_job(
+                &client,
+                Job::Discover(source),
+                &tx,
+                1200,
+                true,
+                root.path().into(),
+            )
             .await
             .unwrap();
-        let Message::Discovery(series) = rx.try_recv().unwrap() else {
-            panic!("expected discoveries");
-        };
-        assert!(series.len() >= 3);
-        let path = root.path().join("discovery.json");
-        DiscoveryCache {
-            fetched_at: SystemTime::now(),
-            series,
+            let Message::Discovery(returned_source, Ok(series)) = rx.try_recv().unwrap() else {
+                panic!("expected discoveries");
+            };
+            assert_eq!(returned_source, source);
+            assert!(!series.is_empty());
+            if source == DiscoverySource::MangaDex {
+                assert!(series.len() <= DISCOVERY_CARD_LIMIT);
+            }
+            let path = root.path().join(source.cache_path().file_name().unwrap());
+            let mut row = DiscoveryRow::default();
+            row.finish(Ok(series), &path);
+            let restored = DiscoveryRow::load(&path).cache.unwrap();
+            assert!(restored.fetched_at.elapsed().unwrap() < Duration::from_secs(30));
+            assert!(restored.series.iter().all(|series| {
+                Provider::from_series_url(&series.url) == Some(source.provider())
+            }));
+            println!(
+                "{}: {} manga titles cached",
+                source.provider().label(),
+                restored.series.len()
+            );
+            run_job(
+                &client,
+                search_job(0, source.provider(), "Berserk").unwrap(),
+                &tx,
+                1200,
+                true,
+                root.path().into(),
+            )
+            .await
+            .unwrap();
+            let Message::Search(0, Ok(matches)) = rx.try_recv().unwrap() else {
+                panic!("expected desktop search results");
+            };
+            assert!(matches.iter().any(|series| {
+                series.provider == source.provider() && series.title.eq_ignore_ascii_case("Berserk")
+            }));
         }
-        .save(&path)
-        .unwrap();
-        let restored: DiscoveryCache =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        assert!(restored.fetched_at.elapsed().unwrap() < Duration::from_secs(30));
-        assert!(restored
-            .series
-            .iter()
-            .all(|series| Provider::from_series_url(&series.url) == Some(Provider::WeebCentral)));
-        println!("{} manga titles cached", restored.series.len());
     }
 
     #[test]

@@ -96,14 +96,43 @@ pub async fn search(client: &Client, query: &str, limit: usize) -> Result<Vec<Ma
             ("contentRating[]", "erotica"),
         ],
     )?;
-    let payload = request_json(client, url).await?;
+    let payload = request_json(client, url, API_DELAY).await?;
+    parse_manga_results(&payload, request_limit)
+}
+
+#[cfg(feature = "gui")]
+pub async fn popular(
+    client: &Client,
+    limit: usize,
+    request_delay: Duration,
+) -> Result<Vec<MangaResult>> {
+    let limit = limit.min(MAX_SEARCH_RESULTS);
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let request_limit = limit.to_string();
+    let url = Url::parse_with_params(
+        &format!("{API_BASE}/manga"),
+        &[
+            ("limit", request_limit.as_str()),
+            ("order[followedCount]", "desc"),
+            ("availableTranslatedLanguage[]", "en"),
+            ("contentRating[]", "safe"),
+            ("contentRating[]", "suggestive"),
+        ],
+    )?;
+    let payload = request_json(client, url, request_delay.max(API_DELAY)).await?;
+    parse_manga_results(&payload, limit)
+}
+
+fn parse_manga_results(payload: &Value, limit: usize) -> Result<Vec<MangaResult>> {
     let entries = payload
         .get("data")
         .and_then(Value::as_array)
-        .context("MangaDex search response has no data array")?;
+        .context("MangaDex manga response has no data array")?;
 
     let mut results = Vec::new();
-    for entry in entries.iter().take(request_limit) {
+    for entry in entries.iter().take(limit) {
         let Some(id) = entry.get("id").and_then(Value::as_str) else {
             continue;
         };
@@ -168,7 +197,7 @@ pub async fn list_chapters(
         ]);
         let endpoint = format!("{API_BASE}/manga/{manga_id}/feed");
         let url = Url::parse_with_params(&endpoint, &query)?;
-        let payload = request_json(client, url).await?;
+        let payload = request_json(client, url, API_DELAY).await?;
         let entries = payload
             .get("data")
             .and_then(Value::as_array)
@@ -196,7 +225,7 @@ pub async fn list_chapters(
 pub async fn chapter_pages(client: &Client, chapter_id: &str) -> Result<Vec<Url>> {
     ensure!(is_uuid(chapter_id), "invalid MangaDex chapter UUID");
     let endpoint = Url::parse(&format!("{API_BASE}/at-home/server/{chapter_id}"))?;
-    let payload = request_json(client, endpoint).await?;
+    let payload = request_json(client, endpoint, API_DELAY).await?;
     let base_url = payload
         .get("baseUrl")
         .and_then(Value::as_str)
@@ -248,10 +277,10 @@ pub async fn chapter_pages(client: &Client, chapter_id: &str) -> Result<Vec<Url>
     Ok(pages)
 }
 
-async fn request_json(client: &Client, url: Url) -> Result<Value> {
+async fn request_json(client: &Client, url: Url, delay: Duration) -> Result<Value> {
     let mut attempt = 0u8;
     loop {
-        tokio::time::sleep(API_DELAY).await;
+        tokio::time::sleep(delay).await;
         let response = client
             .get(url.clone())
             .header(header::USER_AGENT, USER_AGENT)
@@ -261,7 +290,7 @@ async fn request_json(client: &Client, url: Url) -> Result<Value> {
             .await
             .with_context(|| format!("request MangaDex endpoint {}", url.path()))?;
         if response.status() == StatusCode::TOO_MANY_REQUESTS && attempt == 0 {
-            let retry_after = retry_after_delay(response.headers()).max(API_DELAY);
+            let retry_after = retry_after_delay(response.headers()).max(delay);
             tokio::time::sleep(retry_after).await;
             attempt += 1;
             continue;

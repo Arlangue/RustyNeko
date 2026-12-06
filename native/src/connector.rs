@@ -226,7 +226,7 @@ pub fn parse_homepage_results(body: &str, page_url: &Url) -> Result<Vec<MangaRes
     }
     ensure!(
         !results.is_empty(),
-        "WeebCentral n’a renvoyé aucune série pour Découvrir"
+        "WeebCentral returned no manga for the dashboard"
     );
     Ok(results)
 }

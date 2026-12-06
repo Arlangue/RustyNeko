@@ -3,6 +3,7 @@
 //! Colors are stored as packed `0xRRGGBB` integers so the config remains
 //! human-readable and independent from egui's internal serialization.
 
+use crate::locale::{localized_format, text};
 use eframe::egui::{self, Color32, Stroke, Visuals};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -191,10 +192,10 @@ impl ThemeChoice {
             Self::Midnight => "Midnight",
             Self::Inkstone => "Inkstone",
             Self::Plum => "Plum",
-            Self::Canopy => "Canopée",
-            Self::DeepSea => "Océan",
-            Self::Ember => "Braise",
-            Self::Custom => "Personnalisé",
+            Self::Canopy => text("Canopée", "Canopy"),
+            Self::DeepSea => text("Océan", "Deep Sea"),
+            Self::Ember => text("Braise", "Ember"),
+            Self::Custom => text("Personnalisé", "Custom"),
         }
     }
 }
@@ -269,13 +270,19 @@ pub fn config_path() -> PathBuf {
 /// Parse a custom theme JSON file, accepting either `ThemeColors` or `ThemeConfig`
 /// and allowing colors as `0xRRGGBB` integers or `"#RRGGBB"` / `"0xRRGGBB"` strings.
 pub fn parse_theme_json(bytes: &[u8]) -> Result<ThemeColors, String> {
-    let value: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|error| format!("JSON thème invalide : {error}"))?;
+    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|error| {
+        localized_format!(
+            "JSON thème invalide : {error}",
+            "Invalid theme JSON: {error}"
+        )
+    })?;
     let object = value
         .get("custom")
         .and_then(serde_json::Value::as_object)
         .or_else(|| value.as_object())
-        .ok_or_else(|| "Format de thème JSON invalide".to_owned())?;
+        .ok_or_else(|| {
+            text("Format de thème JSON invalide", "Invalid theme JSON format").to_owned()
+        })?;
 
     let defaults = ThemeColors::midnight();
     let read_color = |key: &str, fallback: u32| -> Result<u32, String> {
@@ -285,7 +292,9 @@ pub fn parse_theme_json(bytes: &[u8]) -> Result<ThemeColors, String> {
         if let Some(number) = raw.as_u64() {
             return u32::try_from(number)
                 .map(|val| val & 0x00FF_FFFF)
-                .map_err(|_| format!("Couleur `{key}` invalide"));
+                .map_err(|_| {
+                    localized_format!("Couleur `{key}` invalide", "Invalid `{key}` color")
+                });
         }
         if let Some(text) = raw.as_str() {
             let trimmed = text.trim();
@@ -295,12 +304,14 @@ pub fn parse_theme_json(bytes: &[u8]) -> Result<ThemeColors, String> {
                 .or_else(|| trimmed.strip_prefix("0X"))
                 .unwrap_or(trimmed);
             if hex.len() == 6 && hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
-                return u32::from_str_radix(hex, 16)
-                    .map_err(|_| format!("Couleur `{key}` invalide"));
+                return u32::from_str_radix(hex, 16).map_err(|_| {
+                    localized_format!("Couleur `{key}` invalide", "Invalid `{key}` color")
+                });
             }
         }
-        Err(format!(
-            "Couleur `{key}` invalide (attendu #RRGGBB ou entier)"
+        Err(localized_format!(
+            "Couleur `{key}` invalide (attendu #RRGGBB ou entier)",
+            "Invalid `{key}` color (expected #RRGGBB or an integer)"
         ))
     };
 

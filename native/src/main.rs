@@ -21,6 +21,8 @@ mod downloader;
 mod gui;
 mod headless;
 mod kagane;
+#[cfg(feature = "gui")]
+mod locale;
 mod mangadex;
 mod mangadot;
 mod mangapill;
@@ -178,7 +180,7 @@ async fn search(client: &Client, provider: Provider, query: &str, limit: usize) 
         println!("{}\t{}", result.title, result.url);
     }
     if results.is_empty() {
-        println!("Aucun résultat (ou structure WeebCentral modifiée). Requête: {url}");
+        println!("No results (the WeebCentral page structure may have changed). Request: {url}");
     }
     Ok(())
 }
@@ -186,7 +188,7 @@ async fn search(client: &Client, provider: Provider, query: &str, limit: usize) 
 async fn chapters(client: &Client, provider: Provider, series: &str, limit: usize) -> Result<()> {
     let series = Url::parse(series)?;
     let Some(series_id) = provider.series_id_from_url(&series) else {
-        bail!("URL de série HTTPS invalide pour {}", provider.label());
+        bail!("Invalid HTTPS series URL for {}", provider.label());
     };
     if limit == 0 {
         return Ok(());
@@ -766,11 +768,11 @@ async fn main() -> Result<()> {
                 let status = ext
                     .native_provider
                     .map(|p| format!("RustyNeko: {}", p.label()))
-                    .unwrap_or_else(|| "APK Android (non exécuté)".to_owned());
+                    .unwrap_or_else(|| "Android APK (not executed)".to_owned());
                 println!("{}\t{}\t{}\t[{}]", ext.name, ext.lang, ext.version, status);
             }
             if filtered.is_empty() {
-                println!("Aucune extension Mihon correspondante.");
+                println!("No matching Mihon extension.");
             }
         }
         Command::ImportTachibk { path } => {
@@ -779,7 +781,7 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("read {}", path.display()))?;
             let report = mihon::parse_tachibk_backup(&bytes)?;
             println!(
-                "Compatibles RustyNeko: {}, Doublons: {}, Non supportés: {}",
+                "Supported by RustyNeko: {}, Duplicates: {}, Unsupported: {}",
                 report.bookmarks.len(),
                 report.duplicates,
                 report.unsupported

@@ -1,6 +1,7 @@
 //! Minimal manga reading state: ordered local pages, navigation and persisted
 //! chapter progress. The UI can render `current_image_uri()` with `egui::Image`.
 
+use crate::locale::text;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -112,7 +113,10 @@ impl ReaderState {
         let mut bytes = Vec::new();
         entry.take(MAX_PAGE_BYTES + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_PAGE_BYTES {
-            return Err(std::io::Error::other("Page trop volumineuse"));
+            return Err(std::io::Error::other(text(
+                "Page trop volumineuse",
+                "Page exceeds the size limit",
+            )));
         }
         let bytes: Arc<[u8]> = bytes.into();
         self.cached_page = Some((self.current_page, bytes.clone()));
@@ -237,7 +241,7 @@ fn compare_paths_natural(left: &Path, right: &Path) -> Ordering {
     }
 }
 
-fn natural_cmp(left: &str, right: &str) -> Ordering {
+pub(crate) fn natural_cmp(left: &str, right: &str) -> Ordering {
     let mut a = left.as_bytes();
     let mut b = right.as_bytes();
     while !a.is_empty() && !b.is_empty() {
