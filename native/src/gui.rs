@@ -607,6 +607,11 @@ impl App {
         };
         let bookmarks_file = bookmarks_path.display().to_string();
         let bookmarks = load_bookmarks(&bookmarks_path);
+        if !bookmarks.is_empty()
+            && std::fs::read_to_string(&bookmarks_path).is_ok_and(|raw| !raw.contains('\n'))
+        {
+            save_bookmarks(&bookmarks_path, &bookmarks);
+        }
         let mut new_chapters = load_notifications();
         retain_followed_notifications(&mut new_chapters, &bookmarks);
         let dashboard_new_chapters = new_chapters.clone();
@@ -897,7 +902,7 @@ impl App {
         let Some(latest) = chapters.first() else {
             return;
         };
-        let notification_changed;
+        let mut notification_changed;
         let notification_added;
         let mut bookmark_changed = false;
         {
@@ -910,8 +915,17 @@ impl App {
             let has_missing_chapters = detail.is_some();
             notification_changed =
                 update_series_notification(&mut self.new_chapters, bookmark, detail.clone());
+            if self.new_chapters.len() > 20 {
+                let excess = self.new_chapters.len() - 20;
+                self.new_chapters.drain(..excess);
+                notification_changed = true;
+            }
             if has_missing_chapters {
                 update_series_notification(&mut self.dashboard_new_chapters, bookmark, detail);
+                if self.dashboard_new_chapters.len() > 20 {
+                    let excess = self.dashboard_new_chapters.len() - 20;
+                    self.dashboard_new_chapters.drain(..excess);
+                }
             }
             notification_added = notification_changed && has_missing_chapters;
             if notification_changed {
@@ -1738,7 +1752,7 @@ impl App {
                                 .id_salt("updates_row")
                                 .show(ui, |ui| {
                                     dashboard_card_row(ui, |ui| {
-                                        for (series, chapter) in updates.iter().rev() {
+                                        for (series, chapter) in updates.iter().rev().take(20) {
                                             if dashboard_card(
                                                 ui,
                                                 &series.title,
@@ -2305,6 +2319,15 @@ fn write_cache_json(path: &Path, value: &(impl Serialize + ?Sized)) -> anyhow::R
     Ok(())
 }
 
+fn write_pretty_json(path: &Path, value: &(impl Serialize + ?Sized)) -> anyhow::Result<()> {
+    let parent = path.parent().expect("cache path has a parent");
+    std::fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer_pretty(temporary.as_file_mut(), value)?;
+    temporary.persist(path)?;
+    Ok(())
+}
+
 fn load_notifications() -> Vec<(Series, String)> {
     let path = data_path().with_file_name("new-chapters.json");
     std::fs::read(path)
@@ -2320,9 +2343,10 @@ fn retain_followed_notifications(notices: &mut Vec<(Series, String)>, bookmarks:
 }
 
 fn save_notifications(notifications: &[(Series, String)]) -> anyhow::Result<()> {
-    write_cache_json(
+    let start = notifications.len().saturating_sub(20);
+    write_pretty_json(
         &data_path().with_file_name("new-chapters.json"),
-        notifications,
+        &notifications[start..],
     )
 }
 
@@ -2632,15 +2656,30 @@ impl eframe::App for App {
                             ui.visuals().weak_text_color()
                         };
                         ui.label(RichText::new(&self.status).small().color(color));
-                        if let Some(path) = self.downloads.first() {
-                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if self.auto_scan_enabled {
+                                let remaining = self
+                                    .next_scan
+                                    .saturating_duration_since(Instant::now())
+                                    .as_secs();
+                                let mins = remaining / 60;
+                                let secs = remaining % 60;
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Prochaine vérification : {mins:02}:{secs:02}"
+                                    ))
+                                    .small()
+                                    .color(ui.visuals().weak_text_color()),
+                                );
+                            }
+                            if let Some(path) = self.downloads.first() {
                                 ui.label(
                                     RichText::new(format!("Dernier téléchargement · {path}"))
                                         .small()
                                         .color(Color32::from_rgb(113, 211, 167)),
                                 );
-                            });
-                        }
+                            }
+                        });
                     });
                 });
         }
@@ -3614,7 +3653,7 @@ impl eframe::App for App {
                 download_active,
             );
         let delay = if self.auto_scan_enabled {
-            next_ui_repaint_delay(now, self.next_scan, needs_poll)
+            next_ui_repaint_delay(now, self.next_scan, needs_poll).min(Duration::from_secs(1))
         } else if needs_poll {
             Duration::from_millis(120)
         } else {
@@ -3882,7 +3921,7 @@ fn load_bookmarks(path: &Path) -> Vec<Series> {
         .unwrap_or_default()
 }
 fn save_bookmarks(path: &Path, items: &[Series]) {
-    if let Err(error) = write_cache_json(path, items) {
+    if let Err(error) = write_pretty_json(path, items) {
         eprintln!("Impossible d’enregistrer les favoris : {error}");
     }
 }
@@ -3924,7 +3963,7 @@ fn save_bookmarks_to_new_path(current: &[Series], path: &Path) -> Result<Vec<Ser
             merged.push(series.clone());
         }
     }
-    write_cache_json(path, &merged).map_err(|error| {
+    write_pretty_json(path, &merged).map_err(|error| {
         format!("Impossible d’enregistrer les favoris au nouvel emplacement : {error}")
     })?;
     Ok(merged)
