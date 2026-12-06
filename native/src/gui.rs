@@ -5284,24 +5284,32 @@ fn series_cover_file_path(output_root: &Path, series: &Series) -> PathBuf {
         .join("cover.webp")
 }
 
+fn copy_cover_file(src: &Path, dest: &Path) -> Result<(), String> {
+    if dest.is_file() {
+        return Ok(());
+    }
+    let parent = dest.parent().expect("cover destination path has parent");
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let bytes = std::fs::read(src).map_err(|error| error.to_string())?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    use std::io::Write as _;
+    tmp.write_all(&bytes).map_err(|error| error.to_string())?;
+    tmp.persist(dest).map_err(|error| error.error.to_string())?;
+    Ok(())
+}
+
 fn copy_cover_to_series_folder(
     src: &Path,
     output_root: &Path,
     series: &Series,
 ) -> Result<(), String> {
     let dest = series_cover_file_path(output_root, series);
-    if dest.is_file() {
-        return Ok(());
-    }
-    let parent = dest.parent().expect("series cover path has parent");
-    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    let bytes = std::fs::read(src).map_err(|error| error.to_string())?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
-    use std::io::Write as _;
-    tmp.write_all(&bytes).map_err(|error| error.to_string())?;
-    tmp.persist(&dest)
-        .map_err(|error| error.error.to_string())?;
-    Ok(())
+    copy_cover_file(src, &dest)?;
+    let root_cover_dest = output_root.join("cover").join(format!(
+        "{}.webp",
+        crate::archive::safe_path_component(&series.title, series.provider.id())
+    ));
+    copy_cover_file(src, &root_cover_dest)
 }
 
 fn series_cover_uri(series: &Series) -> Option<String> {
