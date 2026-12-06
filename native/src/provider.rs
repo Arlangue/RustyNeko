@@ -47,6 +47,17 @@ impl Provider {
         }
     }
 
+    #[cfg(feature = "gui")]
+    pub fn favicon_url(self) -> &'static str {
+        match self {
+            Self::WeebCentral => "https://www.google.com/s2/favicons?domain=weebcentral.com&sz=32",
+            Self::MangaDex => "https://www.google.com/s2/favicons?domain=mangadex.org&sz=32",
+            Self::MangaPill => "https://www.google.com/s2/favicons?domain=mangapill.com&sz=32",
+            Self::Kagane => "https://www.google.com/s2/favicons?domain=kagane.org&sz=32",
+            Self::MangaDot => "https://www.google.com/s2/favicons?domain=mangadot.to&sz=32",
+        }
+    }
+
     pub fn from_series_url(raw: &str) -> Option<Self> {
         let url = Url::parse(raw).ok()?;
         if url.scheme() != "https" {

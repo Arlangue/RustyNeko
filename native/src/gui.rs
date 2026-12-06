@@ -3499,25 +3499,34 @@ fn manga_row(
         );
     }
     let title_rect = rect.shrink2(Vec2::new(12.0, 0.0));
-    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(title_rect), |ui| {
-        ui.horizontal_centered(|ui| {
-            let label = if has_custom_folder {
-                format!("{} · dossier perso", item.title)
-            } else {
-                item.title.clone()
-            };
-            ui.add(egui::Label::new(RichText::new(label).strong()).truncate());
-            if is_bookmark {
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(item.provider.label())
-                            .small()
-                            .color(ui.visuals().weak_text_color()),
-                    );
-                });
-            }
+    let (text_rect, icon_rect) = if is_bookmark && title_rect.width() > 36.0 {
+        let icon = egui::Rect::from_min_size(
+            egui::pos2(title_rect.max.x - 16.0, title_rect.center().y - 8.0),
+            Vec2::splat(16.0),
+        );
+        let text = egui::Rect::from_min_max(
+            title_rect.min,
+            egui::pos2((icon.min.x - 8.0).max(title_rect.min.x), title_rect.max.y),
+        );
+        (text, Some(icon))
+    } else {
+        (title_rect, None)
+    };
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(text_rect), |ui| {
+        ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+            ui.add(egui::Label::new(RichText::new(&item.title).strong()).truncate());
         });
     });
+    if let Some(icon_rect) = icon_rect {
+        ui.put(
+            icon_rect,
+            egui::Image::new(item.provider.favicon_url())
+                .fit_to_exact_size(Vec2::splat(16.0))
+                .rounding(3.0)
+                .sense(egui::Sense::hover()),
+        )
+        .on_hover_text(item.provider.label());
+    }
     let mut action = MangaRowAction::default();
     response.context_menu(|ui| {
         ui.label(&item.title);
