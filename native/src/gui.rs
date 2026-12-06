@@ -5304,12 +5304,7 @@ fn copy_cover_to_series_folder(
     series: &Series,
 ) -> Result<(), String> {
     let dest = series_cover_file_path(output_root, series);
-    copy_cover_file(src, &dest)?;
-    let root_cover_dest = output_root.join("cover").join(format!(
-        "{}.webp",
-        crate::archive::safe_path_component(&series.title, series.provider.id())
-    ));
-    copy_cover_file(src, &root_cover_dest)
+    copy_cover_file(src, &dest)
 }
 
 fn series_cover_uri(series: &Series) -> Option<String> {
