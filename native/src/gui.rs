@@ -420,6 +420,9 @@ struct App {
     reset_chapter_scroll: bool,
     query: String,
     search_provider: Provider,
+    bookmark_filter: String,
+    bookmark_source_filter: Option<Provider>,
+    theme_json_input: String,
     search_in_progress: bool,
     search_error: Option<String>,
     hakuneko_bookmarks_path: String,
@@ -619,6 +622,9 @@ impl App {
             reset_chapter_scroll: false,
             query: String::new(),
             search_provider: Provider::WeebCentral,
+            bookmark_filter: String::new(),
+            bookmark_source_filter: None,
+            theme_json_input: String::new(),
             search_in_progress: false,
             search_error: None,
             hakuneko_bookmarks_path: String::new(),
@@ -2556,7 +2562,7 @@ impl eframe::App for App {
                     egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::same(16.0)),
                 )
                 .show(ctx, |ui| {
-                    let panel_width = (ctx.screen_rect().width() - 48.0).max(200.0);
+                    let panel_width = (ctx.screen_rect().width() - 36.0).max(200.0);
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
@@ -2621,9 +2627,9 @@ impl eframe::App for App {
                             ui.add_space(12.0);
 
                             let spacing = 12.0_f32;
-                            let available = (ctx.screen_rect().width() - 56.0).max(200.0);
+                            let available = panel_width;
                             let count = ThemeChoice::ALL.len().max(1);
-                            let cols = (((available + spacing) / (190.0 + spacing))
+                            let cols = (((available + spacing) / (165.0 + spacing))
                                 .floor()
                                 .max(1.0) as usize)
                                 .min(count);
@@ -2744,6 +2750,51 @@ impl eframe::App for App {
                                 });
                                 ui.add_space(spacing);
                             }
+
+                            ui.add_space(10.0);
+                            egui::Frame::group(ui.style())
+                                .fill(ui.visuals().window_fill)
+                                .rounding(10.0)
+                                .inner_margin(12.0)
+                                .show(ui, |ui| {
+                                    ui.set_min_width((available - 26.0).max(160.0));
+                                    ui.label(RichText::new("Code thème personnalisé (JSON)").strong());
+                                    ui.label(
+                                        RichText::new("Colle ici du JSON de thème puis clique sur Appliquer le code.")
+                                            .small()
+                                            .color(ui.visuals().weak_text_color()),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut self.theme_json_input)
+                                            .code_editor()
+                                            .desired_rows(4)
+                                            .desired_width((available - 30.0).max(160.0)),
+                                    );
+                                    ui.add_space(6.0);
+                                    if ui.button("Appliquer le code").clicked() {
+                                        match crate::theme::parse_theme_json(
+                                            self.theme_json_input.as_bytes(),
+                                        ) {
+                                            Ok(colors) => {
+                                                self.theme_config.custom = colors;
+                                                self.theme_config.choice = ThemeChoice::Custom;
+                                                self.theme_config.apply(ctx);
+                                                match self.theme_config.save() {
+                                                    Ok(()) => {
+                                                        self.status = "Code thème personnalisé appliqué et enregistré".into();
+                                                    }
+                                                    Err(error) => {
+                                                        self.status = format!("Impossible d’enregistrer le thème : {error}");
+                                                    }
+                                                }
+                                            }
+                                            Err(error) => {
+                                                self.status = format!("Import du thème impossible : {error}");
+                                            }
+                                        }
+                                    }
+                                });
 
                             if self.theme_config.choice == ThemeChoice::Custom {
                                 ui.add_space(14.0);
@@ -3074,46 +3125,86 @@ impl eframe::App for App {
                         });
                     });
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Source");
-                        egui::ComboBox::from_id_salt("manga-search-provider")
-                            .selected_text(self.search_provider.label())
-                            .show_ui(ui, |ui| {
-                                for provider in [
-                                    Provider::WeebCentral,
-                                    Provider::MangaDex,
-                                    Provider::MangaPill,
-                                    Provider::Kagane,
-                                    Provider::MangaDot,
-                                ] {
-                                    if ui
-                                        .selectable_value(
-                                            &mut self.search_provider,
-                                            provider,
-                                            provider.label(),
-                                        )
-                                        .changed()
-                                    {
-                                        self.results.clear();
+                    if self.section == 3 {
+                        ui.horizontal(|ui| {
+                            ui.label("Source");
+                            egui::ComboBox::from_id_salt("manga-search-provider")
+                                .selected_text(self.search_provider.label())
+                                .show_ui(ui, |ui| {
+                                    for provider in [
+                                        Provider::WeebCentral,
+                                        Provider::MangaDex,
+                                        Provider::MangaPill,
+                                        Provider::Kagane,
+                                        Provider::MangaDot,
+                                    ] {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.search_provider,
+                                                provider,
+                                                provider.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            self.results.clear();
+                                        }
                                     }
-                                }
-                            });
-                    });
-                    let search_input = search_input(ui, &mut self.query);
-                    let submit_with_enter = search_submitted_by_keyboard(&search_input);
-                    let submit_with_button = ui
-                        .add_enabled(
-                            !self.busy && !self.query.trim().is_empty(),
-                            egui::Button::new(format!(
+                                });
+                        });
+                        let search_input = search_input(ui, &mut self.query);
+                        let submit_with_enter = search_submitted_by_keyboard(&search_input);
+                        let submit_with_button = ui
+                            .add_enabled(
+                                !self.busy && !self.query.trim().is_empty(),
+                                egui::Button::new(format!(
+                                    "Rechercher sur {}",
+                                    self.search_provider.label()
+                                ))
+                                .min_size(Vec2::new(ui.available_width(), 32.0)),
+                            )
+                            .on_hover_text(format!(
                                 "Rechercher sur {}",
                                 self.search_provider.label()
                             ))
-                            .min_size(Vec2::new(ui.available_width(), 32.0)),
-                        )
-                        .on_hover_text(format!("Rechercher sur {}", self.search_provider.label()))
-                        .clicked();
-                    if submit_with_button || submit_with_enter {
-                        self.submit_search();
+                            .clicked();
+                        if submit_with_button || submit_with_enter {
+                            self.submit_search();
+                        }
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label("Source");
+                            let selected_label = self
+                                .bookmark_source_filter
+                                .map(|p| p.label())
+                                .unwrap_or("Toutes");
+                            egui::ComboBox::from_id_salt("bookmark-source-filter")
+                                .selected_text(selected_label)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.bookmark_source_filter,
+                                        None,
+                                        "Toutes",
+                                    );
+                                    for provider in [
+                                        Provider::WeebCentral,
+                                        Provider::MangaDex,
+                                        Provider::MangaPill,
+                                        Provider::Kagane,
+                                        Provider::MangaDot,
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut self.bookmark_source_filter,
+                                            Some(provider),
+                                            provider.label(),
+                                        );
+                                    }
+                                });
+                        });
+                        ui.add_sized(
+                            [ui.available_width(), 30.0],
+                            egui::TextEdit::singleline(&mut self.bookmark_filter)
+                                .hint_text("Filtrer les favoris…"),
+                        );
                     }
                     ui.label(
                         RichText::new(if self.section == 3 {
@@ -3128,10 +3219,20 @@ impl eframe::App for App {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            let items = if self.section == 3 {
+                            let items: Vec<Series> = if self.section == 3 {
                                 self.results.clone()
                             } else {
-                                self.bookmarks.clone()
+                                let needle = self.bookmark_filter.trim().to_lowercase();
+                                self.bookmarks
+                                    .iter()
+                                    .filter(|series| {
+                                        self.bookmark_source_filter
+                                            .is_none_or(|p| series.provider == p)
+                                            && (needle.is_empty()
+                                                || series.title.to_lowercase().contains(&needle))
+                                    })
+                                    .cloned()
+                                    .collect()
                             };
                             if items.is_empty() {
                                 ui.add_space(22.0);
@@ -3399,13 +3500,22 @@ fn manga_row(
     }
     let title_rect = rect.shrink2(Vec2::new(12.0, 0.0));
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(title_rect), |ui| {
-        ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+        ui.horizontal_centered(|ui| {
             let label = if has_custom_folder {
                 format!("{} · dossier perso", item.title)
             } else {
                 item.title.clone()
             };
             ui.add(egui::Label::new(RichText::new(label).strong()).truncate());
+            if is_bookmark {
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(item.provider.label())
+                            .small()
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                });
+            }
         });
     });
     let mut action = MangaRowAction::default();
