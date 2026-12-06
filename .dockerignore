@@ -1,0 +1,17 @@
+.git
+node_modules
+target
+build
+dist
+cache
+*.pem
+*.key
+*.log
+src/
+res/
+assets/
+redist/
+mangas/
+docs/
+.github/
+.azure/

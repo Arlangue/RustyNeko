@@ -1,0 +1,77 @@
+name: RustyNeko native checks
+
+on:
+  push:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "native/**"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "docker-compose.yml"
+      - ".github/workflows/rust-native.yml"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "native/**"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "docker-compose.yml"
+      - ".github/workflows/rust-native.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  desktop-windows:
+    name: Windows desktop app and unit checks
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Lint desktop build with clippy
+        run: cargo clippy --locked --all-targets -p rustyneko -- -D warnings
+      - name: Test desktop build and deterministic checks
+        run: cargo test --locked -p rustyneko
+
+  headless-linux:
+    name: Linux headless and container smoke check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Lint headless build with clippy
+        run: cargo clippy --locked --all-targets --no-default-features -p rustyneko -- -D warnings
+      - name: Test headless build and deterministic checks
+        run: cargo test --locked -p rustyneko --no-default-features
+      - name: Build Synology-ready image
+        run: docker build --tag rustyneko:ci .
+      - name: Start container and check the web dashboard API
+        shell: bash
+        run: |
+          docker run --detach --rm \
+            --name rustyneko-ci-smoke \
+            --publish 127.0.0.1:18765:8765 \
+            --env HAKUNEKO_POLL_SECONDS=0 \
+            rustyneko:ci
+          cleanup() { docker stop rustyneko-ci-smoke >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:18765/api/health > health.json; then
+              break
+            fi
+            sleep 1
+          done
+          jq -e '.ok == true and .product == "RustyNeko" and .scope == "manga" and .poll_interval_seconds == 0' health.json
+          curl --fail --silent http://127.0.0.1:18765/ | grep -q "RustyNeko"

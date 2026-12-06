@@ -1,0 +1,32 @@
+[package]
+name = "rustyneko"
+version = "0.1.0"
+edition = "2021"
+description = "Native Rust manga library and downloader"
+license = "Unlicense"
+
+[features]
+default = ["gui"]
+gui = ["dep:chrono", "dep:eframe", "dep:egui_extras", "dep:rfd"]
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.7", features = ["json"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
+clap = { version = "4", features = ["derive"] }
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"], optional = true }
+egui_extras = { version = "0.29", features = ["file", "http", "image"], optional = true }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+rfd = { version = "0.17.2", optional = true }
+dirs-next = "2"
+flate2 = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+scraper = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "io-util", "sync", "net"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }

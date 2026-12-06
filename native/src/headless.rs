@@ -1,0 +1,2325 @@
+//! Optional local web dashboard for the headless manga library.
+//!
+//! Wire into the binary with `mod headless;` and call
+//! `headless::serve("127.0.0.1:8765".parse()?).await` from a Tokio runtime.
+
+use crate::provider::Provider;
+use crate::{connector, kagane, mangadex, mangadot};
+use anyhow::{Context, Result};
+use axum::{
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
+    http::{header, StatusCode},
+    response::{Html, IntoResponse},
+    routing::{delete, get, post},
+    Json, Router,
+};
+use image::{codecs::webp::WebPEncoder, ExtendedColorType, ImageEncoder, ImageReader};
+use reqwest::{Client, Url};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{net::TcpListener, sync::Mutex};
+
+const HTML: &str = include_str!("headless.html");
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Bookmark {
+    title: String,
+    url: String,
+    #[serde(with = "provider_id_serde")]
+    #[serde(default)]
+    provider: Provider,
+    #[serde(default)]
+    latest: String,
+    #[serde(default)]
+    latest_id: String,
+    #[serde(default)]
+    cover_url: Option<String>,
+}
+
+#[derive(Clone)]
+struct AppState {
+    client: Client,
+    cover_client: Client,
+    bookmarks: Arc<Mutex<Vec<Bookmark>>>,
+    storage_path: PathBuf,
+    config: HeadlessConfig,
+    request_gate: Arc<Mutex<()>>,
+    activity: Arc<Mutex<Vec<ActivityItem>>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HeadlessConfig {
+    /// Polling interval. Zero disables the background scheduler.
+    pub poll_interval: Duration,
+    pub auto_download: bool,
+    pub download_dir: PathBuf,
+    pub export_cbz: bool,
+    pub request_delay: Duration,
+    pub mangadex_language: Option<String>,
+}
+
+impl HeadlessConfig {
+    /// Read container-friendly settings from `HAKUNEKO_*` environment values.
+    pub fn from_env() -> Self {
+        let seconds = env_u64("HAKUNEKO_POLL_SECONDS", 6 * 60 * 60);
+        let delay_ms = env_u64("HAKUNEKO_REQUEST_DELAY_MS", 1200).max(900);
+        let mangadex_language = match std::env::var("HAKUNEKO_MANGADEX_LANG") {
+            Ok(value) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            }
+            Err(_) => Some("en".to_owned()),
+        };
+        Self {
+            poll_interval: Duration::from_secs(seconds),
+            auto_download: env_bool("HAKUNEKO_AUTO_DOWNLOAD", true),
+            download_dir: std::env::var_os("HAKUNEKO_DOWNLOAD_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/downloads")),
+            export_cbz: env_bool("HAKUNEKO_EXPORT_CBZ", true),
+            request_delay: Duration::from_millis(delay_ms),
+            mangadex_language,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct CheckReport {
+    updated: usize,
+    unchanged: usize,
+    initialized: usize,
+    downloaded: usize,
+    errors: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ActivityItem {
+    series: String,
+    chapter: String,
+    state: String,
+    detail: String,
+    updated_at: u64,
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: String,
+    #[serde(with = "provider_id_serde")]
+    #[serde(default)]
+    provider: Provider,
+}
+
+#[derive(Deserialize)]
+struct AddBookmark {
+    title: String,
+    url: String,
+    #[serde(with = "provider_id_serde")]
+    #[serde(default)]
+    provider: Provider,
+    #[serde(default)]
+    cover_url: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SearchResult {
+    title: String,
+    url: String,
+    #[serde(with = "provider_id_serde")]
+    provider: Provider,
+    cover_url: Option<String>,
+    bookmarked: bool,
+}
+
+mod provider_id_serde {
+    use crate::provider::Provider;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(provider: &Provider, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(provider.id())
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Provider, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match String::deserialize(deserializer)?.as_str() {
+            "weebcentral" | "weeb_central" => Ok(Provider::WeebCentral),
+            "mangadex" | "manga_dex" => Ok(Provider::MangaDex),
+            "mangapill" | "manga_pill" => Ok(Provider::MangaPill),
+            "kagane" => Ok(Provider::Kagane),
+            "mangadot" | "manga_dot" => Ok(Provider::MangaDot),
+            value => Err(serde::de::Error::custom(format!(
+                "unsupported provider `{value}`"
+            ))),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RemoteChapter {
+    id: String,
+    title: String,
+    url: Option<Url>,
+    mangadex: Option<mangadex::Chapter>,
+}
+
+/// Start the web UI and scheduled manga checks using explicit container config.
+/// Pass no address for loopback-only `127.0.0.1:8765`; a CLI may pass `0.0.0.0`
+/// to make the dashboard reachable through a container port mapping.
+pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConfig) -> Result<()> {
+    let address = address.unwrap_or(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8765));
+    let storage_path = bookmarks_path();
+    let bookmarks = read_bookmarks(&storage_path)?;
+    let client = Client::builder()
+        .user_agent("Mozilla/5.0 (compatible; RustyNeko/0.1)")
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let cover_client = Client::builder()
+        .user_agent("Mozilla/5.0 (compatible; RustyNeko/0.1)")
+        .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let state = AppState {
+        client,
+        cover_client,
+        bookmarks: Arc::new(Mutex::new(bookmarks)),
+        storage_path,
+        config,
+        request_gate: Arc::new(Mutex::new(())),
+        activity: Arc::new(Mutex::new(Vec::new())),
+    };
+    let app = Router::new()
+        .route("/", get(index))
+        .route("/api/health", get(health))
+        .route("/api/bookmarks", get(get_bookmarks))
+        .route("/api/covers/:provider/:id", get(get_cover))
+        .route("/api/bookmarks", post(add_bookmark))
+        .route("/api/bookmarks/import", post(import_hakuneko_bookmarks))
+        .route(
+            "/api/bookmarks/import-tachibk",
+            post(import_mihon_tachibk_bookmarks).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route("/api/mihon/extensions", get(list_mihon_extensions))
+        .route("/api/bookmarks/:id", delete(remove_bookmark))
+        .route(
+            "/api/bookmarks/:provider/:id",
+            delete(remove_bookmark_by_provider),
+        )
+        .route("/api/search", get(search_manga))
+        .route("/api/activity", get(get_activity))
+        .route("/api/check", post(check_bookmarks))
+        .route("/api/library", get(list_library))
+        .route("/api/library/pages", get(library_cbz_pages))
+        .route("/api/library/page", get(library_cbz_page))
+        .layer(DefaultBodyLimit::max(10 * 1024 * 1024))
+        .with_state(state.clone());
+    let listener = TcpListener::bind(address)
+        .await
+        .with_context(|| format!("bind local web dashboard at {address}"))?;
+    println!("RustyNeko web dashboard: http://{address}/");
+    if !state.config.poll_interval.is_zero() {
+        let scheduler_state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(scheduler_state.config.poll_interval).await;
+                let report = perform_check(&scheduler_state).await;
+                println!(
+                    "Scheduled manga check: {} updated, {} unchanged, {} downloaded, {} errors",
+                    report.updated,
+                    report.unchanged,
+                    report.downloaded,
+                    report.errors.len()
+                );
+            }
+        });
+    }
+    axum::serve(listener, app)
+        .await
+        .context("serve local dashboard")?;
+    Ok(())
+}
+
+async fn index() -> Html<&'static str> {
+    Html(HTML)
+}
+
+async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let (cached_covers, cover_bytes) = cover_cache_stats(&state.storage_path);
+    Json(serde_json::json!({
+        "ok": true,
+        "product": "RustyNeko",
+        "connector": "weebcentral, mangadex, mangapill, kagane, mangadot",
+        "scope": "manga",
+        "poll_interval_seconds": state.config.poll_interval.as_secs(),
+        "auto_download": state.config.auto_download,
+        "export_cbz": state.config.export_cbz,
+        "download_directory": state.config.download_dir,
+        "data_directory": state.storage_path.parent(),
+        "cached_covers": cached_covers,
+        "cover_cache_bytes": cover_bytes,
+        "request_delay_ms": state.config.request_delay.as_millis(),
+    }))
+}
+
+async fn get_bookmarks(State(state): State<AppState>) -> Json<Vec<Bookmark>> {
+    let mut bookmarks = state.bookmarks.lock().await.clone();
+    for bookmark in &mut bookmarks {
+        if bookmark.provider != Provider::MangaDex
+            && bookmark
+                .cover_url
+                .as_deref()
+                .is_some_and(|url| validated_cover_url(bookmark.provider, url).is_some())
+        {
+            if let Ok(id) = provider_series_id(bookmark.provider, &bookmark.url) {
+                bookmark.cover_url = Some(format!("/api/covers/{}/{}", bookmark.provider.id(), id));
+            } else {
+                bookmark.cover_url = None;
+            }
+        } else {
+            // MangaDex artwork is intentionally not fetched or exposed.
+            bookmark.cover_url = None;
+        }
+    }
+    Json(bookmarks)
+}
+
+async fn get_cover(
+    State(state): State<AppState>,
+    AxumPath((provider, id)): AxumPath<(String, String)>,
+) -> impl IntoResponse {
+    let Some(provider) = parse_provider(&provider) else {
+        return (StatusCode::NOT_FOUND, "cover not found").into_response();
+    };
+    let (cache_path, cover_url) = {
+        let bookmarks = state.bookmarks.lock().await;
+        let Some(bookmark) = bookmarks.iter().find(|bookmark| {
+            bookmark.provider == provider
+                && provider_series_id(bookmark.provider, &bookmark.url)
+                    .ok()
+                    .as_deref()
+                    == Some(id.as_str())
+        }) else {
+            return (StatusCode::NOT_FOUND, "cover not found").into_response();
+        };
+        let Some(raw_url) = bookmark.cover_url.as_deref() else {
+            return (StatusCode::NOT_FOUND, "cover not found").into_response();
+        };
+        let Some(url) = validated_cover_url(provider, raw_url) else {
+            return (StatusCode::NOT_FOUND, "cover not found").into_response();
+        };
+        (cover_cache_path(&state.storage_path, provider, &id), url)
+    };
+
+    let read_path = cache_path.clone();
+    if let Ok(Ok(bytes)) = tokio::task::spawn_blocking(move || fs::read(&read_path)).await {
+        return cover_response(bytes);
+    }
+
+    // Cover requests use the same gate as source searches and scans. Once the
+    // image is stored locally, further dashboard loads make no source request.
+    let gate = state.request_gate.lock().await;
+    let read_path = cache_path.clone();
+    if let Ok(Ok(bytes)) = tokio::task::spawn_blocking(move || fs::read(&read_path)).await {
+        return cover_response(bytes);
+    }
+    tokio::time::sleep(provider_delay(&state.config, provider)).await;
+    let response = match state.cover_client.get(cover_url).send().await {
+        Ok(response) if response.status().is_success() => response,
+        _ => return (StatusCode::BAD_GATEWAY, "cover source unavailable").into_response(),
+    };
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_COVER_DOWNLOAD_BYTES)
+    {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "cover image too large").into_response();
+    }
+    let mut response = response;
+    let mut source = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if source.len() + chunk.len() > MAX_COVER_DOWNLOAD_BYTES as usize {
+                    return (StatusCode::PAYLOAD_TOO_LARGE, "cover image too large")
+                        .into_response();
+                }
+                source.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return (StatusCode::BAD_GATEWAY, "cover source unavailable").into_response(),
+        }
+    }
+    drop(gate);
+
+    let write_path = cache_path.clone();
+    let result = tokio::task::spawn_blocking(
+        move || -> std::result::Result<Vec<u8>, (StatusCode, &'static str)> {
+            let encoded = encode_cover_webp(&source)
+                .map_err(|_| (StatusCode::UNPROCESSABLE_ENTITY, "invalid cover image"))?;
+            if let Some(parent) = write_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "cover cache unavailable"))?;
+                let mut temp = tempfile::NamedTempFile::new_in(parent)
+                    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "cover cache unavailable"))?;
+                temp.write_all(&encoded)
+                    .and_then(|_| temp.as_file().sync_all())
+                    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "cover cache unavailable"))?;
+                temp.persist(&write_path)
+                    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "cover cache unavailable"))?;
+            }
+            Ok(encoded)
+        },
+    )
+    .await;
+    match result {
+        Ok(Ok(encoded)) => cover_response(encoded),
+        Ok(Err((status, message))) => (status, message).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "cover cache unavailable").into_response(),
+    }
+}
+
+const MAX_COVER_DOWNLOAD_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_COVER_PIXELS: u64 = 40_000_000;
+
+fn encode_cover_webp(source: &[u8]) -> Result<Vec<u8>> {
+    use std::io::Cursor;
+
+    anyhow::ensure!(
+        !source.is_empty() && source.len() <= MAX_COVER_DOWNLOAD_BYTES as usize,
+        "invalid cover size"
+    );
+    let reader = ImageReader::new(Cursor::new(source)).with_guessed_format()?;
+    let (width, height) = reader.into_dimensions()?;
+    anyhow::ensure!(
+        width > 0 && height > 0 && u64::from(width) * u64::from(height) <= MAX_COVER_PIXELS,
+        "cover dimensions exceed limit"
+    );
+    let image = ImageReader::new(Cursor::new(source))
+        .with_guessed_format()?
+        .decode()?;
+    let thumbnail = image.thumbnail(360, 540).to_rgba8();
+    let mut encoded = Vec::new();
+    WebPEncoder::new_lossless(&mut encoded).write_image(
+        thumbnail.as_raw(),
+        thumbnail.width(),
+        thumbnail.height(),
+        ExtendedColorType::Rgba8,
+    )?;
+    Ok(encoded)
+}
+
+fn cover_response(bytes: Vec<u8>) -> axum::response::Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/webp"),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+fn parse_provider(raw: &str) -> Option<Provider> {
+    match raw {
+        "weebcentral" => Some(Provider::WeebCentral),
+        "mangadex" => Some(Provider::MangaDex),
+        "mangapill" => Some(Provider::MangaPill),
+        "kagane" => Some(Provider::Kagane),
+        "mangadot" => Some(Provider::MangaDot),
+        _ => None,
+    }
+}
+
+fn validated_cover_url(provider: Provider, raw: &str) -> Option<Url> {
+    let cover = Url::parse(raw).ok()?;
+    if cover.scheme() != "https" || !cover.username().is_empty() || cover.password().is_some() {
+        return None;
+    }
+    let allowed_host = match provider {
+        Provider::WeebCentral => matches!(
+            cover.host_str(),
+            Some("temp.compsci88.com" | "weebcentral.com")
+        ),
+        Provider::MangaPill => matches!(
+            cover.host_str(),
+            Some("cdn.readdetectiveconan.com" | "mangapill.com")
+        ),
+        Provider::MangaDex => false,
+        Provider::Kagane => matches!(
+            cover.host_str(),
+            Some("kagane.moe" | "kagane.org" | "kagane.net" | "kagane.cx")
+        ),
+        Provider::MangaDot => matches!(cover.host_str(), Some("mangadot.net" | "mangadot.to")),
+    };
+    allowed_host.then_some(cover)
+}
+
+fn cover_cache_path(storage_path: &std::path::Path, provider: Provider, id: &str) -> PathBuf {
+    let safe_id = id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    storage_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("covers")
+        .join(format!("{}-{safe_id}.webp", provider.id()))
+}
+
+fn cover_cache_stats(storage_path: &std::path::Path) -> (usize, u64) {
+    let directory = storage_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("covers");
+    let Ok(entries) = fs::read_dir(directory) else {
+        return (0, 0);
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let metadata = entry.metadata().ok()?;
+            (metadata.is_file() && entry.path().extension().is_some_and(|ext| ext == "webp"))
+                .then_some(metadata.len())
+        })
+        .fold((0usize, 0u64), |(count, bytes), size| {
+            (count + 1, bytes.saturating_add(size))
+        })
+}
+
+async fn search_manga(
+    State(state): State<AppState>,
+    Query(params): Query<SearchQuery>,
+) -> impl IntoResponse {
+    let query = params.q.trim();
+    if query.is_empty() || query.len() > 200 {
+        return (StatusCode::BAD_REQUEST, Json(Vec::<SearchResult>::new())).into_response();
+    }
+    let _gate = state.request_gate.lock().await;
+    if params.provider == Provider::WeebCentral {
+        tokio::time::sleep(state.config.request_delay).await;
+        let url = match Url::parse_with_params(
+            "https://weebcentral.com/search/data",
+            &[
+                ("text", query),
+                ("sort", "Best Match"),
+                ("order", "Ascending"),
+                ("official", "Any"),
+                ("display_mode", "Full Display"),
+                ("limit", "32"),
+                ("offset", "0"),
+            ],
+        ) {
+            Ok(url) => url,
+            Err(_) => {
+                return (StatusCode::BAD_REQUEST, Json(Vec::<SearchResult>::new())).into_response()
+            }
+        };
+        let response = state
+            .client
+            .get(url.clone())
+            .header(header::REFERER, "https://weebcentral.com/")
+            .header("hx-request", "true")
+            .header("hx-current-url", "https://weebcentral.com/search")
+            .send()
+            .await;
+        let body = match response.and_then(reqwest::Response::error_for_status) {
+            Ok(response) => match response.text().await {
+                Ok(body) => body,
+                Err(_) => {
+                    return (StatusCode::BAD_GATEWAY, Json(Vec::<SearchResult>::new()))
+                        .into_response()
+                }
+            },
+            Err(_) => {
+                return (StatusCode::BAD_GATEWAY, Json(Vec::<SearchResult>::new())).into_response()
+            }
+        };
+        let known_ids: std::collections::HashSet<String> = state
+            .bookmarks
+            .lock()
+            .await
+            .iter()
+            .filter(|bookmark| bookmark.provider == Provider::WeebCentral)
+            .filter_map(|bookmark| series_id(&bookmark.url).ok())
+            .collect();
+        let parsed = match connector::parse_search_results(&body, &url) {
+            Ok(results) => results,
+            Err(_) => {
+                return (StatusCode::BAD_GATEWAY, Json(Vec::<SearchResult>::new())).into_response()
+            }
+        };
+        let results = parsed
+            .into_iter()
+            .filter_map(|manga| {
+                let id = series_id(&manga.url).ok()?;
+                Some(SearchResult {
+                    title: manga.title,
+                    url: manga.url,
+                    provider: Provider::WeebCentral,
+                    cover_url: manga.cover_url,
+                    bookmarked: known_ids.contains(&id),
+                })
+            })
+            .collect::<Vec<_>>();
+        return (StatusCode::OK, Json(results)).into_response();
+    }
+
+    if params.provider == Provider::MangaPill {
+        tokio::time::sleep(state.config.request_delay).await;
+        let manga = match crate::mangapill::search(&state.client, query, 32).await {
+            Ok(results) => results,
+            Err(error) => {
+                eprintln!("MangaPill search failed: {error:#}");
+                return (StatusCode::BAD_GATEWAY, Json(Vec::<SearchResult>::new())).into_response();
+            }
+        };
+        let known_ids: std::collections::HashSet<String> = state
+            .bookmarks
+            .lock()
+            .await
+            .iter()
+            .filter(|bookmark| bookmark.provider == Provider::MangaPill)
+            .filter_map(|bookmark| provider_series_id(bookmark.provider, &bookmark.url).ok())
+            .collect();
+        let results = manga
+            .into_iter()
+            .map(|manga| {
+                let id = manga
+                    .url
+                    .path_segments()
+                    .and_then(|mut segments| segments.nth(1))
+                    .unwrap_or_default()
+                    .to_owned();
+                SearchResult {
+                    title: manga.title,
+                    url: manga.url.to_string(),
+                    provider: Provider::MangaPill,
+                    cover_url: manga.cover_url.map(|url| url.to_string()),
+                    bookmarked: known_ids.contains(&id),
+                }
+            })
+            .collect::<Vec<_>>();
+        return (StatusCode::OK, Json(results)).into_response();
+    }
+
+    if matches!(params.provider, Provider::Kagane | Provider::MangaDot) {
+        let delay = provider_delay(&state.config, params.provider);
+        if params.provider != Provider::Kagane {
+            tokio::time::sleep(delay).await;
+        }
+        let mangas = match params.provider {
+            Provider::Kagane => kagane::search_with_delay(&state.client, query, 32, delay)
+                .await
+                .map(|results| {
+                    results
+                        .into_iter()
+                        .map(|manga| (manga.title, manga.url, manga.cover_url))
+                        .collect::<Vec<_>>()
+                }),
+            Provider::MangaDot => mangadot::search(&state.client, query, 32)
+                .await
+                .map(|results| {
+                    results
+                        .into_iter()
+                        .map(|manga| (manga.title, manga.url, manga.cover_url))
+                        .collect::<Vec<_>>()
+                }),
+            _ => unreachable!(),
+        };
+        let mangas = match mangas {
+            Ok(results) => results,
+            Err(error) => {
+                eprintln!("{} search failed: {error:#}", params.provider.label());
+                return (StatusCode::BAD_GATEWAY, Json(Vec::<SearchResult>::new())).into_response();
+            }
+        };
+        let known_ids: std::collections::HashSet<String> = state
+            .bookmarks
+            .lock()
+            .await
+            .iter()
+            .filter(|bookmark| bookmark.provider == params.provider)
+            .filter_map(|bookmark| provider_series_id(bookmark.provider, &bookmark.url).ok())
+            .collect();
+        let results = mangas
+            .into_iter()
+            .map(|(title, url, cover_url)| {
+                let id = provider_series_id(params.provider, url.as_str()).unwrap_or_default();
+                SearchResult {
+                    title,
+                    url: url.to_string(),
+                    provider: params.provider,
+                    cover_url: cover_url.map(|url| url.to_string()),
+                    bookmarked: known_ids.contains(&id),
+                }
+            })
+            .collect::<Vec<_>>();
+        return (StatusCode::OK, Json(results)).into_response();
+    }
+
+    // MangaDex cover artwork is intentionally not returned to the browser.
+    let manga = match mangadex::search(&state.client, query, 32).await {
+        Ok(results) => results,
+        Err(error) => {
+            eprintln!("MangaDex search failed: {error:#}");
+            return (StatusCode::BAD_GATEWAY, Json(Vec::<SearchResult>::new())).into_response();
+        }
+    };
+    let known_ids: std::collections::HashSet<String> = state
+        .bookmarks
+        .lock()
+        .await
+        .iter()
+        .filter(|bookmark| bookmark.provider == Provider::MangaDex)
+        .filter_map(|bookmark| provider_series_id(bookmark.provider, &bookmark.url).ok())
+        .collect();
+    let results = manga
+        .into_iter()
+        .map(|manga| {
+            let url = format!("https://mangadex.org/title/{}", manga.id);
+            SearchResult {
+                title: manga.title,
+                url,
+                provider: Provider::MangaDex,
+                cover_url: None,
+                bookmarked: known_ids.contains(&manga.id.to_ascii_lowercase()),
+            }
+        })
+        .collect::<Vec<_>>();
+    (StatusCode::OK, Json(results)).into_response()
+}
+
+async fn add_bookmark(
+    State(state): State<AppState>,
+    Json(input): Json<AddBookmark>,
+) -> impl IntoResponse {
+    let Ok(id) = provider_series_id(input.provider, &input.url) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error":"URL de manga invalide pour cette source"})),
+        )
+            .into_response();
+    };
+    let Ok(url) = Url::parse(&input.url) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error":"URL invalide"})),
+        )
+            .into_response();
+    };
+    let title = input.title.trim();
+    if title.is_empty() || title.len() > 300 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error":"titre invalide"})),
+        )
+            .into_response();
+    }
+    let cover_url = input
+        .cover_url
+        .filter(|raw| validated_cover_url(input.provider, raw).is_some());
+    let mut bookmarks = state.bookmarks.lock().await;
+    if bookmarks.iter().any(|bookmark| {
+        bookmark.provider == input.provider
+            && provider_series_id(bookmark.provider, &bookmark.url)
+                .ok()
+                .as_deref()
+                == Some(id.as_str())
+    }) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error":"manga déjà suivi"})),
+        )
+            .into_response();
+    }
+    let bookmark = Bookmark {
+        title: title.to_owned(),
+        url: url.to_string(),
+        provider: input.provider,
+        latest: String::new(),
+        latest_id: String::new(),
+        cover_url,
+    };
+    bookmarks.push(bookmark.clone());
+    if let Err(error) = write_bookmarks(&state.storage_path, &bookmarks) {
+        bookmarks.pop();
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error":error.to_string()})),
+        )
+            .into_response();
+    }
+    (StatusCode::CREATED, Json(bookmark)).into_response()
+}
+
+async fn import_hakuneko_bookmarks(
+    State(state): State<AppState>,
+    bytes: Bytes,
+) -> impl IntoResponse {
+    let report = match crate::bookmark_import::parse_hakuneko_bookmarks(&bytes) {
+        Ok(report) => report,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": error.to_string()})),
+            )
+                .into_response()
+        }
+    };
+
+    let mut bookmarks = state.bookmarks.lock().await;
+    let previous = bookmarks.clone();
+    let mut known = bookmarks
+        .iter()
+        .filter_map(|bookmark| {
+            let id = provider_series_id(bookmark.provider, &bookmark.url).ok()?;
+            Some((bookmark.provider, id))
+        })
+        .collect::<std::collections::HashSet<_>>();
+    let mut imported = 0usize;
+    let mut duplicates = report.duplicates;
+    for item in report.bookmarks {
+        let Ok(id) = provider_series_id(item.provider, &item.url) else {
+            continue;
+        };
+        if !known.insert((item.provider, id)) {
+            duplicates += 1;
+            continue;
+        }
+        bookmarks.push(Bookmark {
+            title: item.title,
+            url: item.url,
+            provider: item.provider,
+            latest: String::new(),
+            latest_id: String::new(),
+            cover_url: None,
+        });
+        imported += 1;
+    }
+    if let Err(error) = write_bookmarks(&state.storage_path, &bookmarks) {
+        *bookmarks = previous;
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": error.to_string()})),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "imported": imported,
+            "duplicates": duplicates,
+            "unsupported": report.unsupported,
+            "unsupported_connectors": report.unsupported_connectors,
+            "total": bookmarks.len(),
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct MihonRepoQuery {
+    repo: Option<String>,
+    q: Option<String>,
+}
+
+async fn list_mihon_extensions(
+    State(state): State<AppState>,
+    Query(query): Query<MihonRepoQuery>,
+) -> impl IntoResponse {
+    let extensions =
+        match crate::mihon::fetch_extension_repo(&state.client, query.repo.as_deref()).await {
+            Ok(items) => items,
+            Err(error) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({"error": error.to_string()})),
+                )
+                    .into_response();
+            }
+        };
+    let needle = query.q.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+    let filtered = extensions
+        .into_iter()
+        .filter(|ext| {
+            needle.is_empty()
+                || ext.name.to_ascii_lowercase().contains(&needle)
+                || ext.pkg.to_ascii_lowercase().contains(&needle)
+                || ext
+                    .sources
+                    .iter()
+                    .any(|src| src.name.to_ascii_lowercase().contains(&needle))
+        })
+        .take(100)
+        .collect::<Vec<_>>();
+    (StatusCode::OK, Json(filtered)).into_response()
+}
+
+async fn import_mihon_tachibk_bookmarks(
+    State(state): State<AppState>,
+    bytes: Bytes,
+) -> impl IntoResponse {
+    let report = match crate::mihon::parse_tachibk_backup(&bytes) {
+        Ok(report) => report,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": error.to_string()})),
+            )
+                .into_response();
+        }
+    };
+
+    let mut bookmarks = state.bookmarks.lock().await;
+    let previous = bookmarks.clone();
+    let mut known = bookmarks
+        .iter()
+        .filter_map(|bookmark| {
+            let id = provider_series_id(bookmark.provider, &bookmark.url).ok()?;
+            Some((bookmark.provider, id))
+        })
+        .collect::<std::collections::HashSet<_>>();
+    let mut imported = 0usize;
+    let mut duplicates = report.duplicates;
+    for item in report.bookmarks {
+        let Ok(id) = provider_series_id(item.provider, &item.url) else {
+            continue;
+        };
+        if !known.insert((item.provider, id)) {
+            duplicates += 1;
+            continue;
+        }
+        bookmarks.push(Bookmark {
+            title: item.title,
+            url: item.url,
+            provider: item.provider,
+            latest: String::new(),
+            latest_id: String::new(),
+            cover_url: item.cover_url,
+        });
+        imported += 1;
+    }
+    if let Err(error) = write_bookmarks(&state.storage_path, &bookmarks) {
+        *bookmarks = previous;
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": error.to_string()})),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "imported": imported,
+            "duplicates": duplicates,
+            "unsupported": report.unsupported,
+            "unsupported_sources": report.unsupported_sources,
+            "total": bookmarks.len(),
+        })),
+    )
+        .into_response()
+}
+
+async fn remove_bookmark(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    remove_bookmark_inner(&state, Provider::WeebCentral, &id).await
+}
+
+async fn remove_bookmark_by_provider(
+    State(state): State<AppState>,
+    AxumPath((provider, id)): AxumPath<(String, String)>,
+) -> impl IntoResponse {
+    let provider = match provider.as_str() {
+        "weebcentral" => Provider::WeebCentral,
+        "mangadex" => Provider::MangaDex,
+        "mangapill" => Provider::MangaPill,
+        "kagane" => Provider::Kagane,
+        "mangadot" => Provider::MangaDot,
+        _ => return StatusCode::BAD_REQUEST,
+    };
+    remove_bookmark_inner(&state, provider, &id).await
+}
+
+async fn remove_bookmark_inner(state: &AppState, provider: Provider, id: &str) -> StatusCode {
+    let id = if provider == Provider::MangaDex {
+        let Ok(id) = normalize_uuid(id) else {
+            return StatusCode::BAD_REQUEST;
+        };
+        id
+    } else if !id.is_empty()
+        && id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '-')
+    {
+        id.to_owned()
+    } else {
+        return StatusCode::BAD_REQUEST;
+    };
+    let mut bookmarks = state.bookmarks.lock().await;
+    let previous = bookmarks.clone();
+    let before = bookmarks.len();
+    bookmarks.retain(|bookmark| {
+        bookmark.provider != provider
+            || provider_series_id(bookmark.provider, &bookmark.url)
+                .ok()
+                .as_deref()
+                != Some(id.as_str())
+    });
+    if before == bookmarks.len() {
+        return StatusCode::NOT_FOUND;
+    }
+    if let Err(error) = write_bookmarks(&state.storage_path, &bookmarks) {
+        *bookmarks = previous;
+        eprintln!("could not save removed bookmark: {error:#}");
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    }
+    StatusCode::NO_CONTENT
+}
+
+async fn get_activity(State(state): State<AppState>) -> Json<Vec<ActivityItem>> {
+    Json(state.activity.lock().await.clone())
+}
+
+fn series_id(raw: &str) -> Result<String> {
+    connector::series_id_from_str(raw)
+}
+
+fn provider_series_id(provider: Provider, raw: &str) -> Result<String> {
+    let url = Url::parse(raw)?;
+    let found =
+        Provider::from_series_url(raw).ok_or_else(|| anyhow::anyhow!("unsupported manga URL"))?;
+    anyhow::ensure!(
+        found == provider,
+        "URL does not match the selected provider"
+    );
+    provider
+        .series_id_from_url(&url)
+        .ok_or_else(|| anyhow::anyhow!("invalid series identifier"))
+}
+
+fn normalize_uuid(value: &str) -> Result<String> {
+    let url = Url::parse(&format!("https://mangadex.org/title/{value}"))?;
+    Provider::MangaDex
+        .series_id_from_url(&url)
+        .ok_or_else(|| anyhow::anyhow!("invalid UUID"))
+}
+
+async fn check_bookmarks(State(state): State<AppState>) -> impl IntoResponse {
+    (StatusCode::OK, Json(perform_check(&state).await))
+}
+
+async fn perform_check(state: &AppState) -> CheckReport {
+    let _request_gate = state.request_gate.lock().await;
+    let mut list = state.bookmarks.lock().await;
+    let mut report = CheckReport {
+        updated: 0,
+        unchanged: 0,
+        initialized: 0,
+        downloaded: 0,
+        errors: Vec::new(),
+    };
+    for (index, bookmark) in list.iter_mut().enumerate() {
+        set_activity(
+            state,
+            &bookmark.title,
+            "",
+            "checking",
+            "Vérification des chapitres",
+        )
+        .await;
+        if index > 0 {
+            tokio::time::sleep(state.config.request_delay).await;
+        }
+        let series_id = match provider_series_id(bookmark.provider, &bookmark.url) {
+            Ok(id) => id,
+            Err(error) => {
+                report.errors.push(format!("{}: {error}", bookmark.title));
+                set_activity(state, &bookmark.title, "", "error", error.to_string()).await;
+                continue;
+            }
+        };
+        let chapters = match load_remote_chapters(state, bookmark, &series_id).await {
+            Ok(chapters) if !chapters.is_empty() => chapters,
+            Ok(_) => {
+                report
+                    .errors
+                    .push(format!("{}: aucun chapitre trouvé", bookmark.title));
+                set_activity(state, &bookmark.title, "", "error", "Aucun chapitre trouvé").await;
+                continue;
+            }
+            Err(error) => {
+                report.errors.push(format!("{}: {error}", bookmark.title));
+                set_activity(state, &bookmark.title, "", "error", error.to_string()).await;
+                continue;
+            }
+        };
+        let newest = &chapters[0];
+        bookmark.latest_id = bookmark.provider.chapter_marker(&bookmark.latest_id);
+        if bookmark.latest_id.is_empty() {
+            bookmark.latest_id = newest.id.clone();
+            bookmark.latest = newest.title.clone();
+            report.initialized += 1;
+            set_activity(
+                state,
+                &bookmark.title,
+                &newest.title,
+                "initialized",
+                "Référence initialisée, historique ignoré",
+            )
+            .await;
+            continue;
+        }
+        if bookmark.latest_id == newest.id {
+            report.unchanged += 1;
+            set_activity(
+                state,
+                &bookmark.title,
+                &newest.title,
+                "up-to-date",
+                "Aucun nouveau chapitre",
+            )
+            .await;
+            continue;
+        }
+        let Some(old_index) = chapters
+            .iter()
+            .position(|chapter| chapter.id == bookmark.latest_id)
+        else {
+            // The marker disappeared from the source; reset to latest but never
+            // treat the entire back catalogue as fresh chapters.
+            bookmark.latest_id = newest.id.clone();
+            bookmark.latest = newest.title.clone();
+            report.errors.push(format!(
+                "{}: chapter marker was unavailable; baseline reset without downloading history",
+                bookmark.title
+            ));
+            set_activity(
+                state,
+                &bookmark.title,
+                &newest.title,
+                "warning",
+                "Marqueur introuvable, référence réinitialisée sans historique",
+            )
+            .await;
+            continue;
+        };
+        let mut new_chapters = chapters[..old_index].to_vec();
+        new_chapters.reverse(); // oldest first, preserving reading order
+        let mut completed = true;
+        if state.config.auto_download {
+            for chapter in &new_chapters {
+                if crate::archive::has_downloaded_chapter(
+                    &state.config.download_dir,
+                    bookmark.provider.id(),
+                    &series_id,
+                    &bookmark.title,
+                    &chapter.title,
+                    &chapter.id,
+                ) {
+                    set_activity(
+                        state,
+                        &bookmark.title,
+                        &chapter.title,
+                        "already-downloaded",
+                        "Chapitre déjà présent sur le NAS",
+                    )
+                    .await;
+                    continue;
+                }
+                set_activity(
+                    state,
+                    &bookmark.title,
+                    &chapter.title,
+                    "downloading",
+                    "Téléchargement en cours",
+                )
+                .await;
+                match download_chapter(state, chapter, bookmark.provider, &bookmark.title).await {
+                    Ok(()) => {
+                        report.downloaded += 1;
+                        set_activity(
+                            state,
+                            &bookmark.title,
+                            &chapter.title,
+                            "downloaded",
+                            "Chapitre téléchargé",
+                        )
+                        .await;
+                    }
+                    Err(error) => {
+                        report
+                            .errors
+                            .push(format!("{} · {}: {error}", bookmark.title, chapter.title));
+                        set_activity(
+                            state,
+                            &bookmark.title,
+                            &chapter.title,
+                            "error",
+                            error.to_string(),
+                        )
+                        .await;
+                        completed = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if completed {
+            bookmark.latest_id = newest.id.clone();
+            bookmark.latest = newest.title.clone();
+            report.updated += 1;
+            set_activity(
+                state,
+                &bookmark.title,
+                &newest.title,
+                "updated",
+                format!("{} nouveau(x) chapitre(s)", new_chapters.len()),
+            )
+            .await;
+        } else {
+            set_activity(
+                state,
+                &bookmark.title,
+                &newest.title,
+                "retry",
+                "Échec partiel : le prochain contrôle réessaiera",
+            )
+            .await;
+        }
+    }
+    if let Err(error) = write_bookmarks(&state.storage_path, &list) {
+        report
+            .errors
+            .push(format!("could not save bookmarks: {error}"));
+    }
+    report
+}
+
+async fn load_remote_chapters(
+    state: &AppState,
+    bookmark: &Bookmark,
+    series_id: &str,
+) -> Result<Vec<RemoteChapter>> {
+    match bookmark.provider {
+        Provider::WeebCentral => {
+            let series_url = Url::parse(&bookmark.url)?;
+            let list_url = series_url.join(&format!("/series/{series_id}/full-chapter-list"))?;
+            let response = state
+                .client
+                .get(list_url.clone())
+                .header(header::REFERER, bookmark.url.as_str())
+                .header("hx-request", "true")
+                .header("hx-current-url", bookmark.url.as_str())
+                .send()
+                .await?
+                .error_for_status()?;
+            let body = response.text().await?;
+            connector::parse_chapters(&body, &list_url).map(|chapters| {
+                chapters
+                    .into_iter()
+                    .map(|chapter| RemoteChapter {
+                        id: chapter.id,
+                        title: chapter.title,
+                        url: Some(chapter.url),
+                        mangadex: None,
+                    })
+                    .collect()
+            })
+        }
+        Provider::MangaDex => {
+            let chapters = mangadex::list_chapters(
+                &state.client,
+                series_id,
+                state.config.mangadex_language.as_deref(),
+            )
+            .await?;
+            Ok(chapters
+                .into_iter()
+                .map(|chapter| RemoteChapter {
+                    id: chapter.id.clone(),
+                    title: chapter.display_title(),
+                    url: None,
+                    mangadex: Some(chapter),
+                })
+                .collect())
+        }
+        Provider::MangaPill => {
+            tokio::time::sleep(state.config.request_delay).await;
+            let chapters = crate::mangapill::list_chapters(&state.client, &bookmark.url).await?;
+            Ok(chapters
+                .into_iter()
+                .map(|chapter| RemoteChapter {
+                    id: chapter.id,
+                    title: chapter.title,
+                    url: Some(chapter.url),
+                    mangadex: None,
+                })
+                .collect())
+        }
+        Provider::Kagane => {
+            let chapters = kagane::list_chapters_with_delay(
+                &state.client,
+                &bookmark.url,
+                provider_delay(&state.config, bookmark.provider),
+            )
+            .await?;
+            Ok(chapters
+                .into_iter()
+                .map(|chapter| RemoteChapter {
+                    id: chapter.id,
+                    title: chapter.title,
+                    url: Some(chapter.url),
+                    mangadex: None,
+                })
+                .collect())
+        }
+        Provider::MangaDot => {
+            tokio::time::sleep(provider_delay(&state.config, bookmark.provider)).await;
+            let chapters = mangadot::list_chapters(&state.client, &bookmark.url).await?;
+            Ok(chapters
+                .into_iter()
+                .map(|chapter| RemoteChapter {
+                    id: chapter.id,
+                    title: chapter.title,
+                    url: Some(chapter.url),
+                    mangadex: None,
+                })
+                .collect())
+        }
+    }
+}
+
+fn chapter_directory(
+    state: &AppState,
+    series_title: &str,
+    chapter_title: &str,
+    chapter_id: &str,
+) -> PathBuf {
+    crate::archive::chapter_output_directory(
+        &state.config.download_dir,
+        series_title,
+        chapter_title,
+        chapter_id,
+    )
+}
+
+async fn set_activity(
+    state: &AppState,
+    series: &str,
+    chapter: &str,
+    status: &str,
+    detail: impl Into<String>,
+) {
+    let updated_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut activity = state.activity.lock().await;
+    activity.insert(
+        0,
+        ActivityItem {
+            series: series.to_owned(),
+            chapter: chapter.to_owned(),
+            state: status.to_owned(),
+            detail: detail.into(),
+            updated_at,
+        },
+    );
+    activity.truncate(80);
+}
+
+async fn download_chapter(
+    state: &AppState,
+    chapter: &RemoteChapter,
+    provider: Provider,
+    series_title: &str,
+) -> Result<()> {
+    if provider == Provider::MangaDex {
+        return download_mangadex_chapter(state, chapter, series_title).await;
+    }
+    if provider == Provider::MangaPill {
+        return download_mangapill_chapter(state, chapter, series_title).await;
+    }
+    if provider == Provider::Kagane {
+        return download_kagane_chapter(state, chapter, series_title).await;
+    }
+    if provider == Provider::MangaDot {
+        return download_mangadot_chapter(state, chapter, series_title).await;
+    }
+    let chapter_url = chapter
+        .url
+        .as_ref()
+        .context("WeebCentral chapter URL missing")?;
+    tokio::time::sleep(state.config.request_delay).await;
+    let mut images_url = chapter_url.clone();
+    images_url
+        .path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("invalid chapter URL"))?
+        .pop_if_empty()
+        .push("images");
+    images_url.set_query(Some(
+        "is_prev=False&current_page=1&reading_style=long_strip",
+    ));
+    let response = state
+        .client
+        .get(images_url)
+        .header(header::REFERER, chapter_url.as_str())
+        .header("hx-request", "true")
+        .send()
+        .await?
+        .error_for_status()?;
+    let body = response.text().await?;
+    let image_urls = connector::parse_image_urls(&body, chapter_url)?;
+
+    let final_directory = chapter_directory(state, series_title, &chapter.title, &chapter.id);
+    let staging = state
+        .config
+        .export_cbz
+        .then(tempfile::tempdir)
+        .transpose()?;
+    let chapter_dir = staging
+        .as_ref()
+        .map(|directory| directory.path().to_owned())
+        .unwrap_or_else(|| final_directory.clone());
+    fs::create_dir_all(&chapter_dir)
+        .with_context(|| format!("create {}", chapter_dir.display()))?;
+    if !state.config.export_cbz {
+        let _ = tokio::fs::remove_file(chapter_dir.join(".complete")).await;
+    }
+    tokio::fs::write(chapter_dir.join(".in-progress"), b"downloading").await?;
+    for (index, image_url) in image_urls.iter().enumerate() {
+        let response = state
+            .client
+            .get(image_url.clone())
+            .header(header::REFERER, chapter_url.as_str())
+            .send()
+            .await?
+            .error_for_status()?;
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        anyhow::ensure!(
+            !content_type.starts_with("text/html"),
+            "image request returned HTML at page {}",
+            index + 1
+        );
+        let bytes = response.bytes().await?;
+        anyhow::ensure!(
+            !bytes.is_empty(),
+            "empty image response at page {}",
+            index + 1
+        );
+        let extension = connector::image_extension_from_content(image_url, &content_type, &bytes)
+            .context("could not determine downloaded image format")?;
+        let page_path = chapter_dir.join(format!("{:03}.{extension}", index + 1));
+        tokio::fs::write(&page_path, &bytes)
+            .await
+            .with_context(|| format!("write {}", page_path.display()))?;
+    }
+    if state.config.export_cbz {
+        let archive_path = crate::archive::chapter_archive_path(&final_directory);
+        crate::archive::publish_cbz(&chapter_dir, &archive_path, |target| {
+            crate::archive::create_cbz_from_dir(&chapter_dir, target, series_title, &chapter.title)
+        })?;
+    }
+    if state.config.export_cbz {
+        return Ok(());
+    }
+    tokio::fs::write(chapter_dir.join(".complete"), b"ok").await?;
+    let _ = tokio::fs::remove_file(chapter_dir.join(".in-progress")).await;
+    Ok(())
+}
+
+async fn download_mangapill_chapter(
+    state: &AppState,
+    remote: &RemoteChapter,
+    series_title: &str,
+) -> Result<()> {
+    let chapter_url = remote
+        .url
+        .as_ref()
+        .context("MangaPill chapter URL missing")?;
+    tokio::time::sleep(state.config.request_delay).await;
+    let page_urls = crate::mangapill::page_urls(&state.client, chapter_url.as_str()).await?;
+    anyhow::ensure!(
+        !page_urls.is_empty(),
+        "MangaPill chapter has no page images"
+    );
+
+    let final_directory = chapter_directory(state, series_title, &remote.title, &remote.id);
+    let staging = state
+        .config
+        .export_cbz
+        .then(tempfile::tempdir)
+        .transpose()?;
+    let chapter_dir = staging
+        .as_ref()
+        .map(|directory| directory.path().to_owned())
+        .unwrap_or_else(|| final_directory.clone());
+    fs::create_dir_all(&chapter_dir)
+        .with_context(|| format!("create {}", chapter_dir.display()))?;
+    let complete_marker = chapter_dir.join(".complete");
+    if !state.config.export_cbz {
+        let _ = tokio::fs::remove_file(&complete_marker).await;
+    }
+    let progress_marker = chapter_dir.join(".in-progress");
+    tokio::fs::write(&progress_marker, b"downloading").await?;
+
+    for (index, page_url) in page_urls.iter().enumerate() {
+        tokio::time::sleep(state.config.request_delay).await;
+        let response = state
+            .client
+            .get(page_url.clone())
+            .header(header::REFERER, chapter_url.as_str())
+            .send()
+            .await?
+            .error_for_status()?;
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        anyhow::ensure!(
+            !content_type.starts_with("text/html"),
+            "MangaPill returned HTML at page {} (possible site challenge)",
+            index + 1
+        );
+        let bytes = response.bytes().await?;
+        anyhow::ensure!(!bytes.is_empty(), "empty MangaPill page {}", index + 1);
+        let extension = connector::image_extension_from_content(page_url, &content_type, &bytes)
+            .context("could not determine MangaPill image format")?;
+        let page_path = chapter_dir.join(format!("{:03}.{extension}", index + 1));
+        tokio::fs::write(&page_path, &bytes)
+            .await
+            .with_context(|| format!("write {}", page_path.display()))?;
+    }
+
+    if state.config.export_cbz {
+        let archive_path = crate::archive::chapter_archive_path(&final_directory);
+        crate::archive::publish_cbz(&chapter_dir, &archive_path, |target| {
+            crate::archive::create_cbz_from_dir(&chapter_dir, target, series_title, &remote.title)
+        })?;
+    }
+    if state.config.export_cbz {
+        return Ok(());
+    }
+    tokio::fs::write(&complete_marker, b"ok").await?;
+    let _ = tokio::fs::remove_file(progress_marker).await;
+    Ok(())
+}
+
+async fn download_kagane_chapter(
+    state: &AppState,
+    remote: &RemoteChapter,
+    series_title: &str,
+) -> Result<()> {
+    let chapter_url = remote.url.as_ref().context("Kagane chapter URL missing")?;
+    let page_urls = kagane::page_urls_with_delay(
+        &state.client,
+        chapter_url.as_str(),
+        provider_delay(&state.config, Provider::Kagane),
+    )
+    .await?;
+    anyhow::ensure!(!page_urls.is_empty(), "Kagane chapter has no page images");
+    download_resolved_pages(
+        state,
+        remote,
+        series_title,
+        &page_urls,
+        chapter_url,
+        Some(chapter_url.origin().ascii_serialization()),
+        Provider::Kagane,
+    )
+    .await
+}
+
+async fn download_mangadot_chapter(
+    state: &AppState,
+    remote: &RemoteChapter,
+    series_title: &str,
+) -> Result<()> {
+    let chapter_url = remote
+        .url
+        .as_ref()
+        .context("MangaDot chapter URL missing")?;
+    tokio::time::sleep(provider_delay(&state.config, Provider::MangaDot)).await;
+    let page_urls = mangadot::page_urls(&state.client, chapter_url.as_str()).await?;
+    anyhow::ensure!(!page_urls.is_empty(), "MangaDot chapter has no page images");
+    download_resolved_pages(
+        state,
+        remote,
+        series_title,
+        &page_urls,
+        chapter_url,
+        None,
+        Provider::MangaDot,
+    )
+    .await
+}
+
+async fn download_resolved_pages(
+    state: &AppState,
+    remote: &RemoteChapter,
+    series_title: &str,
+    page_urls: &[Url],
+    referer: &Url,
+    origin: Option<String>,
+    provider: Provider,
+) -> Result<()> {
+    let final_directory = chapter_directory(state, series_title, &remote.title, &remote.id);
+    let staging = state
+        .config
+        .export_cbz
+        .then(tempfile::tempdir)
+        .transpose()?;
+    let chapter_dir = staging
+        .as_ref()
+        .map(|directory| directory.path().to_owned())
+        .unwrap_or_else(|| final_directory.clone());
+    fs::create_dir_all(&chapter_dir)
+        .with_context(|| format!("create {}", chapter_dir.display()))?;
+    if !state.config.export_cbz {
+        let _ = tokio::fs::remove_file(chapter_dir.join(".complete")).await;
+    }
+    tokio::fs::write(chapter_dir.join(".in-progress"), b"downloading").await?;
+    let delay = provider_delay(&state.config, provider);
+    for (index, page_url) in page_urls.iter().enumerate() {
+        tokio::time::sleep(delay).await;
+        let mut request = state
+            .client
+            .get(page_url.clone())
+            .header(header::REFERER, referer.as_str());
+        if let Some(origin) = origin.as_deref() {
+            request = request.header(header::ORIGIN, origin);
+        }
+        let response = request.send().await?.error_for_status()?;
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        anyhow::ensure!(
+            !content_type.starts_with("text/html"),
+            "{} returned HTML at page {} (possible site challenge)",
+            provider.label(),
+            index + 1
+        );
+        let bytes = response.bytes().await?;
+        anyhow::ensure!(
+            !bytes.is_empty(),
+            "empty {} page {}",
+            provider.label(),
+            index + 1
+        );
+        let extension = connector::image_extension_from_content(page_url, &content_type, &bytes)
+            .with_context(|| format!("could not determine {} image format", provider.label()))?;
+        let page_path = chapter_dir.join(format!("{:03}.{extension}", index + 1));
+        tokio::fs::write(&page_path, &bytes)
+            .await
+            .with_context(|| format!("write {}", page_path.display()))?;
+    }
+
+    if state.config.export_cbz {
+        let archive_path = crate::archive::chapter_archive_path(&final_directory);
+        crate::archive::publish_cbz(&chapter_dir, &archive_path, |target| {
+            crate::archive::create_cbz_from_dir(&chapter_dir, target, series_title, &remote.title)
+        })?;
+        return Ok(());
+    }
+    tokio::fs::write(chapter_dir.join(".complete"), b"ok").await?;
+    let _ = tokio::fs::remove_file(chapter_dir.join(".in-progress")).await;
+    Ok(())
+}
+
+fn provider_delay(config: &HeadlessConfig, provider: Provider) -> Duration {
+    match provider {
+        Provider::WeebCentral => Duration::from_millis(2500),
+        Provider::Kagane => config.request_delay.max(Duration::from_secs(20)),
+        _ => config.request_delay,
+    }
+}
+
+async fn download_mangadex_chapter(
+    state: &AppState,
+    remote: &RemoteChapter,
+    series_title: &str,
+) -> Result<()> {
+    let chapter = remote
+        .mangadex
+        .as_ref()
+        .context("MangaDex chapter metadata missing")?;
+    let pages = mangadex::chapter_pages(&state.client, &chapter.id).await?;
+    anyhow::ensure!(!pages.is_empty(), "MangaDex chapter has no pages");
+    let final_directory = chapter_directory(state, series_title, &remote.title, &chapter.id);
+    let staging = state
+        .config
+        .export_cbz
+        .then(tempfile::tempdir)
+        .transpose()?;
+    let chapter_dir = staging
+        .as_ref()
+        .map(|directory| directory.path().to_owned())
+        .unwrap_or_else(|| final_directory.clone());
+    fs::create_dir_all(&chapter_dir)
+        .with_context(|| format!("create {}", chapter_dir.display()))?;
+    if !state.config.export_cbz {
+        let _ = tokio::fs::remove_file(chapter_dir.join(".complete")).await;
+    }
+    tokio::fs::write(chapter_dir.join(".in-progress"), b"downloading").await?;
+    for (index, page_url) in pages.iter().enumerate() {
+        tokio::time::sleep(state.config.request_delay.max(Duration::from_millis(900))).await;
+        let response = state
+            .client
+            .get(page_url.clone())
+            .header(header::REFERER, "https://mangadex.org/")
+            .send()
+            .await?
+            .error_for_status()?;
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        anyhow::ensure!(
+            !content_type.starts_with("text/html"),
+            "MangaDex returned HTML at page {}",
+            index + 1
+        );
+        let bytes = response.bytes().await?;
+        anyhow::ensure!(!bytes.is_empty(), "empty MangaDex page {}", index + 1);
+        let extension = connector::image_extension_from_content(page_url, &content_type, &bytes)
+            .context("could not determine MangaDex image format")?;
+        tokio::fs::write(
+            chapter_dir.join(format!("{:03}.{extension}", index + 1)),
+            &bytes,
+        )
+        .await
+        .with_context(|| format!("write MangaDex page {}", index + 1))?;
+    }
+    if state.config.export_cbz {
+        let archive_path = crate::archive::chapter_archive_path(&final_directory);
+        crate::archive::publish_cbz(&chapter_dir, &archive_path, |target| {
+            let metadata = crate::archive::ComicMetadata {
+                volume: chapter.volume.as_deref(),
+                number: chapter.chapter_number.as_deref(),
+                translator: chapter.scanlation_group_name.as_deref(),
+                language: Some(&chapter.translated_language),
+            };
+            crate::archive::create_cbz_from_dir_with_metadata(
+                &chapter_dir,
+                target,
+                series_title,
+                &remote.title,
+                Some(&metadata),
+            )
+        })?;
+    }
+    if state.config.export_cbz {
+        return Ok(());
+    }
+    tokio::fs::write(chapter_dir.join(".complete"), b"ok").await?;
+    let _ = tokio::fs::remove_file(chapter_dir.join(".in-progress")).await;
+    Ok(())
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+fn env_bool(name: &str, default: bool) -> bool {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<bool>().ok())
+        .unwrap_or(default)
+}
+
+fn bookmarks_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("HAKUNEKO_DATA_DIR") {
+        return PathBuf::from(path).join("bookmarks.json");
+    }
+    dirs_next::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("RustyNeko")
+        .join("bookmarks.json")
+}
+
+fn read_bookmarks(path: &PathBuf) -> Result<Vec<Bookmark>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
+}
+
+fn write_bookmarks(path: &PathBuf, bookmarks: &[Bookmark]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    fs::create_dir_all(parent)?;
+    let bytes = serde_json::to_vec_pretty(bookmarks)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("create temporary bookmarks file in {}", parent.display()))?;
+    temporary
+        .write_all(&bytes)
+        .with_context(|| format!("write temporary bookmarks for {}", path.display()))?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("replace {}", path.display()))?;
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct LibrarySeries {
+    series: String,
+    chapters: Vec<LibraryChapter>,
+}
+
+#[derive(Serialize)]
+struct LibraryChapter {
+    file: String,
+    title: String,
+    size_bytes: u64,
+}
+
+#[derive(Deserialize)]
+struct LibraryChapterQuery {
+    series: String,
+    chapter: String,
+}
+
+#[derive(Deserialize)]
+struct LibraryPageQuery {
+    series: String,
+    chapter: String,
+    page: usize,
+}
+
+#[derive(Serialize)]
+struct LibraryPagesResponse {
+    series: String,
+    chapter: String,
+    page_count: usize,
+    pages: Vec<String>,
+}
+
+async fn list_library(State(state): State<AppState>) -> Json<Vec<LibrarySeries>> {
+    let root = state.config.download_dir.clone();
+    let result = tokio::task::spawn_blocking(move || scan_cbz_library(&root))
+        .await
+        .unwrap_or_default();
+    Json(result)
+}
+
+async fn library_cbz_pages(
+    State(state): State<AppState>,
+    Query(query): Query<LibraryChapterQuery>,
+) -> impl IntoResponse {
+    let path = match resolve_cbz_path(&state.config.download_dir, &query.series, &query.chapter) {
+        Ok(path) => path,
+        Err(status) => return status.into_response(),
+    };
+    let series = query.series;
+    let chapter = query.chapter;
+    match tokio::task::spawn_blocking(move || list_cbz_image_names(&path)).await {
+        Ok(Ok(pages)) => (
+            StatusCode::OK,
+            Json(LibraryPagesResponse {
+                series,
+                chapter,
+                page_count: pages.len(),
+                pages,
+            }),
+        )
+            .into_response(),
+        Ok(Err(_)) | Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn library_cbz_page(
+    State(state): State<AppState>,
+    Query(query): Query<LibraryPageQuery>,
+) -> impl IntoResponse {
+    let path = match resolve_cbz_path(&state.config.download_dir, &query.series, &query.chapter) {
+        Ok(path) => path,
+        Err(status) => return status.into_response(),
+    };
+    let page_index = query.page;
+    match tokio::task::spawn_blocking(move || read_cbz_page_bytes(&path, page_index)).await {
+        Ok(Ok(Some((mime, bytes)))) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CACHE_CONTROL, "private, max-age=300"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(Ok(None)) => StatusCode::NOT_FOUND.into_response(),
+        Ok(Err(_)) | Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+fn is_safe_segment(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && !value.contains('/')
+        && !value.contains('\\')
+        && !value.contains('\0')
+}
+
+fn resolve_cbz_path(
+    download_dir: &std::path::Path,
+    series: &str,
+    chapter: &str,
+) -> std::result::Result<PathBuf, StatusCode> {
+    if !is_safe_segment(series) || !is_safe_segment(chapter) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let is_cbz = std::path::Path::new(chapter)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cbz"));
+    if !is_cbz {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let canonical_root = download_dir
+        .canonicalize()
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let path = download_dir.join(series).join(chapter);
+    let canonical_path = path.canonicalize().map_err(|_| StatusCode::NOT_FOUND)?;
+    if !canonical_path.starts_with(&canonical_root) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if !canonical_path.is_file() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(canonical_path)
+}
+
+fn scan_cbz_library(root: &std::path::Path) -> Vec<LibrarySeries> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut series_list = Vec::new();
+    for entry in entries.flatten() {
+        let series_path = entry.path();
+        if !series_path.is_dir() {
+            continue;
+        }
+        let Some(series_name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(chapter_entries) = fs::read_dir(&series_path) else {
+            continue;
+        };
+        let mut chapters = Vec::new();
+        for chapter_entry in chapter_entries.flatten() {
+            let chapter_path = chapter_entry.path();
+            if !chapter_path.is_file() {
+                continue;
+            }
+            let is_cbz = chapter_path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("cbz"));
+            if !is_cbz {
+                continue;
+            }
+            let Some(file) = chapter_entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let title = chapter_path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or(&file)
+                .to_owned();
+            let size_bytes = chapter_entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+            chapters.push(LibraryChapter {
+                file,
+                title,
+                size_bytes,
+            });
+        }
+        if !chapters.is_empty() {
+            chapters.sort_by(|left, right| natural_cmp(&left.title, &right.title));
+            series_list.push(LibrarySeries {
+                series: series_name,
+                chapters,
+            });
+        }
+    }
+    series_list.sort_by(|left, right| {
+        left.series
+            .to_ascii_lowercase()
+            .cmp(&right.series.to_ascii_lowercase())
+    });
+    series_list
+}
+
+fn list_cbz_image_names(path: &std::path::Path) -> Result<Vec<String>> {
+    type CacheEntry = (PathBuf, u64, Option<std::time::SystemTime>, Vec<String>);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<CacheEntry>>> =
+        std::sync::OnceLock::new();
+
+    let meta = fs::metadata(path).ok();
+    let key = meta.as_ref().map(|m| (m.len(), m.modified().ok()));
+    if let Some((len, modified)) = key {
+        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        let guard = cache.lock().unwrap();
+        if let Some(entry) = guard
+            .iter()
+            .find(|entry| entry.0 == path && entry.1 == len && entry.2 == modified)
+        {
+            return Ok(entry.3.clone());
+        }
+    }
+
+    let file = fs::File::open(path)?;
+    let archive = zip::ZipArchive::new(file)?;
+    let mut pages = archive
+        .file_names()
+        .filter(|name| !name.ends_with('/') && crate::archive::is_image(std::path::Path::new(name)))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    pages.sort_by(|left, right| natural_cmp(left, right));
+
+    if let Some((len, modified)) = key {
+        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        let mut guard = cache.lock().unwrap();
+        guard.retain(|entry| entry.0 != path);
+        if guard.len() >= 32 {
+            guard.remove(0);
+        }
+        guard.push((path.to_path_buf(), len, modified, pages.clone()));
+    }
+    Ok(pages)
+}
+
+fn read_cbz_page_bytes(
+    path: &std::path::Path,
+    page_index: usize,
+) -> Result<Option<(&'static str, Vec<u8>)>> {
+    let pages = list_cbz_image_names(path)?;
+    let Some(name) = pages.get(page_index) else {
+        return Ok(None);
+    };
+    let file = fs::File::open(path)?;
+    let mut archive = zip::ZipArchive::new(file)?;
+    let entry = archive.by_name(name)?;
+    const MAX_PAGE_BYTES: u64 = 64 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    entry.take(MAX_PAGE_BYTES + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() as u64 <= MAX_PAGE_BYTES, "page too large");
+    Ok(Some((image_mime_type(name), bytes)))
+}
+
+fn natural_cmp(left: &str, right: &str) -> std::cmp::Ordering {
+    let mut a = left.as_bytes();
+    let mut b = right.as_bytes();
+    while !a.is_empty() && !b.is_empty() {
+        if a[0].is_ascii_digit() && b[0].is_ascii_digit() {
+            let a_len = a.iter().take_while(|byte| byte.is_ascii_digit()).count();
+            let b_len = b.iter().take_while(|byte| byte.is_ascii_digit()).count();
+            let a_num = &a[..a_len];
+            let b_num = &b[..b_len];
+            let a_trimmed = match a_num.iter().position(|&byte| byte != b'0') {
+                Some(idx) => &a_num[idx..],
+                None => &a_num[a_num.len()..],
+            };
+            let b_trimmed = match b_num.iter().position(|&byte| byte != b'0') {
+                Some(idx) => &b_num[idx..],
+                None => &b_num[b_num.len()..],
+            };
+            let cmp = a_trimmed
+                .len()
+                .cmp(&b_trimmed.len())
+                .then_with(|| a_trimmed.cmp(b_trimmed))
+                .then_with(|| a_num.len().cmp(&b_num.len()));
+            if cmp != std::cmp::Ordering::Equal {
+                return cmp;
+            }
+            a = &a[a_len..];
+            b = &b[b_len..];
+        } else {
+            let cmp = a[0].to_ascii_lowercase().cmp(&b[0].to_ascii_lowercase());
+            if cmp != std::cmp::Ordering::Equal {
+                return cmp;
+            }
+            a = &a[1..];
+            b = &b[1..];
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn image_mime_type(name: &str) -> &'static str {
+    match std::path::Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("avif") => "image/avif",
+        Some("jxl") => "image/jxl",
+        Some("bmp") => "image/bmp",
+        Some("tiff") => "image/tiff",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod library_reader_tests {
+    use super::*;
+    use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+
+    #[test]
+    fn cover_cache_is_provider_scoped_and_rejects_untrusted_urls() {
+        assert!(validated_cover_url(
+            Provider::WeebCentral,
+            "https://temp.compsci88.com/covers/example.jpg"
+        )
+        .is_some());
+        assert!(validated_cover_url(
+            Provider::WeebCentral,
+            "https://example.org/covers/example.jpg"
+        )
+        .is_none());
+        assert!(validated_cover_url(
+            Provider::WeebCentral,
+            "http://temp.compsci88.com/covers/example.jpg"
+        )
+        .is_none());
+        assert!(validated_cover_url(
+            Provider::MangaDex,
+            "https://temp.compsci88.com/covers/example.jpg"
+        )
+        .is_none());
+
+        let path = cover_cache_path(
+            std::path::Path::new("/data/bookmarks.json"),
+            Provider::WeebCentral,
+            "../../series/42",
+        );
+        assert_eq!(
+            path,
+            std::path::Path::new("/data/covers/weebcentral-______series_42.webp")
+        );
+    }
+
+    #[test]
+    fn cached_covers_are_resized_and_webp_encoded() {
+        use std::io::Cursor;
+
+        let source_image =
+            image::RgbaImage::from_pixel(900, 1200, image::Rgba([90, 120, 180, 255]));
+        let mut source = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(source_image)
+            .write_to(&mut source, image::ImageFormat::Png)
+            .unwrap();
+        let encoded = encode_cover_webp(source.get_ref()).unwrap();
+        assert_eq!(
+            image::guess_format(&encoded).unwrap(),
+            image::ImageFormat::WebP
+        );
+        let decoded = image::load_from_memory(&encoded).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (360, 480));
+    }
+
+    #[test]
+    fn nas_dashboard_stays_focused_on_downloads_and_administration() {
+        assert!(HTML.contains("id=\"page-library\""));
+        assert!(HTML.contains("id=\"page-admin\""));
+        assert!(HTML.contains("Ajouter un manga"));
+        assert!(HTML.contains("Activité récente"));
+        assert!(!HTML.contains("page-reader"));
+        assert!(!HTML.contains("Lecteur CBZ"));
+    }
+
+    #[test]
+    fn provider_selection_accepts_kagane_and_mangadot() {
+        let kagane: SearchQuery =
+            serde_json::from_str(r#"{"q":"one piece","provider":"kagane"}"#).unwrap();
+        let mangadot: SearchQuery =
+            serde_json::from_str(r#"{"q":"one piece","provider":"mangadot"}"#).unwrap();
+        assert_eq!(kagane.provider, Provider::Kagane);
+        assert_eq!(mangadot.provider, Provider::MangaDot);
+    }
+
+    #[test]
+    fn kagane_request_delay_has_twenty_second_floor() {
+        let config = HeadlessConfig {
+            poll_interval: Duration::ZERO,
+            auto_download: false,
+            download_dir: PathBuf::new(),
+            export_cbz: true,
+            request_delay: Duration::from_secs(2),
+            mangadex_language: Some("en".to_owned()),
+        };
+        assert_eq!(
+            provider_delay(&config, Provider::Kagane),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            provider_delay(&config, Provider::MangaDot),
+            Duration::from_secs(2)
+        );
+    }
+
+    #[test]
+    fn resolve_cbz_path_rejects_traversal_and_non_cbz() {
+        let temp = tempfile::tempdir().unwrap();
+        let series_dir = temp.path().join("GALAXIAS");
+        fs::create_dir_all(&series_dir).unwrap();
+        let cbz_path = series_dir.join("Chapter 1.cbz");
+        fs::write(&cbz_path, b"dummy").unwrap();
+
+        assert_eq!(
+            resolve_cbz_path(temp.path(), "../etc", "Chapter 1.cbz").unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            resolve_cbz_path(temp.path(), "GALAXIAS", "..\\secret.cbz").unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            resolve_cbz_path(temp.path(), "GALAXIAS", "Chapter 1.txt").unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            resolve_cbz_path(temp.path(), "GALAXIAS", "Missing.cbz").unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            resolve_cbz_path(temp.path(), "GALAXIAS", "Chapter 1.cbz").unwrap(),
+            cbz_path.canonicalize().unwrap()
+        );
+
+        let outside = tempfile::tempdir().unwrap();
+        let outside_cbz = outside.path().join("Secret.cbz");
+        fs::write(&outside_cbz, b"secret").unwrap();
+        let symlink_path = series_dir.join("Symlink.cbz");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_cbz, &symlink_path).unwrap();
+            assert_eq!(
+                resolve_cbz_path(temp.path(), "GALAXIAS", "Symlink.cbz").unwrap_err(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_file(&outside_cbz, &symlink_path).is_ok() {
+                assert_eq!(
+                    resolve_cbz_path(temp.path(), "GALAXIAS", "Symlink.cbz").unwrap_err(),
+                    StatusCode::BAD_REQUEST
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scans_library_and_reads_sorted_cbz_pages() {
+        let temp = tempfile::tempdir().unwrap();
+        let cbz_path = temp.path().join("GALAXIAS").join("Chapter 1.cbz");
+        fs::create_dir_all(cbz_path.parent().unwrap()).unwrap();
+        {
+            let file = fs::File::create(&cbz_path).unwrap();
+            let mut writer = ZipWriter::new(file);
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            writer.start_file("002.png", options).unwrap();
+            writer.write_all(b"page-two").unwrap();
+            writer.start_file("001.jpg", options).unwrap();
+            writer.write_all(b"page-one").unwrap();
+            writer.start_file("ComicInfo.xml", options).unwrap();
+            writer.write_all(b"<ComicInfo/>").unwrap();
+            writer.finish().unwrap();
+        }
+
+        let library = scan_cbz_library(temp.path());
+        assert_eq!(library.len(), 1);
+        assert_eq!(library[0].series, "GALAXIAS");
+        assert_eq!(library[0].chapters[0].file, "Chapter 1.cbz");
+
+        let pages = list_cbz_image_names(&cbz_path).unwrap();
+        assert_eq!(pages, vec!["001.jpg", "002.png"]);
+
+        let (mime, bytes) = read_cbz_page_bytes(&cbz_path, 1).unwrap().unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(bytes, b"page-two");
+        assert!(read_cbz_page_bytes(&cbz_path, 2).unwrap().is_none());
+    }
+
+    #[test]
+    fn natural_sorting_orders_chapters_and_pages_numerically() {
+        let temp = tempfile::tempdir().unwrap();
+        let series_dir = temp.path().join("GALAXIAS");
+        fs::create_dir_all(&series_dir).unwrap();
+
+        for name in ["Chapter 10.cbz", "Chapter 2.cbz", "Chapter 1.cbz"] {
+            let path = series_dir.join(name);
+            let file = fs::File::create(&path).unwrap();
+            let mut writer = ZipWriter::new(file);
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            for page in ["10.jpg", "2.jpg", "1.jpg"] {
+                writer.start_file(page, options).unwrap();
+                writer.write_all(b"img").unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let library = scan_cbz_library(temp.path());
+        let titles = library[0]
+            .chapters
+            .iter()
+            .map(|ch| ch.title.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(titles, vec!["Chapter 1", "Chapter 2", "Chapter 10"]);
+
+        let pages = list_cbz_image_names(&series_dir.join("Chapter 1.cbz")).unwrap();
+        assert_eq!(pages, vec!["1.jpg", "2.jpg", "10.jpg"]);
+    }
+}

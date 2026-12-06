@@ -1,0 +1,365 @@
+//! Theme presets and user palette persistence for the RustyNeko native UI.
+//!
+//! Colors are stored as packed `0xRRGGBB` integers so the config remains
+//! human-readable and independent from egui's internal serialization.
+
+use eframe::egui::{self, Color32, Stroke, Visuals};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+const CONFIG_FILE: &str = "theme.json";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThemeColors {
+    pub background: u32,
+    pub surface: u32,
+    pub surface_alt: u32,
+    pub border: u32,
+    pub text: u32,
+    pub muted_text: u32,
+    pub accent: u32,
+    pub accent_hover: u32,
+    pub success: u32,
+}
+
+impl ThemeColors {
+    pub const fn midnight() -> Self {
+        Self {
+            background: 0x11151D,
+            surface: 0x1B2230,
+            surface_alt: 0x252E3D,
+            border: 0x354153,
+            text: 0xF1F4FA,
+            muted_text: 0x9AA8BA,
+            accent: 0x8B7CFF,
+            accent_hover: 0xA69AFF,
+            success: 0x76D5AE,
+        }
+    }
+
+    pub const fn inkstone() -> Self {
+        Self {
+            background: 0x17191C,
+            surface: 0x22262B,
+            surface_alt: 0x30363D,
+            border: 0x414951,
+            text: 0xF2F1EE,
+            muted_text: 0xAAA9A5,
+            accent: 0xE2A34A,
+            accent_hover: 0xF2BC70,
+            success: 0x8BC9A1,
+        }
+    }
+
+    pub const fn plum() -> Self {
+        Self {
+            background: 0x17131D,
+            surface: 0x241C2D,
+            surface_alt: 0x34273F,
+            border: 0x4A3859,
+            text: 0xF6EFFB,
+            muted_text: 0xB6A6C3,
+            accent: 0xD17BEA,
+            accent_hover: 0xE39BF5,
+            success: 0x7ED6B1,
+        }
+    }
+
+    pub const fn canopy() -> Self {
+        Self {
+            background: 0x111B17,
+            surface: 0x192820,
+            surface_alt: 0x23372C,
+            border: 0x385548,
+            text: 0xE9F5EC,
+            muted_text: 0xA2BAAB,
+            accent: 0x89CD96,
+            accent_hover: 0xA9E2B1,
+            success: 0xA6DDBA,
+        }
+    }
+
+    pub const fn deep_sea() -> Self {
+        Self {
+            background: 0x0B1920,
+            surface: 0x102630,
+            surface_alt: 0x173541,
+            border: 0x2F5160,
+            text: 0xE3F4F7,
+            muted_text: 0x9DBAC3,
+            accent: 0x67CFE5,
+            accent_hover: 0x92E2F0,
+            success: 0x8EDAC1,
+        }
+    }
+
+    pub const fn ember() -> Self {
+        Self {
+            background: 0x1C1414,
+            surface: 0x2A1D1D,
+            surface_alt: 0x3A2827,
+            border: 0x59403D,
+            text: 0xFFF0E8,
+            muted_text: 0xCEADA5,
+            accent: 0xF39783,
+            accent_hover: 0xFFB4A3,
+            success: 0x9BD5AB,
+        }
+    }
+
+    pub(crate) fn color(value: u32) -> Color32 {
+        Color32::from_rgb(
+            ((value >> 16) & 0xFF) as u8,
+            ((value >> 8) & 0xFF) as u8,
+            (value & 0xFF) as u8,
+        )
+    }
+
+    pub fn to_egui(&self) -> Visuals {
+        let background = Self::color(self.background);
+        let surface = Self::color(self.surface);
+        let surface_alt = Self::color(self.surface_alt);
+        let border = Self::color(self.border);
+        let text = Self::color(self.text);
+        let accent = Self::color(self.accent);
+        let accent_hover = Self::color(self.accent_hover);
+        let hover_fill = surface_alt.lerp_to_gamma(accent, 0.16);
+        let selected_fill = surface_alt.lerp_to_gamma(accent, 0.28);
+
+        let mut visuals = Visuals::dark();
+        visuals.panel_fill = background;
+        visuals.window_fill = surface;
+        visuals.window_stroke = Stroke::new(1.0_f32, border);
+        visuals.extreme_bg_color = background.lerp_to_gamma(Color32::BLACK, 0.32);
+        visuals.faint_bg_color = surface;
+        visuals.widgets.noninteractive.bg_fill = surface;
+        visuals.widgets.noninteractive.weak_bg_fill = surface;
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, text);
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, border);
+        visuals.widgets.inactive.bg_fill = surface_alt;
+        visuals.widgets.inactive.weak_bg_fill = surface_alt;
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, text);
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, border);
+        visuals.widgets.hovered.bg_fill = hover_fill;
+        visuals.widgets.hovered.weak_bg_fill = hover_fill;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, text);
+        visuals.widgets.active.bg_fill = selected_fill;
+        visuals.widgets.active.weak_bg_fill = selected_fill;
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, accent_hover);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, text);
+        visuals.widgets.open.bg_fill = hover_fill;
+        visuals.widgets.open.weak_bg_fill = hover_fill;
+        visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, accent);
+        visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, text);
+        visuals.selection.bg_fill = selected_fill;
+        visuals.selection.stroke = Stroke::new(1.0_f32, text);
+        visuals.hyperlink_color = accent_hover;
+        visuals
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ThemeChoice {
+    #[default]
+    Midnight,
+    Inkstone,
+    Plum,
+    Canopy,
+    DeepSea,
+    Ember,
+    Custom,
+}
+
+impl ThemeChoice {
+    pub const ALL: [Self; 7] = [
+        Self::Midnight,
+        Self::Inkstone,
+        Self::Plum,
+        Self::Canopy,
+        Self::DeepSea,
+        Self::Ember,
+        Self::Custom,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Midnight => "Midnight",
+            Self::Inkstone => "Inkstone",
+            Self::Plum => "Plum",
+            Self::Canopy => "Canopée",
+            Self::DeepSea => "Océan",
+            Self::Ember => "Braise",
+            Self::Custom => "Personnalisé",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemeConfig {
+    pub choice: ThemeChoice,
+    pub custom: ThemeColors,
+}
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        Self {
+            choice: ThemeChoice::Midnight,
+            custom: ThemeColors::midnight(),
+        }
+    }
+}
+
+impl ThemeConfig {
+    pub fn colors(&self) -> ThemeColors {
+        match self.choice {
+            ThemeChoice::Midnight => ThemeColors::midnight(),
+            ThemeChoice::Inkstone => ThemeColors::inkstone(),
+            ThemeChoice::Plum => ThemeColors::plum(),
+            ThemeChoice::Canopy => ThemeColors::canopy(),
+            ThemeChoice::DeepSea => ThemeColors::deep_sea(),
+            ThemeChoice::Ember => ThemeColors::ember(),
+            ThemeChoice::Custom => self.custom.clone(),
+        }
+    }
+
+    pub fn apply(&self, ctx: &egui::Context) {
+        ctx.set_visuals(self.colors().to_egui());
+    }
+
+    pub fn load() -> Self {
+        fs::read(config_path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        self.save_to(&config_path())
+    }
+
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        temp.write_all(&bytes)?;
+        temp.flush()?;
+        temp.persist(path).map_err(|error| error.error)?;
+        Ok(())
+    }
+}
+
+pub fn config_path() -> PathBuf {
+    dirs_next::config_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("RustyNeko")
+        .join(CONFIG_FILE)
+}
+
+/// Parse a custom theme JSON file, accepting either `ThemeColors` or `ThemeConfig`
+/// and allowing colors as `0xRRGGBB` integers or `"#RRGGBB"` / `"0xRRGGBB"` strings.
+pub fn parse_theme_json(bytes: &[u8]) -> Result<ThemeColors, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|error| format!("JSON thème invalide : {error}"))?;
+    let object = value
+        .get("custom")
+        .and_then(serde_json::Value::as_object)
+        .or_else(|| value.as_object())
+        .ok_or_else(|| "Format de thème JSON invalide".to_owned())?;
+
+    let defaults = ThemeColors::midnight();
+    let read_color = |key: &str, fallback: u32| -> Result<u32, String> {
+        let Some(raw) = object.get(key) else {
+            return Ok(fallback);
+        };
+        if let Some(number) = raw.as_u64() {
+            return u32::try_from(number)
+                .map(|val| val & 0x00FF_FFFF)
+                .map_err(|_| format!("Couleur `{key}` invalide"));
+        }
+        if let Some(text) = raw.as_str() {
+            let trimmed = text.trim();
+            let hex = trimmed
+                .strip_prefix('#')
+                .or_else(|| trimmed.strip_prefix("0x"))
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .unwrap_or(trimmed);
+            if hex.len() == 6 && hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+                return u32::from_str_radix(hex, 16)
+                    .map_err(|_| format!("Couleur `{key}` invalide"));
+            }
+        }
+        Err(format!(
+            "Couleur `{key}` invalide (attendu #RRGGBB ou entier)"
+        ))
+    };
+
+    Ok(ThemeColors {
+        background: read_color("background", defaults.background)?,
+        surface: read_color("surface", defaults.surface)?,
+        surface_alt: read_color("surface_alt", defaults.surface_alt)?,
+        border: read_color("border", defaults.border)?,
+        text: read_color("text", defaults.text)?,
+        muted_text: read_color("muted_text", defaults.muted_text)?,
+        accent: read_color("accent", defaults.accent)?,
+        accent_hover: read_color("accent_hover", defaults.accent_hover)?,
+        success: read_color("success", defaults.success)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_to_atomically_writes_and_replaces_theme_config() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("theme.json");
+        let mut config = ThemeConfig::default();
+        config.save_to(&path).unwrap();
+
+        config.choice = ThemeChoice::Custom;
+        config.custom.accent = 0x123456;
+        config.save_to(&path).unwrap();
+
+        let bytes = fs::read(&path).unwrap();
+        let loaded: ThemeConfig = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(loaded.choice, ThemeChoice::Custom);
+        assert_eq!(loaded.custom.accent, 0x123456);
+    }
+
+    #[test]
+    fn parse_theme_json_supports_hex_strings_and_theme_config_wrapper() {
+        let direct = br##"{
+            "background": "#101214",
+            "accent": "0x38BDF8",
+            "success": 65280
+        }"##;
+        let parsed = parse_theme_json(direct).unwrap();
+        assert_eq!(parsed.background, 0x101214);
+        assert_eq!(parsed.accent, 0x38BDF8);
+        assert_eq!(parsed.success, 65280);
+        assert_eq!(parsed.surface, ThemeColors::midnight().surface);
+
+        let wrapped = br##"{
+            "choice": "Custom",
+            "custom": {
+                "background": "#010203",
+                "text": "#FAFAFA"
+            }
+        }"##;
+        let parsed_wrapped = parse_theme_json(wrapped).unwrap();
+        assert_eq!(parsed_wrapped.background, 0x010203);
+        assert_eq!(parsed_wrapped.text, 0xFAFAFA);
+    }
+}

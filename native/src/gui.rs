@@ -1,0 +1,5756 @@
+use crate::connector;
+use crate::mangadex;
+use crate::mangapill;
+use crate::provider::Provider;
+use crate::reader::{FitMode, ProgressStore, ReaderState};
+use crate::theme::{ThemeChoice, ThemeColors, ThemeConfig};
+use crate::{kagane, mangadot};
+use eframe::egui::{self, Align, Color32, RichText, Stroke, Vec2};
+use reqwest::{header, Client, Url};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
+
+const BASE: &str = "https://weebcentral.com";
+const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const FAVORITE_SCAN_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const INITIAL_FAVORITE_SCAN_DELAY: Duration = Duration::from_secs(30);
+
+fn remaining_favorite_scan_delay(last_scan_at: Option<SystemTime>, now: SystemTime) -> Duration {
+    let Some(last_scan_at) = last_scan_at else {
+        return INITIAL_FAVORITE_SCAN_DELAY;
+    };
+    match now.duration_since(last_scan_at) {
+        Ok(age) => FAVORITE_SCAN_INTERVAL.saturating_sub(age),
+        Err(_) => FAVORITE_SCAN_INTERVAL,
+    }
+}
+
+fn remaining_discovery_cache_ttl(fetched_at: Option<SystemTime>, now: SystemTime) -> Duration {
+    fetched_at
+        .and_then(|fetched_at| now.duration_since(fetched_at).ok())
+        .map(|age| DISCOVERY_CACHE_TTL.saturating_sub(age))
+        .unwrap_or_default()
+}
+
+fn scan_succeeded(error_count: usize) -> bool {
+    error_count == 0
+}
+
+fn background_poll_needed(
+    busy: bool,
+    search_in_progress: bool,
+    chapter_request_pending: bool,
+    scan_pending: usize,
+    download_active: bool,
+) -> bool {
+    busy || search_in_progress || chapter_request_pending || scan_pending > 0 || download_active
+}
+
+fn next_ui_repaint_delay(now: Instant, next_scan: Instant, background_work: bool) -> Duration {
+    if background_work {
+        Duration::from_millis(120)
+    } else {
+        next_scan.saturating_duration_since(now)
+    }
+}
+
+fn parse_discovery_response(body: &str, page_url: &Url) -> Result<Vec<Series>, String> {
+    let mangas =
+        connector::parse_homepage_results(body, page_url).map_err(|error| error.to_string())?;
+    if mangas.is_empty() {
+        return Err(
+            "WeebCentral n’a renvoyé aucun manga exploitable ; le cache existant est conservé"
+                .into(),
+        );
+    }
+    Ok(mangas
+        .into_iter()
+        .map(|manga| Series {
+            title: manga.title,
+            url: manga.url,
+            latest: String::new(),
+            provider: Provider::WeebCentral,
+            cover_url: manga.cover_url,
+            latest_id: String::new(),
+        })
+        .collect())
+}
+
+fn search_job(provider: Provider, query: &str) -> Result<Job, String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err("Saisis un titre à rechercher".into());
+    }
+    Ok(Job::Search {
+        provider,
+        query: query.to_owned(),
+    })
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Series {
+    title: String,
+    url: String,
+    latest: String,
+    #[serde(default)]
+    provider: Provider,
+    #[serde(default)]
+    cover_url: Option<String>,
+    #[serde(default)]
+    latest_id: String,
+}
+#[derive(Clone)]
+struct Chapter {
+    title: String,
+    url: String,
+    downloaded: bool,
+    provider: Provider,
+    scanlation_group_id: Option<String>,
+    scanlation_group_name: Option<String>,
+}
+const CHAPTER_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const CHAPTER_CACHE_CAPACITY: usize = 64;
+const CHAPTER_ACTION_BUTTON_SIZE: [f32; 2] = [108.0, 30.0];
+
+struct CachedChapters {
+    loaded_at: Instant,
+    chapters: Vec<Chapter>,
+}
+
+impl CachedChapters {
+    fn is_fresh(&self) -> bool {
+        self.loaded_at.elapsed() < CHAPTER_CACHE_TTL
+    }
+}
+
+struct DownloadEntry {
+    url: String,
+    title: String,
+    state: DownloadState,
+    pages: Option<(usize, usize)>,
+}
+
+impl DownloadEntry {
+    fn completed_in(&self, chapter_url: &str, directory: &Path) -> bool {
+        self.url == chapter_url
+            && matches!(&self.state, DownloadState::Complete(path)
+                if path.starts_with(directory) && path.exists())
+    }
+}
+
+enum DownloadState {
+    Queued,
+    Running,
+    Complete(PathBuf),
+    Failed(String),
+}
+
+impl DownloadState {
+    fn active(&self) -> bool {
+        matches!(self, Self::Queued | Self::Running)
+    }
+}
+
+enum Message {
+    DownloadStarted(String),
+    DownloadProgress(String, usize, usize),
+    DownloadFailed(String, String),
+    Search(Vec<Series>),
+    Discovery(Vec<Series>),
+    Chapters {
+        series_url: String,
+        output_directory: PathBuf,
+        scan: bool,
+        chapters: Vec<Chapter>,
+    },
+    ScanFailed(String, String),
+    Downloaded {
+        path: String,
+        chapter_url: String,
+    },
+    LocalChapters(PathBuf, Vec<LocalChapter>),
+    Error(Option<String>, String),
+}
+
+#[derive(Clone)]
+struct NotifySender {
+    tx: Sender<Message>,
+    ctx: Option<egui::Context>,
+}
+
+impl NotifySender {
+    fn send(&self, msg: Message) -> Result<(), mpsc::SendError<Message>> {
+        let result = self.tx.send(msg);
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint();
+        }
+        result
+    }
+}
+enum Job {
+    Search {
+        provider: Provider,
+        query: String,
+    },
+    Discover,
+    Chapters {
+        provider: Provider,
+        series_url: String,
+        series_title: String,
+    },
+    Check {
+        provider: Provider,
+        series_url: String,
+        series_title: String,
+    },
+    Download {
+        provider: Provider,
+        url: String,
+        series_url: String,
+        series_title: String,
+        chapter_title: String,
+        scanlation_group_id: Option<String>,
+        scanlation_group_name: Option<String>,
+    },
+}
+
+impl Job {
+    fn provider(&self) -> Provider {
+        match self {
+            Self::Search { provider, .. }
+            | Self::Chapters { provider, .. }
+            | Self::Check { provider, .. }
+            | Self::Download { provider, .. } => *provider,
+            Self::Discover => Provider::WeebCentral,
+        }
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct Preferences {
+    request_delay_ms: u64,
+    export_cbz: bool,
+    download_directory: String,
+    connector_delays: Option<ConnectorDelays>,
+    bookmarks_file: String,
+    #[serde(default)]
+    series_directories: HashMap<String, String>,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            request_delay_ms: 1200,
+            export_cbz: true,
+            download_directory: String::new(),
+            connector_delays: None,
+            bookmarks_file: String::new(),
+            series_directories: HashMap::new(),
+        }
+    }
+}
+
+fn resolve_series_output_directory(
+    base: &Path,
+    series_directories: &HashMap<String, String>,
+    series_url: Option<&str>,
+) -> PathBuf {
+    series_url
+        .and_then(|url| series_directories.get(url))
+        .and_then(|raw| normalize_directory_input(raw))
+        .unwrap_or_else(|| base.to_path_buf())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct ConnectorDelays {
+    weebcentral_ms: u64,
+    mangadex_ms: u64,
+    mangapill_ms: u64,
+    kagane_ms: u64,
+    mangadot_ms: u64,
+}
+
+impl Default for ConnectorDelays {
+    fn default() -> Self {
+        Self {
+            weebcentral_ms: 2500,
+            mangadex_ms: 1600,
+            mangapill_ms: 1200,
+            kagane_ms: 20_000,
+            mangadot_ms: 1200,
+        }
+    }
+}
+
+impl ConnectorDelays {
+    fn for_provider(self, provider: Provider) -> u64 {
+        match provider {
+            Provider::WeebCentral => self.weebcentral_ms,
+            Provider::MangaDex => self.mangadex_ms.max(1600),
+            Provider::MangaPill => self.mangapill_ms.max(900),
+            Provider::Kagane => self.kagane_ms.max(20_000),
+            Provider::MangaDot => self.mangadot_ms.max(900),
+        }
+    }
+
+    fn from_legacy(request_delay_ms: u64) -> Self {
+        Self {
+            weebcentral_ms: request_delay_ms,
+            mangadex_ms: request_delay_ms.max(1600),
+            mangapill_ms: request_delay_ms.max(900),
+            kagane_ms: request_delay_ms.max(20_000),
+            mangadot_ms: request_delay_ms.max(900),
+        }
+    }
+}
+
+pub fn launch() -> eframe::Result<()> {
+    launch_with_initial_cbz(None)
+}
+
+pub fn launch_reader(path: PathBuf) -> eframe::Result<()> {
+    launch_with_initial_cbz(Some(path))
+}
+
+fn launch_with_initial_cbz(initial_cbz: Option<PathBuf>) -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1180.0, 780.0])
+            .with_min_inner_size([760.0, 500.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "RustyNeko",
+        options,
+        Box::new(move |cc| {
+            style(&cc.egui_ctx);
+            egui_extras::install_image_loaders(&cc.egui_ctx);
+            let mut app = App::new_with_context(Some(cc.egui_ctx.clone()));
+            app.theme_config.apply(&cc.egui_ctx);
+            if let Some(path) = initial_cbz.clone() {
+                let id = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or("cbz")
+                    .to_owned();
+                app.open_reader(id, path);
+            }
+            Ok(Box::new(app))
+        }),
+    )
+}
+
+fn app_version_label() -> &'static str {
+    static LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    LABEL.get_or_init(|| {
+        let profile = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
+        let built_at = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.metadata().ok())
+            .and_then(|meta| meta.modified().ok())
+            .map(|modified| {
+                let dt = chrono::DateTime::<chrono::Local>::from(modified);
+                format!(" · compilé le {}", dt.format("%d/%m/%Y %H:%M"))
+            })
+            .unwrap_or_default();
+        format!(
+            "Version {} ({}{})",
+            env!("CARGO_PKG_VERSION"),
+            profile,
+            built_at
+        )
+    })
+}
+
+fn style(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = Color32::from_rgb(15, 18, 27);
+    v.window_fill = Color32::from_rgb(22, 26, 37);
+    v.extreme_bg_color = Color32::from_rgb(10, 12, 19);
+    v.widgets.noninteractive.bg_fill = Color32::from_rgb(23, 28, 40);
+    v.widgets.inactive.bg_fill = Color32::from_rgb(31, 37, 52);
+    v.widgets.hovered.bg_fill = Color32::from_rgb(45, 54, 75);
+    v.widgets.active.bg_fill = Color32::from_rgb(84, 76, 222);
+    v.selection.bg_fill = Color32::from_rgb(103, 91, 246);
+    ctx.set_visuals(v);
+    let mut s = (*ctx.style()).clone();
+    s.spacing.item_spacing = Vec2::new(9.0, 7.0);
+    s.spacing.scroll = egui::style::ScrollStyle::solid();
+    s.visuals.widgets.active.bg_stroke = Stroke::NONE;
+    ctx.set_style(s);
+}
+
+type LocalChapterCache = HashMap<PathBuf, (u64, Option<SystemTime>, usize)>;
+
+struct App {
+    rx: Receiver<Message>,
+    jobs: Sender<Job>,
+    download_jobs: Sender<Job>,
+    scan_jobs: Sender<Job>,
+    scan_pending: usize,
+    scan_total: usize,
+    scan_errors: usize,
+    next_scan: Instant,
+    notifications_open: bool,
+    notifications_unread: bool,
+    notifications_state_path: PathBuf,
+    last_scan_at: Option<SystemTime>,
+    queue: Vec<DownloadEntry>,
+    queue_open: bool,
+    delay: Arc<Mutex<ConnectorDelays>>,
+    cbz: Arc<AtomicBool>,
+    output_dir: Arc<Mutex<PathBuf>>,
+    series_directories: Arc<Mutex<HashMap<String, String>>>,
+    reset_chapter_scroll: bool,
+    query: String,
+    search_provider: Provider,
+    search_in_progress: bool,
+    search_error: Option<String>,
+    hakuneko_bookmarks_path: String,
+    bookmarks_file: String,
+    bookmarks_path: PathBuf,
+    preferences_path: PathBuf,
+    results: Vec<Series>,
+    discoveries: Vec<Series>,
+    discovery_fetched_at: Option<SystemTime>,
+    discovery_attempt: Option<Instant>,
+    chapters: Vec<Chapter>,
+    chapter_cache: HashMap<String, CachedChapters>,
+    chapter_requests_in_flight: HashSet<String>,
+    bookmarks: Vec<Series>,
+    selected: Option<Series>,
+    section: usize,
+    status: String,
+    busy: bool,
+    request_delays: ConnectorDelays,
+    export_cbz: bool,
+    download_directory: String,
+    downloads: Vec<String>,
+    only_missing: bool,
+    new_chapters: Vec<(Series, String)>,
+    reader: Option<ReaderState>,
+    reader_image_uri: Option<String>,
+    local_chapters: Vec<LocalChapter>,
+    local_refresh: Option<std::time::Instant>,
+    local_tx: NotifySender,
+    local_chapter_cache: Arc<Mutex<LocalChapterCache>>,
+    local_scan_in_flight: Arc<AtomicBool>,
+    has_event_wakeup: bool,
+    reader_progress: ProgressStore,
+    progress_path: PathBuf,
+    theme_config: ThemeConfig,
+    theme_save_deadline: Option<Instant>,
+}
+
+struct DownloadSettingsFrame {
+    directory_sync: Option<Result<bool, String>>,
+    #[cfg(test)]
+    cbz_rect: egui::Rect,
+    #[cfg(test)]
+    first_delay_slider_rect: egui::Rect,
+}
+
+impl App {
+    #[allow(dead_code)]
+    fn new() -> Self {
+        Self::new_with_context(None)
+    }
+
+    fn new_with_context(egui_ctx: Option<egui::Context>) -> Self {
+        let (_tx, rx) = mpsc::channel();
+        let notify_tx = NotifySender {
+            tx: _tx,
+            ctx: egui_ctx.clone(),
+        };
+        let (job_tx, job_rx) = mpsc::channel();
+        let (download_jobs, download_rx) = mpsc::channel();
+        let (scan_jobs, scan_rx) = mpsc::channel();
+        let preferences_file = preferences_path();
+        let preferences = load_preferences_from(&preferences_file);
+        let request_delays = preferences
+            .connector_delays
+            .unwrap_or_else(|| ConnectorDelays::from_legacy(preferences.request_delay_ms));
+        let delay = Arc::new(Mutex::new(request_delays));
+        let cbz = Arc::new(AtomicBool::new(preferences.export_cbz));
+        let connector_gates = Arc::new(Mutex::new(HashMap::<Provider, Arc<Mutex<()>>>::new()));
+        let download_path = resolve_download_directory(&preferences);
+        let download_directory = download_path.display().to_string();
+        let startup_status = if download_path.is_dir() {
+            "Prêt".to_owned()
+        } else {
+            std::fs::create_dir_all(&download_path)
+                .map(|_| "Prêt".to_owned())
+                .unwrap_or_else(|error| format!("Dossier de téléchargement indisponible : {error}"))
+        };
+        let output_dir = Arc::new(Mutex::new(PathBuf::from(&download_directory)));
+        let series_directories = Arc::new(Mutex::new(preferences.series_directories.clone()));
+        for receiver in [job_rx, download_rx, scan_rx] {
+            let worker_tx = notify_tx.clone();
+            let worker_delay = delay.clone();
+            let worker_cbz = cbz.clone();
+            let worker_output_dir = output_dir.clone();
+            let worker_series_dirs = series_directories.clone();
+            let worker_connector_gates = connector_gates.clone();
+            thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let client = Client::builder()
+                    .user_agent("Mozilla/5.0 RustyNeko/0.1")
+                    .timeout(Duration::from_secs(90))
+                    .build()
+                    .unwrap();
+                while let Ok(job) = receiver.recv() {
+                    let scan = matches!(&job, Job::Check { .. });
+                    let series_url = match &job {
+                        Job::Chapters { series_url, .. }
+                        | Job::Check { series_url, .. }
+                        | Job::Download { series_url, .. } => Some(series_url.clone()),
+                        _ => None,
+                    };
+                    let download_url = match &job {
+                        Job::Download { url, .. } => Some(url.clone()),
+                        _ => None,
+                    };
+                    if let Some(url) = &download_url {
+                        let _ = worker_tx.send(Message::DownloadStarted(url.clone()));
+                    }
+                    let request_delay_ms =
+                        worker_delay.lock().unwrap().for_provider(job.provider());
+                    let provider = job.provider();
+                    // Keep manual interactive jobs (search, discovery, chapters) free of the
+                    // per-provider lock so long downloads or background scans do not stall UI jobs.
+                    let is_manual = matches!(
+                        job,
+                        Job::Search { .. } | Job::Discover | Job::Chapters { .. }
+                    );
+                    let connector_gate = (!is_manual).then(|| {
+                        worker_connector_gates
+                            .lock()
+                            .unwrap()
+                            .entry(provider)
+                            .or_insert_with(|| Arc::new(Mutex::new(())))
+                            .clone()
+                    });
+                    let _connector_guard = connector_gate.as_ref().map(|gate| gate.lock().unwrap());
+                    if !is_manual && job.provider() != Provider::Kagane {
+                        thread::sleep(Duration::from_millis(request_delay_ms));
+                    }
+                    // Release the configuration lock before network work so the
+                    // dashboard can read the destination while a chapter downloads.
+                    let job_output_directory = {
+                        let base = worker_output_dir.lock().unwrap().clone();
+                        let dirs = worker_series_dirs.lock().unwrap();
+                        resolve_series_output_directory(&base, &dirs, series_url.as_deref())
+                    };
+                    let result = runtime.block_on(run_job(
+                        &client,
+                        job,
+                        &worker_tx,
+                        request_delay_ms,
+                        worker_cbz.load(Ordering::Relaxed),
+                        job_output_directory,
+                    ));
+                    if let Err(e) = result {
+                        let message = match download_url {
+                            Some(url) => Message::DownloadFailed(url, e),
+                            None if scan => Message::ScanFailed(series_url.unwrap_or_default(), e),
+                            None => Message::Error(series_url, e),
+                        };
+                        let _ = worker_tx.send(message);
+                    }
+                }
+            });
+        }
+        let cached_discovery = std::fs::read(discovery_cache_path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<DiscoveryCache>(&bytes).ok());
+        let bookmarks_path = if preferences.bookmarks_file.trim().is_empty() {
+            data_path()
+        } else {
+            PathBuf::from(&preferences.bookmarks_file)
+        };
+        let bookmarks_file = bookmarks_path.display().to_string();
+        let bookmarks = load_bookmarks(&bookmarks_path);
+        let mut new_chapters = load_notifications();
+        retain_followed_notifications(&mut new_chapters, &bookmarks);
+        let notifications_state_path = notifications_state_path();
+        let notifications_unread =
+            load_notifications_unread(&notifications_state_path, !new_chapters.is_empty())
+                && !new_chapters.is_empty();
+        let last_scan_at = load_last_scan(&last_scan_path());
+        Self {
+            rx,
+            jobs: job_tx,
+            download_jobs,
+            scan_jobs,
+            scan_pending: 0,
+            scan_total: 0,
+            scan_errors: 0,
+            next_scan: Instant::now()
+                + remaining_favorite_scan_delay(last_scan_at, SystemTime::now()),
+            notifications_open: false,
+            notifications_unread,
+            notifications_state_path,
+            last_scan_at,
+            queue: Vec::new(),
+            queue_open: false,
+            delay,
+            cbz,
+            output_dir,
+            series_directories,
+            reset_chapter_scroll: false,
+            query: String::new(),
+            search_provider: Provider::WeebCentral,
+            search_in_progress: false,
+            search_error: None,
+            hakuneko_bookmarks_path: String::new(),
+            bookmarks_file,
+            bookmarks_path,
+            preferences_path: preferences_file,
+            results: vec![],
+            discovery_fetched_at: cached_discovery.as_ref().map(|cache| cache.fetched_at),
+            discoveries: cached_discovery
+                .map(|cache| cache.series)
+                .unwrap_or_default(),
+            discovery_attempt: None,
+            chapters: vec![],
+            chapter_cache: HashMap::new(),
+            chapter_requests_in_flight: HashSet::new(),
+            bookmarks,
+            selected: None,
+            section: 0,
+            status: startup_status,
+            busy: false,
+            request_delays,
+            export_cbz: preferences.export_cbz,
+            download_directory,
+            downloads: vec![],
+            only_missing: false,
+            new_chapters,
+            reader: None,
+            reader_image_uri: None,
+            local_chapters: Vec::new(),
+            local_refresh: None,
+            local_tx: notify_tx,
+            local_chapter_cache: Arc::new(Mutex::new(HashMap::new())),
+            local_scan_in_flight: Arc::new(AtomicBool::new(false)),
+            has_event_wakeup: egui_ctx.is_some(),
+            progress_path: progress_path(),
+            reader_progress: ProgressStore::load(&progress_path()),
+            theme_config: ThemeConfig::load(),
+            theme_save_deadline: None,
+        }
+    }
+    fn navigation(&mut self, ui: &mut egui::Ui) {
+        let current = match self.section {
+            0 => 0,
+            4 => 4,
+            6 => 6,
+            _ => 1,
+        };
+        let tabs = [
+            (0, "Accueil"),
+            (1, "Bibliothèque"),
+            (4, "Paramètres"),
+            (6, "Thèmes"),
+        ];
+        for (section, label) in tabs {
+            if ui.selectable_label(current == section, label).clicked() {
+                self.section = section;
+            }
+        }
+        let pending = self
+            .queue
+            .iter()
+            .filter(|entry| entry.state.active())
+            .count();
+        let label = if pending == 0 {
+            "Téléchargements".to_owned()
+        } else {
+            format!("Téléchargements ({pending})")
+        };
+        if ui.selectable_label(self.queue_open, label).clicked() {
+            self.queue_open = !self.queue_open;
+        }
+    }
+
+    fn send(&mut self, job: Job) {
+        let is_search = matches!(&job, Job::Search { .. });
+        self.busy = true;
+        self.status = match &job {
+            Job::Search { provider, .. } => format!("Recherche sur {}…", provider.label()),
+            _ => "Connexion au connecteur manga…".into(),
+        };
+        if self.jobs.send(job).is_err() {
+            self.busy = false;
+            self.status = "Le connecteur n’est pas disponible".into();
+            if is_search {
+                self.search_in_progress = false;
+                self.search_error = Some(self.status.clone());
+            }
+        }
+    }
+
+    fn submit_search(&mut self) {
+        if self.busy {
+            return;
+        }
+        let job = match search_job(self.search_provider, &self.query) {
+            Ok(job) => job,
+            Err(error) => {
+                self.status = error;
+                return;
+            }
+        };
+        self.section = 3;
+        self.results.clear();
+        self.search_error = None;
+        self.search_in_progress = true;
+        self.send(job);
+    }
+    fn notification_button(&mut self, ui: &mut egui::Ui) -> egui::Rect {
+        let bell = ui.add_sized([27.0, 23.0], egui::Button::new(""));
+        let c = bell.rect.center();
+        let stroke = ui.visuals().widgets.inactive.fg_stroke;
+        ui.painter().add(egui::Shape::line(
+            vec![
+                c + Vec2::new(-6.0, 4.0),
+                c + Vec2::new(-4.0, 1.0),
+                c + Vec2::new(-4.0, -3.0),
+                c + Vec2::new(-2.0, -5.0),
+                c + Vec2::new(2.0, -5.0),
+                c + Vec2::new(4.0, -3.0),
+                c + Vec2::new(4.0, 1.0),
+                c + Vec2::new(6.0, 4.0),
+                c + Vec2::new(-6.0, 4.0),
+            ],
+            stroke,
+        ));
+        ui.painter()
+            .circle_filled(c + Vec2::new(0.0, 6.0), 1.3, stroke.color);
+        if self.notifications_unread && !self.new_chapters.is_empty() {
+            ui.painter().circle_filled(
+                bell.rect.right_top() + Vec2::new(-3.0, 3.0),
+                3.0,
+                ui.visuals().selection.bg_fill,
+            );
+        }
+        let rect = bell.rect;
+        if bell.on_hover_text("Nouveaux chapitres").clicked() {
+            self.notifications_open = !self.notifications_open;
+            if self.notifications_open {
+                self.set_notifications_unread(false);
+            }
+        }
+        rect
+    }
+
+    fn discovery_refresh_delay(&self) -> Duration {
+        let freshness = remaining_discovery_cache_ttl(self.discovery_fetched_at, SystemTime::now());
+        let retry = self
+            .discovery_attempt
+            .map(|time| Duration::from_secs(60).saturating_sub(time.elapsed()))
+            .unwrap_or_default();
+        freshness.max(retry)
+    }
+
+    fn check_favorites(&mut self) {
+        if self.scan_pending != 0 {
+            return;
+        }
+        self.next_scan = Instant::now() + FAVORITE_SCAN_INTERVAL;
+        self.scan_errors = 0;
+        self.scan_pending = 0;
+        self.scan_total = 0;
+        for series in self.bookmarks.clone() {
+            if self.chapter_requests_in_flight.contains(&series.url) {
+                continue;
+            }
+            if self
+                .scan_jobs
+                .send(Job::Check {
+                    provider: series.provider,
+                    series_url: series.url.clone(),
+                    series_title: series.title,
+                })
+                .is_ok()
+            {
+                self.chapter_requests_in_flight.insert(series.url);
+                self.scan_pending += 1;
+                self.scan_total += 1;
+            }
+        }
+    }
+
+    fn record_new_chapters(&mut self, url: &str, chapters: &[Chapter]) {
+        let Some(latest) = chapters.first() else {
+            return;
+        };
+        let notification_changed;
+        let notification_added;
+        let mut bookmark_changed = false;
+        {
+            let Some(bookmark) = self.bookmarks.iter_mut().find(|series| series.url == url) else {
+                return;
+            };
+            let latest_id = bookmark.provider.chapter_marker(&latest.url);
+            let missing = missing_new_chapters(chapters, bookmark.provider, &bookmark.latest_id);
+            let detail = (!missing.is_empty()).then(|| missing_chapter_summary(&missing));
+            let has_missing_chapters = detail.is_some();
+            notification_changed =
+                update_series_notification(&mut self.new_chapters, bookmark, detail);
+            notification_added = notification_changed && has_missing_chapters;
+            if notification_changed {
+                if let Err(error) = save_notifications(&self.new_chapters) {
+                    eprintln!("Impossible d’enregistrer les nouveautés : {error}");
+                    return;
+                }
+            }
+            if bookmark.latest_id != latest_id || bookmark.latest != latest.title {
+                bookmark.latest_id = latest_id;
+                bookmark.latest = latest.title.clone();
+                bookmark_changed = true;
+            }
+        }
+        if bookmark_changed {
+            save_bookmarks(&self.bookmarks_path, &self.bookmarks);
+        }
+        if notification_added {
+            self.set_notifications_unread(true);
+        } else if self.new_chapters.is_empty() {
+            self.set_notifications_unread(false);
+        }
+    }
+
+    fn dismiss_notification(&mut self, url: &str) {
+        self.new_chapters.retain(|(series, _)| series.url != url);
+        if let Err(error) = save_notifications(&self.new_chapters) {
+            eprintln!("Impossible d’enregistrer les nouveautés : {error}");
+        }
+        if self.new_chapters.is_empty() {
+            self.set_notifications_unread(false);
+        }
+    }
+
+    fn set_notifications_unread(&mut self, unread: bool) {
+        if self.notifications_unread == unread {
+            return;
+        }
+        self.notifications_unread = unread;
+        if let Err(error) = save_notifications_unread(&self.notifications_state_path, unread) {
+            eprintln!("Impossible d’enregistrer l’état de la cloche : {error}");
+        }
+    }
+
+    fn record_scan_finished(&mut self) {
+        if !scan_succeeded(self.scan_errors) {
+            self.status = format!(
+                "Vérification terminée avec {} échec(s) · dernière vérification réussie conservée",
+                self.scan_errors
+            );
+            return;
+        }
+        self.last_scan_at = Some(SystemTime::now());
+        self.next_scan = Instant::now() + FAVORITE_SCAN_INTERVAL;
+        if let Err(error) = save_last_scan(&last_scan_path(), self.last_scan_at) {
+            eprintln!("Impossible d’enregistrer la date du dernier contrôle : {error}");
+        }
+    }
+
+    fn select_series(&mut self, series: Series) {
+        if self.selected.as_ref().map(|s| s.url.as_str()) != Some(series.url.as_str()) {
+            self.reset_chapter_scroll = true;
+        }
+        self.selected = Some(series.clone());
+        self.only_missing = false;
+        if let Some(cached) = self.chapter_cache.get(&series.url) {
+            self.chapters = cached.chapters.clone();
+            if cached.is_fresh() {
+                self.busy = false;
+                self.update_chapter_status();
+                return;
+            }
+        } else {
+            self.chapters.clear();
+        }
+        self.request_chapters(&series);
+    }
+
+    fn request_chapters(&mut self, series: &Series) {
+        if !self.chapter_requests_in_flight.insert(series.url.clone()) {
+            self.busy = true;
+            return;
+        }
+        self.busy = true;
+        self.status = format!("Chargement des chapitres de {}…", series.title);
+        if self
+            .jobs
+            .send(Job::Chapters {
+                provider: series.provider,
+                series_url: series.url.clone(),
+                series_title: series.title.clone(),
+            })
+            .is_err()
+        {
+            self.chapter_requests_in_flight.remove(&series.url);
+            self.busy = false;
+            self.status = "Impossible de démarrer le chargement des chapitres".into();
+        }
+    }
+
+    fn trigger_local_library_scan(&mut self) {
+        let base = self.output_dir.lock().unwrap().clone();
+        if !self.local_scan_in_flight.swap(true, Ordering::SeqCst) {
+            self.local_refresh = Some(std::time::Instant::now());
+            let scan_tx = self.local_tx.clone();
+            let scan_cache = self.local_chapter_cache.clone();
+            let scan_flag = self.local_scan_in_flight.clone();
+            thread::spawn(move || {
+                let found = collect_local_chapters_cached(&base, &scan_cache);
+                scan_flag.store(false, Ordering::SeqCst);
+                let _ = scan_tx.send(Message::LocalChapters(base, found));
+            });
+        }
+    }
+
+    fn effective_output_directory(&self, series_url: &str) -> PathBuf {
+        let base = self.output_dir.lock().unwrap().clone();
+        let dirs = self.series_directories.lock().unwrap();
+        resolve_series_output_directory(&base, &dirs, Some(series_url))
+    }
+
+    fn set_series_directory(&mut self, series: &Series, picked: PathBuf) -> Result<(), String> {
+        let Some(picked) = normalize_directory_input(&picked.to_string_lossy()) else {
+            return Err("Indique un dossier valide".into());
+        };
+        if !picked.is_dir() {
+            std::fs::create_dir_all(&picked)
+                .map_err(|error| format!("Impossible de créer le dossier : {error}"))?;
+        }
+        let series_norm = normalized_title(&series.title);
+        let root = match picked.file_name().and_then(|n| n.to_str()) {
+            Some(name) if !series_norm.is_empty() && normalized_title(name) == series_norm => {
+                picked.parent().unwrap_or(&picked).to_path_buf()
+            }
+            _ => picked,
+        };
+        {
+            let mut dirs = self.series_directories.lock().unwrap();
+            dirs.insert(series.url.clone(), root.display().to_string());
+        }
+        self.persist_preferences()?;
+        self.chapter_cache.remove(&series.url);
+        if self.selected.as_ref().map(|s| s.url.as_str()) == Some(series.url.as_str()) {
+            self.request_chapters(series);
+        }
+        self.status = format!("Dossier personnalisé défini pour {}", series.title);
+        Ok(())
+    }
+
+    fn reset_series_directory(&mut self, series: &Series) -> Result<(), String> {
+        let removed = {
+            let mut dirs = self.series_directories.lock().unwrap();
+            dirs.remove(&series.url).is_some()
+        };
+        if !removed {
+            return Ok(());
+        }
+        self.persist_preferences()?;
+        self.chapter_cache.remove(&series.url);
+        if self.selected.as_ref().map(|s| s.url.as_str()) == Some(series.url.as_str()) {
+            self.request_chapters(series);
+        }
+        self.status = format!("Dossier réinitialisé pour {}", series.title);
+        Ok(())
+    }
+
+    fn import_preferences_file(&mut self, path: &Path) -> Result<(), String> {
+        let bytes = std::fs::read(path)
+            .map_err(|error| format!("Impossible de lire le fichier : {error}"))?;
+        let imported: Preferences =
+            serde_json::from_slice(&bytes).map_err(|error| format!("JSON invalide : {error}"))?;
+        let delays = imported
+            .connector_delays
+            .unwrap_or_else(|| ConnectorDelays::from_legacy(imported.request_delay_ms));
+        self.request_delays = delays;
+        self.export_cbz = imported.export_cbz;
+        *self.delay.lock().unwrap() = delays;
+        self.cbz.store(imported.export_cbz, Ordering::Relaxed);
+        if !imported.series_directories.is_empty() {
+            let mut dirs = self.series_directories.lock().unwrap();
+            for (url, folder) in imported.series_directories {
+                if let Some(norm) = normalize_directory_input(&folder) {
+                    dirs.insert(url, norm.display().to_string());
+                }
+            }
+        }
+        if let Some(dir) = normalize_directory_input(&imported.download_directory) {
+            self.apply_download_directory(dir)?;
+        } else {
+            self.persist_preferences()?;
+            self.chapter_cache.clear();
+            if let Some(series) = self.selected.clone() {
+                self.request_chapters(&series);
+            }
+        }
+        self.status = "Règles et paramètres importés".into();
+        Ok(())
+    }
+
+    fn export_preferences_file(&self, path: &Path) -> Result<(), String> {
+        let active_directory = self.output_dir.lock().unwrap().display().to_string();
+        let preferences = self.current_preferences_with_directory(active_directory);
+        save_preferences_to(path, &preferences)
+    }
+
+    fn current_preferences_with_directory(&self, download_directory: String) -> Preferences {
+        Preferences {
+            request_delay_ms: self.request_delays.weebcentral_ms,
+            export_cbz: self.export_cbz,
+            download_directory,
+            connector_delays: Some(self.request_delays),
+            bookmarks_file: self.bookmarks_path.display().to_string(),
+            series_directories: self.series_directories.lock().unwrap().clone(),
+        }
+    }
+
+    fn persist_preferences(&self) -> Result<(), String> {
+        let active_directory = self.output_dir.lock().unwrap().display().to_string();
+        let preferences = self.current_preferences_with_directory(active_directory);
+        save_preferences_to(&self.preferences_path, &preferences)
+    }
+
+    fn sync_download_preferences(&mut self) -> Result<bool, String> {
+        let cbz_changed = self.cbz.load(Ordering::Relaxed) != self.export_cbz;
+        let delay_changed = *self.delay.lock().unwrap() != self.request_delays;
+        if !cbz_changed && !delay_changed {
+            return Ok(false);
+        }
+        self.persist_preferences()?;
+        self.cbz.store(self.export_cbz, Ordering::Relaxed);
+        *self.delay.lock().unwrap() = self.request_delays;
+        Ok(true)
+    }
+
+    fn sync_download_preferences_with_status(&mut self) {
+        match self.sync_download_preferences() {
+            Ok(true) => {
+                self.status = "Préférences enregistrées".into();
+            }
+            Ok(false) => {}
+            Err(error) => {
+                self.status = error;
+            }
+        }
+    }
+
+    fn sync_pending_settings(&mut self) {
+        self.sync_download_preferences_with_status();
+        self.sync_pending_download_directory();
+    }
+
+    fn sync_pending_download_directory(&mut self) {
+        let current = self.output_dir.lock().unwrap().clone();
+        let pending = normalize_directory_input(&self.download_directory);
+        if pending.as_ref() != Some(&current) {
+            let input = PathBuf::from(&self.download_directory);
+            match self.apply_download_directory(input) {
+                Ok(true) => {
+                    self.status = "Dossier de téléchargement mis à jour".into();
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    self.status = error;
+                }
+            }
+        }
+    }
+
+    fn apply_download_directory(&mut self, directory: PathBuf) -> Result<bool, String> {
+        let Some(directory) = normalize_directory_input(&directory.to_string_lossy()) else {
+            return Err("Indique un dossier de destination".into());
+        };
+        if !directory.is_dir() {
+            std::fs::create_dir_all(&directory)
+                .map_err(|error| format!("Impossible de créer le dossier : {error}"))?;
+        }
+        if !directory.is_dir() {
+            return Err("Le chemin choisi n’est pas un dossier".into());
+        }
+        let normalized_display = directory.display().to_string();
+        let candidate = self.current_preferences_with_directory(normalized_display.clone());
+        save_preferences_to(&self.preferences_path, &candidate)?;
+        let changed = {
+            let mut current = self.output_dir.lock().unwrap();
+            let changed = *current != directory;
+            *current = directory.clone();
+            changed
+        };
+        self.download_directory = normalized_display;
+        if changed {
+            self.chapter_cache.clear();
+            self.local_chapters.clear();
+            self.local_chapter_cache.lock().unwrap().clear();
+            self.local_refresh = None;
+            self.trigger_local_library_scan();
+            if let Some(series) = self.selected.clone() {
+                let series_id = series
+                    .provider
+                    .series_id_from_url(
+                        &Url::parse(&series.url)
+                            .unwrap_or_else(|_| Url::parse("https://weebcentral.com/").unwrap()),
+                    )
+                    .unwrap_or_default();
+                let mut index = crate::archive::SeriesDownloadIndex::new(
+                    &directory,
+                    series.provider.id(),
+                    &series_id,
+                    &series.title,
+                );
+                for chapter in &mut self.chapters {
+                    let chapter_id = chapter
+                        .url
+                        .parse::<Url>()
+                        .ok()
+                        .and_then(|url| chapter.provider.chapter_id_from_url(&url))
+                        .unwrap_or_else(|| chapter.url.clone());
+                    chapter.downloaded = index.has_chapter(&chapter.title, &chapter_id);
+                }
+                if !self.chapters.is_empty() {
+                    self.chapter_cache.insert(
+                        series.url.clone(),
+                        CachedChapters {
+                            loaded_at: Instant::now(),
+                            chapters: self.chapters.clone(),
+                        },
+                    );
+                }
+                self.update_chapter_status();
+            }
+        }
+        Ok(changed)
+    }
+
+    fn download_settings_ui(&mut self, ui: &mut egui::Ui) -> DownloadSettingsFrame {
+        ui.label(RichText::new("Téléchargements").strong().size(17.0));
+        let cbz_response = ui.checkbox(
+            &mut self.export_cbz,
+            "Créer une archive CBZ après le téléchargement",
+        );
+        if cbz_response.changed() {
+            self.sync_download_preferences_with_status();
+        }
+        ui.add_space(8.0);
+        ui.label("Délai entre requêtes, réglable par source");
+        let mut delay_committed = false;
+        let mut first_delay_slider_rect = egui::Rect::NOTHING;
+        for (index, (label, delay, minimum)) in [
+            (
+                "WeebCentral (entre chapitres)",
+                &mut self.request_delays.weebcentral_ms,
+                0,
+            ),
+            ("MangaDex", &mut self.request_delays.mangadex_ms, 1600),
+            ("MangaPill", &mut self.request_delays.mangapill_ms, 900),
+            (
+                "Kagane (3 req/min min.)",
+                &mut self.request_delays.kagane_ms,
+                20_000,
+            ),
+            ("MangaDot", &mut self.request_delays.mangadot_ms, 900),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ui.horizontal(|ui| {
+                ui.label(label);
+                let response = ui.add(
+                    egui::Slider::new(delay, minimum..=60_000)
+                        .suffix(" ms")
+                        .step_by(250.0),
+                );
+                if index == 0 {
+                    first_delay_slider_rect = response.rect;
+                }
+                if response.drag_stopped() || response.lost_focus() {
+                    delay_committed = true;
+                }
+            });
+        }
+        if delay_committed {
+            self.sync_download_preferences_with_status();
+        }
+        ui.label(
+            RichText::new("MangaDex garde un minimum de 1 600 ms. Kagane garde au moins 20 s entre les requêtes conformément au rythme de son extension.")
+                .small()
+                .color(ui.visuals().weak_text_color()),
+        );
+        ui.label("Dossier de destination");
+        let mut directory_sync_result = None;
+        ui.horizontal_wrapped(|ui| {
+            let path_edit = ui.text_edit_singleline(&mut self.download_directory);
+            let browse_clicked = ui.button("Parcourir…").clicked();
+            let enter_pressed =
+                path_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let mut picked_folder = false;
+            if browse_clicked {
+                let mut dialog =
+                    rfd::FileDialog::new().set_title("Choisir le dossier des mangas téléchargés");
+                if let Some(current) =
+                    normalize_directory_input(&self.download_directory).filter(|path| path.is_dir())
+                {
+                    dialog = dialog.set_directory(current);
+                }
+                if let Some(path) = dialog.pick_folder() {
+                    picked_folder = true;
+                    let result = self.apply_download_directory(path);
+                    match &result {
+                        Ok(_) => {
+                            self.status = "Dossier de téléchargement mis à jour".into();
+                        }
+                        Err(error) => self.status = error.clone(),
+                    }
+                    directory_sync_result = Some(result);
+                }
+            }
+            if !picked_folder
+                && (enter_pressed
+                    || (path_edit.lost_focus()
+                        && normalize_directory_input(&self.download_directory).as_ref()
+                            != Some(&*self.output_dir.lock().unwrap())))
+            {
+                let directory = PathBuf::from(&self.download_directory);
+                let result = self.apply_download_directory(directory);
+                match &result {
+                    Ok(_) => {
+                        self.status = "Dossier de téléchargement mis à jour".into();
+                    }
+                    Err(error) => self.status = error.clone(),
+                }
+                directory_sync_result = Some(result);
+            }
+        });
+        ui.label(
+            RichText::new("Téléchargement séquentiel pour limiter la charge du site.")
+                .small()
+                .color(ui.visuals().weak_text_color()),
+        );
+        #[cfg(not(test))]
+        let _ = first_delay_slider_rect;
+        DownloadSettingsFrame {
+            directory_sync: directory_sync_result,
+            #[cfg(test)]
+            cbz_rect: cbz_response.rect,
+            #[cfg(test)]
+            first_delay_slider_rect,
+        }
+    }
+
+    fn update_chapter_status(&mut self) {
+        let missing = self
+            .chapters
+            .iter()
+            .filter(|chapter| !chapter.downloaded)
+            .count();
+        self.status = format!(
+            "{} chapitre(s) · {} manquant(s)",
+            self.chapters.len(),
+            missing
+        );
+    }
+
+    fn poll(&mut self) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Message::Search(v) => {
+                    self.busy = false;
+                    self.search_in_progress = false;
+                    self.search_error = None;
+                    self.results = v;
+                    self.status = format!("{} résultat(s) trouvé(s)", self.results.len());
+                }
+                Message::Discovery(v) => {
+                    self.busy = false;
+                    let cache = DiscoveryCache {
+                        fetched_at: SystemTime::now(),
+                        series: v,
+                    };
+                    self.discovery_fetched_at = Some(cache.fetched_at);
+                    if let Err(error) = cache.save(&discovery_cache_path()) {
+                        eprintln!("Cache Découvrir : {error}");
+                    }
+                    self.discoveries = cache.series;
+                    self.status = format!(
+                        "{} série(s) à découvrir sur WeebCentral",
+                        self.discoveries.len()
+                    );
+                }
+                Message::Chapters {
+                    series_url,
+                    output_directory,
+                    scan,
+                    mut chapters,
+                } => {
+                    self.chapter_requests_in_flight.remove(&series_url);
+                    if scan {
+                        self.scan_pending = self.scan_pending.saturating_sub(1);
+                        if self.scan_pending == 0 {
+                            self.scan_total = 0;
+                            self.record_scan_finished();
+                        }
+                    }
+                    if self.effective_output_directory(&series_url) != output_directory {
+                        continue;
+                    }
+                    for chapter in chapters.iter_mut().filter(|chapter| !chapter.downloaded) {
+                        chapter.downloaded = self
+                            .queue
+                            .iter()
+                            .any(|entry| entry.completed_in(&chapter.url, &output_directory));
+                    }
+                    if scan {
+                        self.record_new_chapters(&series_url, &chapters);
+                    }
+                    if self
+                        .selected
+                        .as_ref()
+                        .is_some_and(|series| series.url == series_url)
+                    {
+                        self.busy = false;
+                        self.chapters = chapters.clone();
+                        self.update_chapter_status();
+                    }
+                    if self.chapter_cache.len() >= CHAPTER_CACHE_CAPACITY
+                        && !self.chapter_cache.contains_key(&series_url)
+                    {
+                        if let Some(oldest) = self
+                            .chapter_cache
+                            .iter()
+                            .min_by_key(|(_, entry)| entry.loaded_at)
+                            .map(|(url, _)| url.clone())
+                        {
+                            self.chapter_cache.remove(&oldest);
+                        }
+                    }
+                    self.chapter_cache.insert(
+                        series_url,
+                        CachedChapters {
+                            loaded_at: Instant::now(),
+                            chapters,
+                        },
+                    );
+                }
+                Message::ScanFailed(series_url, error) => {
+                    self.chapter_requests_in_flight.remove(&series_url);
+                    self.scan_pending = self.scan_pending.saturating_sub(1);
+                    self.scan_errors += 1;
+                    if self.scan_pending == 0 {
+                        self.scan_total = 0;
+                        self.record_scan_finished();
+                    }
+                    if self
+                        .selected
+                        .as_ref()
+                        .is_some_and(|series| series.url == series_url)
+                    {
+                        self.busy = false;
+                        self.status = format!("Échec du chargement des chapitres : {error}");
+                    }
+                    eprintln!("Contrôle des favoris : {error}");
+                }
+                Message::DownloadStarted(url) => {
+                    if let Some(entry) = self.queue.iter_mut().find(|entry| entry.url == url) {
+                        entry.state = DownloadState::Running;
+                    }
+                }
+                Message::DownloadProgress(url, completed, total) => {
+                    if let Some(entry) = self.queue.iter_mut().find(|entry| entry.url == url) {
+                        entry.pages = Some((completed, total));
+                    }
+                }
+                Message::DownloadFailed(url, error) => {
+                    if let Some(entry) = self.queue.iter_mut().find(|entry| entry.url == url) {
+                        entry.state = DownloadState::Failed(error);
+                    }
+                }
+                Message::Downloaded { path, chapter_url } => {
+                    self.local_refresh = None;
+                    if let Some(entry) =
+                        self.queue.iter_mut().find(|entry| entry.url == chapter_url)
+                    {
+                        entry.state = DownloadState::Complete(PathBuf::from(&path));
+                    }
+                    if Path::new(&path).starts_with(&*self.output_dir.lock().unwrap()) {
+                        for chapter in self
+                            .chapters
+                            .iter_mut()
+                            .chain(
+                                self.chapter_cache
+                                    .values_mut()
+                                    .flat_map(|entry| &mut entry.chapters),
+                            )
+                            .filter(|chapter| chapter.url == chapter_url)
+                        {
+                            chapter.downloaded = true;
+                        }
+                    }
+                    self.downloads.insert(0, path);
+                }
+                Message::LocalChapters(scanned_base, chapters) => {
+                    if *self.output_dir.lock().unwrap() == scanned_base {
+                        self.local_chapters = chapters;
+                    } else {
+                        self.local_refresh = None;
+                        self.trigger_local_library_scan();
+                    }
+                }
+                Message::Error(series_url, error) => {
+                    if let Some(series_url) = series_url {
+                        self.chapter_requests_in_flight.remove(&series_url);
+                        if self
+                            .selected
+                            .as_ref()
+                            .is_some_and(|series| series.url == series_url)
+                        {
+                            self.busy = false;
+                        }
+                    } else {
+                        self.busy = false;
+                        if self.search_in_progress {
+                            self.search_in_progress = false;
+                            self.search_error = Some(error.clone());
+                        }
+                    }
+                    self.status = error;
+                }
+            }
+        }
+    }
+    fn bookmark(&mut self, item: &Series) {
+        if self.bookmarks.iter().any(|b| b.url == item.url) {
+            self.status = "Déjà dans les favoris".into();
+            return;
+        }
+        let mut b = item.clone();
+        b.latest = "À vérifier".into();
+        self.bookmarks.push(b);
+        save_bookmarks(&self.bookmarks_path, &self.bookmarks);
+        self.status = "Série ajoutée aux favoris".into();
+    }
+
+    fn import_hakuneko_bookmarks(&mut self) {
+        let path = self.hakuneko_bookmarks_path.trim();
+        if path.is_empty() {
+            self.status = "Indique le chemin du fichier hakuneko.bookmarks".into();
+            return;
+        }
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.status = format!("Impossible de lire le fichier : {error}");
+                return;
+            }
+        };
+        let report = match crate::bookmark_import::parse_hakuneko_bookmarks(&bytes) {
+            Ok(report) => report,
+            Err(error) => {
+                self.status = format!("Fichier HakuNeko invalide : {error}");
+                return;
+            }
+        };
+
+        let mut known = self
+            .bookmarks
+            .iter()
+            .filter_map(|series| {
+                let url = Url::parse(&series.url).ok()?;
+                Some((series.provider, series.provider.series_id_from_url(&url)?))
+            })
+            .collect::<std::collections::HashSet<_>>();
+        let mut imported = 0usize;
+        let mut duplicates = report.duplicates;
+        for bookmark in report.bookmarks {
+            let Ok(url) = Url::parse(&bookmark.url) else {
+                continue;
+            };
+            let Some(id) = bookmark.provider.series_id_from_url(&url) else {
+                continue;
+            };
+            if !known.insert((bookmark.provider, id)) {
+                duplicates += 1;
+                continue;
+            }
+            self.bookmarks.push(Series {
+                title: bookmark.title,
+                url: bookmark.url,
+                latest: "À vérifier".into(),
+                provider: bookmark.provider,
+                cover_url: None,
+                latest_id: String::new(),
+            });
+            imported += 1;
+        }
+        save_bookmarks(&self.bookmarks_path, &self.bookmarks);
+        let unsupported_connectors = report
+            .unsupported_connectors
+            .into_iter()
+            .map(|(connector, count)| format!("{count} {connector}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.status = format!(
+            "{imported} favori(s) importé(s), {duplicates} déjà présents{}",
+            if unsupported_connectors.is_empty() {
+                String::new()
+            } else {
+                format!(" · ignorés : {unsupported_connectors}")
+            }
+        );
+    }
+
+    fn open_reader(&mut self, chapter_id: String, directory: PathBuf) {
+        match ReaderState::open(chapter_id.clone(), &directory) {
+            Ok(mut state) if !state.is_empty() => {
+                if let Some(progress) = self.reader_progress.get(&chapter_id) {
+                    state.go_to_page(progress.page);
+                }
+                self.reader = Some(state);
+                self.section = 5;
+            }
+            _ => self.status = "Aucune page locale lisible dans ce chapitre".into(),
+        }
+    }
+
+    fn dashboard(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(18.0))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let visuals = ui.visuals();
+                        egui::Frame::none()
+                            .fill(visuals.window_fill)
+                            .stroke(visuals.widgets.noninteractive.bg_stroke)
+                            .rounding(14.0)
+                            .inner_margin(16.0)
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(RichText::new("Ma bibliothèque").size(27.0).strong());
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} mangas suivis",
+                                        self.bookmarks.len()
+                                    ))
+                                    .color(ui.visuals().weak_text_color()),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button("Ouvrir la bibliothèque").clicked() {
+                                        self.section = 1;
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !self.busy && !self.bookmarks.is_empty(),
+                                            egui::Button::new("Vérifier les nouveautés"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.check_favorites();
+                                    }
+                                });
+                            });
+
+                        ui.add_space(12.0);
+                        ui.heading("Reprendre la lecture");
+                        if self
+                            .local_refresh
+                            .is_none_or(|refresh| refresh.elapsed() >= Duration::from_secs(30))
+                        {
+                            self.trigger_local_library_scan();
+                        }
+                        let local = resume_chapters(&self.local_chapters, &self.reader_progress);
+                        let local_series: std::collections::HashSet<_> = self
+                            .local_chapters
+                            .iter()
+                            .map(|(_, series, ..)| series.to_lowercase())
+                            .collect();
+                        let favorites = self.bookmarks.clone();
+                        if local.is_empty() && favorites.is_empty() {
+                            dashboard_placeholder(
+                                ui,
+                                "Aucune lecture pour le moment",
+                                "Ajoute un manga aux favoris pour commencer.",
+                            );
+                        } else {
+                            egui::ScrollArea::horizontal()
+                                .id_salt("resume_row")
+                                .show(ui, |ui| {
+                                    dashboard_card_row(ui, |ui| {
+                                        for (id, series, chapter, path, total) in &local {
+                                            let progress = self.reader_progress.get(id);
+                                            let detail = match progress {
+                                                Some(progress) => format!(
+                                                    "{chapter} · Page {} sur {total}",
+                                                    progress.page + 1
+                                                ),
+                                                None => format!("{chapter} · 0 % lu"),
+                                            };
+                                            if dashboard_card(
+                                                ui,
+                                                series,
+                                                &detail,
+                                                if progress.is_some() {
+                                                    "Reprendre"
+                                                } else {
+                                                    "Commencer"
+                                                },
+                                            )
+                                            .clicked()
+                                            {
+                                                self.open_reader(id.clone(), path.clone());
+                                            }
+                                        }
+                                        for series in &favorites {
+                                            if !local_series.contains(
+                                                &crate::archive::safe_path_component(
+                                                    &series.title,
+                                                    "Manga",
+                                                )
+                                                .to_lowercase(),
+                                            ) && dashboard_card(
+                                                ui,
+                                                &series.title,
+                                                "0 % lu",
+                                                "Commencer",
+                                            )
+                                            .clicked()
+                                            {
+                                                self.section = 1;
+                                                self.select_series(series.clone());
+                                            }
+                                        }
+                                    });
+                                });
+                        }
+
+                        ui.add_space(12.0);
+                        ui.heading("Nouveaux chapitres");
+                        if self.new_chapters.is_empty() {
+                            dashboard_placeholder(
+                                ui,
+                                "Aucune nouveauté affichée",
+                                "Vérifie les mangas suivis pour actualiser cette rangée.",
+                            );
+                        } else {
+                            let updates = self.new_chapters.clone();
+                            egui::ScrollArea::horizontal()
+                                .id_salt("updates_row")
+                                .show(ui, |ui| {
+                                    dashboard_card_row(ui, |ui| {
+                                        for (series, chapter) in updates.iter().rev().take(8) {
+                                            if dashboard_card(
+                                                ui,
+                                                &series.title,
+                                                chapter,
+                                                "Voir les chapitres",
+                                            )
+                                            .clicked()
+                                            {
+                                                self.section = 1;
+                                                self.select_series(series.clone());
+                                                self.dismiss_notification(&series.url);
+                                            }
+                                        }
+                                    });
+                                });
+                        }
+
+                        ui.add_space(12.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.heading("Découvrir");
+                            let delay = self.discovery_refresh_delay();
+                            let button = ui.add_enabled(
+                                !self.busy && delay.is_zero(),
+                                egui::Button::new("Actualiser WeebCentral"),
+                            );
+                            if button
+                                .on_disabled_hover_text(format!(
+                                    "Résultats en cache. Prochaine actualisation dans {} h.",
+                                    delay.as_secs().div_ceil(60 * 60)
+                                ))
+                                .clicked()
+                            {
+                                self.discovery_attempt = Some(Instant::now());
+                                let _ = self.scan_jobs.send(Job::Discover);
+                            }
+                        });
+                        if self.discoveries.is_empty() {
+                            dashboard_placeholder(
+                                ui,
+                                "Catalogue WeebCentral",
+                                "Actualise pour afficher une sélection de mangas.",
+                            );
+                        } else {
+                            let discoveries = self.discoveries.clone();
+                            egui::ScrollArea::horizontal()
+                                .id_salt("discover_row")
+                                .show(ui, |ui| {
+                                    dashboard_card_row(ui, |ui| {
+                                        for series in discoveries.iter().take(10) {
+                                            if dashboard_card(
+                                                ui,
+                                                &series.title,
+                                                series.provider.label(),
+                                                "Ouvrir",
+                                            )
+                                            .clicked()
+                                            {
+                                                self.section = 1;
+                                                self.select_series(series.clone());
+                                            }
+                                        }
+                                    });
+                                });
+                        }
+                        ui.label(RichText::new(&self.status).color(ui.visuals().weak_text_color()));
+                    });
+            });
+    }
+
+    fn reader_view(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(16.0))
+            .show(ctx, |ui| {
+                let Some(reader) = self.reader.as_mut() else {
+                    ui.label("Aucun chapitre ouvert.");
+                    return;
+                };
+                if !ctx.wants_keyboard_input() {
+                    if ctx.input(|input| input.key_pressed(egui::Key::ArrowRight)) {
+                        reader.next_page();
+                    } else if ctx.input(|input| input.key_pressed(egui::Key::ArrowLeft)) {
+                        reader.previous_page();
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Retour bibliothèque").clicked() {
+                        self.section = 1;
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "{}  ·  page {} / {}",
+                            reader.chapter_id,
+                            reader.current_page + 1,
+                            reader.page_count()
+                        ))
+                        .strong(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Page suivante").clicked() {
+                            reader.next_page();
+                        }
+                        if ui.button("Précédente").clicked() {
+                            reader.previous_page();
+                        }
+                        ui.separator();
+                        for (mode, label) in [
+                            (FitMode::Original, "Originale"),
+                            (FitMode::Width, "Largeur"),
+                            (FitMode::Contain, "Ajuster"),
+                        ] {
+                            ui.selectable_value(&mut reader.fit_mode, mode, label);
+                        }
+                    });
+                });
+                ui.separator();
+                let fit_mode = reader.fit_mode;
+                let page = match reader.archive_page() {
+                    Ok(Some((uri, bytes))) => {
+                        if self.reader_image_uri.as_deref() != Some(uri.as_str()) {
+                            if let Some(previous_uri) = self.reader_image_uri.replace(uri.clone()) {
+                                ctx.forget_image(&previous_uri);
+                            }
+                        }
+                        Some(egui::Image::from_bytes(uri, bytes))
+                    }
+                    Ok(None) => {
+                        if let Some(previous_uri) = self.reader_image_uri.take() {
+                            ctx.forget_image(&previous_uri);
+                        }
+                        reader.current_image_uri().map(egui::Image::from_uri)
+                    }
+                    Err(error) => {
+                        ui.label(format!("Impossible d’ouvrir cette page : {error}"));
+                        None
+                    }
+                };
+                if let Some(page) = page {
+                    match fit_mode {
+                        FitMode::Contain => {
+                            ui.centered_and_justified(|ui| {
+                                ui.add(page.fit_to_fraction(Vec2::new(0.94, 0.94)));
+                            });
+                        }
+                        FitMode::Width => {
+                            let width = ui.available_width();
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.add(page.fit_to_exact_size(Vec2::new(width, f32::INFINITY)));
+                                });
+                        }
+                        FitMode::Original => {
+                            egui::ScrollArea::both()
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.add(page.fit_to_original_size(1.0));
+                                });
+                        }
+                    }
+                }
+                let id = reader.chapter_id.clone();
+                let progress = reader.progress();
+                if self.reader_progress.get(&id) != Some(progress) {
+                    self.reader_progress.update(id, progress);
+                    let _ = self.reader_progress.save(&self.progress_path);
+                }
+            });
+    }
+}
+
+fn missing_new_chapters<'a>(
+    chapters: &'a [Chapter],
+    provider: Provider,
+    marker: &str,
+) -> Vec<&'a Chapter> {
+    if marker.trim().is_empty() {
+        // The first successful scan establishes a baseline. It must not turn
+        // the latest chapter in every newly added bookmark into a notification.
+        return Vec::new();
+    }
+    let marker = provider.chapter_marker(marker);
+    let cutoff = chapters
+        .iter()
+        .position(|chapter| provider.chapter_marker(&chapter.url) == marker)
+        .unwrap_or_else(|| chapters.len().min(1));
+    chapters[..cutoff]
+        .iter()
+        .filter(|chapter| !chapter.downloaded)
+        .collect()
+}
+
+fn missing_chapter_summary(missing: &[&Chapter]) -> String {
+    match missing {
+        [] => "Aucun nouveau chapitre".into(),
+        [chapter] => format!("1 nouveau · {}", chapter.title),
+        _ => format!(
+            "{} nouveaux · {}–{}",
+            missing.len(),
+            missing.last().unwrap().title,
+            missing.first().unwrap().title
+        ),
+    }
+}
+
+fn update_series_notification(
+    notifications: &mut Vec<(Series, String)>,
+    series: &Series,
+    detail: Option<String>,
+) -> bool {
+    let existing = notifications
+        .iter()
+        .find(|(existing, _)| existing.url == series.url)
+        .map(|(existing, detail)| (existing.title.clone(), detail.clone()));
+    let next = detail
+        .as_ref()
+        .map(|detail| (series.title.clone(), detail.clone()));
+    if existing == next {
+        return false;
+    }
+    notifications.retain(|(existing, _)| existing.url != series.url);
+    if let Some(detail) = detail {
+        notifications.push((series.clone(), detail));
+    }
+    true
+}
+
+type LocalChapter = (String, String, String, PathBuf, usize);
+
+fn chapter_read_key(chapter: &Chapter) -> String {
+    format!(
+        "{}:{}",
+        chapter.provider.id(),
+        chapter.provider.chapter_marker(&chapter.url)
+    )
+}
+
+fn normalized_title(title: &str) -> String {
+    title
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn set_chapter_read(
+    progress: &mut ProgressStore,
+    chapter: &Chapter,
+    series_title: &str,
+    local_chapters: &[LocalChapter],
+    read: bool,
+) {
+    progress.set_read(chapter_read_key(chapter), read);
+    let normalized_series = normalized_title(series_title);
+    let normalized_chapter = normalized_title(&chapter.title);
+    for (id, _, _, _, _) in local_chapters
+        .iter()
+        .filter(|(_, local_series, local_title, ..)| {
+            normalized_title(local_series) == normalized_series
+                && normalized_title(local_title) == normalized_chapter
+        })
+    {
+        progress.set_read(id.clone(), read);
+    }
+}
+
+fn resume_chapters(chapters: &[LocalChapter], progress: &ProgressStore) -> Vec<LocalChapter> {
+    fn number(title: &str) -> f64 {
+        title
+            .split_whitespace()
+            .find_map(|token| {
+                token
+                    .trim_matches(|c: char| !c.is_ascii_digit() && c != '.')
+                    .trim_matches('.')
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+            })
+            .unwrap_or(f64::INFINITY)
+    }
+    let mut unread: Vec<_> = chapters
+        .iter()
+        .filter(|(id, _, _, _, pages)| *pages > 0 && !progress.is_read(id))
+        .collect();
+    unread.sort_by(|a, b| {
+        a.1.to_lowercase()
+            .cmp(&b.1.to_lowercase())
+            .then_with(|| number(&a.2).total_cmp(&number(&b.2)))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    unread.dedup_by(|a, b| a.1.to_lowercase() == b.1.to_lowercase());
+    unread.into_iter().cloned().collect()
+}
+
+fn collect_local_chapters_cached(
+    root: &Path,
+    cache: &Mutex<LocalChapterCache>,
+) -> Vec<LocalChapter> {
+    fn walk(
+        directory: &Path,
+        depth: usize,
+        segments: &mut Vec<String>,
+        chapters: &mut Vec<LocalChapter>,
+        cache: &Mutex<LocalChapterCache>,
+    ) {
+        if directory.is_file() {
+            if depth > 0 {
+                let id = segments.join("/");
+                let meta = std::fs::metadata(directory).ok();
+                let cached_count = meta.as_ref().and_then(|m| {
+                    let key = (m.len(), m.modified().ok());
+                    cache
+                        .lock()
+                        .unwrap()
+                        .get(directory)
+                        .filter(|entry| entry.0 == key.0 && entry.1 == key.1)
+                        .map(|entry| entry.2)
+                });
+                let page_count = cached_count.or_else(|| {
+                    ReaderState::open(id.clone(), directory)
+                        .ok()
+                        .filter(|state| !state.is_empty())
+                        .map(|state| {
+                            let count = state.page_count();
+                            if let Some(m) = meta.as_ref() {
+                                cache.lock().unwrap().insert(
+                                    directory.to_path_buf(),
+                                    (m.len(), m.modified().ok(), count),
+                                );
+                            }
+                            count
+                        })
+                });
+                if let Some(count) = page_count.filter(|&count| count > 0) {
+                    let series = if segments.len() >= 2 {
+                        segments[0].clone()
+                    } else {
+                        "Téléchargements".to_owned()
+                    };
+                    let chapter = segments.last().cloned().unwrap_or_default();
+                    chapters.push((id, series, chapter, directory.to_path_buf(), count));
+                }
+            }
+            return;
+        }
+
+        let children = if depth < 3 {
+            std::fs::read_dir(directory)
+                .ok()
+                .map(|entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .filter_map(|entry| {
+                            let path = entry.path();
+                            let is_archive = path.is_file()
+                                && path
+                                    .extension()
+                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("cbz"));
+                            if !path.is_dir() && !is_archive {
+                                return None;
+                            }
+                            let name = if is_archive {
+                                let folder = path.with_extension("");
+                                if folder.is_dir() {
+                                    return None;
+                                }
+                                path.file_stem()
+                            } else {
+                                path.file_name()
+                            }
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                            Some((name, path))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        // Only treat a directory as a leaf chapter when it has no nested
+        // chapter folders or CBZ archives (e.g. avoid stopping on `cover.jpg`
+        // inside a Kavita series folder such as `After God`).
+        if depth > 0 && children.is_empty() && !directory.join(".in-progress").exists() {
+            let id = segments.join("/");
+            if let Ok(state) = ReaderState::open(id.clone(), directory) {
+                if !state.is_empty() {
+                    let series = if segments.len() >= 2 {
+                        segments[0].clone()
+                    } else {
+                        "Téléchargements".to_owned()
+                    };
+                    let chapter = segments.last().cloned().unwrap_or_default();
+                    chapters.push((
+                        id,
+                        series,
+                        chapter,
+                        directory.to_path_buf(),
+                        state.page_count(),
+                    ));
+                    return;
+                }
+            }
+        }
+        if depth >= 3 {
+            return;
+        }
+        for (name, path) in children {
+            segments.push(name);
+            walk(&path, depth + 1, segments, chapters, cache);
+            segments.pop();
+        }
+    }
+
+    let mut chapters = Vec::new();
+    walk(root, 0, &mut Vec::new(), &mut chapters, cache);
+    chapters.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.2.cmp(&right.2)));
+    chapters
+}
+
+#[cfg(test)]
+fn collect_local_chapters(root: &Path) -> Vec<LocalChapter> {
+    collect_local_chapters_cached(root, &Mutex::new(HashMap::new()))
+}
+
+fn dashboard_card_row<R>(
+    ui: &mut egui::Ui,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    ui.horizontal_top(add_contents)
+}
+
+fn search_input(ui: &mut egui::Ui, query: &mut String) -> egui::Response {
+    ui.add_enabled_ui(true, |ui| {
+        ui.add(
+            egui::TextEdit::singleline(query)
+                .hint_text("Rechercher un manga…")
+                .desired_width(f32::INFINITY)
+                .margin(Vec2::new(10.0, 8.0)),
+        )
+    })
+    .inner
+    .on_hover_text("Saisis un titre, puis appuie sur Entrée pour rechercher")
+}
+
+fn search_submitted_by_keyboard(input: &egui::Response) -> bool {
+    input.lost_focus() && input.ctx.input(|keys| keys.key_pressed(egui::Key::Enter))
+}
+
+fn dashboard_card(ui: &mut egui::Ui, title: &str, subtitle: &str, action: &str) -> egui::Response {
+    let accent_colors = [
+        Color32::from_rgb(112, 137, 255),
+        Color32::from_rgb(181, 120, 239),
+        Color32::from_rgb(72, 179, 157),
+        Color32::from_rgb(236, 157, 91),
+        Color32::from_rgb(229, 113, 143),
+    ];
+    let hash = title.bytes().fold(2_166_136_261_u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(16_777_619)
+    });
+    let accent = accent_colors[hash as usize % accent_colors.len()];
+    let monogram = title
+        .chars()
+        .find(|character| character.is_alphanumeric())
+        .map(|character| character.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".into());
+    let response = egui::Frame::group(ui.style())
+        .fill(ui.visuals().faint_bg_color)
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+        .rounding(13.0)
+        .inner_margin(10.0)
+        .show(ui, |ui| {
+            ui.set_width(205.0);
+            ui.set_min_height(64.0);
+            ui.horizontal(|ui| {
+                let (badge, _) = ui.allocate_exact_size(Vec2::splat(42.0), egui::Sense::hover());
+                ui.painter()
+                    .circle_filled(badge.center(), 19.0, accent.gamma_multiply(0.22));
+                ui.painter().circle_stroke(
+                    badge.center(),
+                    19.0,
+                    Stroke::new(1.0_f32, accent.gamma_multiply(0.55)),
+                );
+                ui.painter().text(
+                    badge.center(),
+                    egui::Align2::CENTER_CENTER,
+                    monogram,
+                    egui::FontId::proportional(18.0),
+                    accent,
+                );
+                ui.vertical(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(title)
+                                .strong()
+                                .color(ui.visuals().text_color()),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(title);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(subtitle)
+                                .small()
+                                .color(ui.visuals().weak_text_color()),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(subtitle);
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(action)
+                            .small()
+                            .color(ui.visuals().hyperlink_color),
+                    );
+                });
+            });
+        });
+    response.response.interact(egui::Sense::click())
+}
+fn dashboard_placeholder(ui: &mut egui::Ui, title: &str, body: &str) {
+    egui::Frame::group(ui.style())
+        .fill(ui.visuals().faint_bg_color)
+        .rounding(10.0)
+        .inner_margin(14.0)
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new(title).strong());
+                ui.label(RichText::new(body).color(ui.visuals().weak_text_color()));
+            });
+        });
+}
+#[derive(Serialize, Deserialize)]
+struct DiscoveryCache {
+    fetched_at: SystemTime,
+    series: Vec<Series>,
+}
+
+impl DiscoveryCache {
+    fn save(&self, path: &Path) -> anyhow::Result<()> {
+        write_cache_json(path, self)
+    }
+}
+
+fn write_cache_json(path: &Path, value: &(impl Serialize + ?Sized)) -> anyhow::Result<()> {
+    let parent = path.parent().expect("cache path has a parent");
+    std::fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(temporary.as_file_mut(), value)?;
+    temporary.persist(path)?;
+    Ok(())
+}
+
+fn load_notifications() -> Vec<(Series, String)> {
+    let path = data_path().with_file_name("new-chapters.json");
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn retain_followed_notifications(notices: &mut Vec<(Series, String)>, bookmarks: &[Series]) {
+    let followed: std::collections::HashSet<_> =
+        bookmarks.iter().map(|series| series.url.as_str()).collect();
+    notices.retain(|(series, _)| followed.contains(series.url.as_str()));
+}
+
+fn save_notifications(notifications: &[(Series, String)]) -> anyhow::Result<()> {
+    write_cache_json(
+        &data_path().with_file_name("new-chapters.json"),
+        notifications,
+    )
+}
+
+fn notifications_state_path() -> PathBuf {
+    data_path().with_file_name("notifications-state.json")
+}
+
+fn load_notifications_unread(path: &Path, has_notifications: bool) -> bool {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<bool>(&bytes).ok())
+        .unwrap_or(has_notifications)
+}
+
+fn save_notifications_unread(path: &Path, unread: bool) -> anyhow::Result<()> {
+    write_cache_json(path, &unread)
+}
+
+fn last_scan_path() -> PathBuf {
+    data_path().with_file_name("last-chapter-check.json")
+}
+
+fn load_last_scan(path: &Path) -> Option<SystemTime> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
+fn save_last_scan(path: &Path, checked_at: Option<SystemTime>) -> anyhow::Result<()> {
+    write_cache_json(path, &checked_at)
+}
+
+fn discovery_cache_path() -> PathBuf {
+    data_path().with_file_name("discovery.json")
+}
+
+fn progress_path() -> PathBuf {
+    dirs_next::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("RustyNeko")
+        .join("reading-progress.json")
+}
+fn pack_color(value: Color32) -> u32 {
+    ((value.r() as u32) << 16) | ((value.g() as u32) << 8) | (value.b() as u32)
+}
+
+fn is_error_status(status: &str) -> bool {
+    status.starts_with("Impossible")
+        || status.starts_with("Indique")
+        || status.starts_with("Le chemin")
+        || status.starts_with("Dossier de téléchargement indisponible")
+        || status.starts_with("Échec")
+        || status.starts_with("L’emplacement")
+        || status.starts_with("Choisis")
+        || status.starts_with("Fichier HakuNeko invalide")
+        || status.starts_with("Le connecteur")
+        || status.starts_with("Aucune page locale")
+}
+
+impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.theme_save_deadline.take().is_some() {
+            let _ = self.theme_config.save();
+        }
+        self.sync_pending_settings();
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.poll();
+        if let Some(deadline) = self.theme_save_deadline {
+            let now = Instant::now();
+            if now >= deadline {
+                self.theme_save_deadline = None;
+                if let Err(error) = self.theme_config.save() {
+                    self.status = format!("Impossible d’enregistrer le thème : {error}");
+                }
+            } else {
+                ctx.request_repaint_after(deadline.saturating_duration_since(now));
+            }
+        }
+        if Instant::now() >= self.next_scan {
+            self.check_favorites();
+        }
+        if ctx.input(|input| input.viewport().minimized == Some(true)) {
+            ctx.request_repaint_after(self.next_scan.saturating_duration_since(Instant::now()));
+            return;
+        }
+        let previous_section = self.section;
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            if self.queue_open {
+                self.queue_open = false;
+            } else if self.section == 5 {
+                self.section = 1;
+            } else if self.section != 0 {
+                self.section = 0;
+            }
+        }
+        let header = egui::TopBottomPanel::top("header")
+            .frame(
+                egui::Frame::default()
+                    .fill(ctx.style().visuals.window_fill)
+                    .inner_margin(egui::Margin::symmetric(14.0, 6.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("RustyNeko").size(21.0).strong());
+                    ui.add_space(12.0);
+                    ui.separator();
+                    self.navigation(ui);
+                    if self.busy {
+                        ui.spinner();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        self.notification_button(ui);
+                        let last_check = self
+                            .last_scan_at
+                            .map(|checked_at| {
+                                chrono::DateTime::<chrono::Local>::from(checked_at)
+                                    .format("%d/%m/%Y %H:%M")
+                                    .to_string()
+                            })
+                            .unwrap_or_else(|| "Jamais".into());
+                        ui.label(
+                            RichText::new(last_check)
+                                .small()
+                                .color(ui.visuals().weak_text_color()),
+                        )
+                        .on_hover_text("Date du dernier contrôle terminé");
+                        let check_label = if self.scan_pending == 0 {
+                            "Vérifier".to_string()
+                        } else {
+                            let checked = self.scan_total.saturating_sub(self.scan_pending);
+                            format!("Contrôle… {checked}/{}", self.scan_total)
+                        };
+                        if ui
+                            .add_enabled(
+                                self.scan_pending == 0 && !self.bookmarks.is_empty(),
+                                egui::Button::new(check_label),
+                            )
+                            .clicked()
+                        {
+                            self.check_favorites();
+                        }
+                    });
+                });
+            });
+        if previous_section == 4 && self.section != 4 {
+            self.sync_pending_settings();
+        }
+        if self.notifications_open {
+            let mut open = true;
+            egui::Window::new("Nouveaux chapitres")
+                .anchor(
+                    egui::Align2::RIGHT_TOP,
+                    [-65.0, header.response.rect.bottom() + 6.0],
+                )
+                .default_width(345.0)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    if self.scan_pending > 0 {
+                        ui.label(format!("{} manga(s) à vérifier", self.scan_pending));
+                    }
+                    if self.scan_errors > 0 {
+                        ui.label(format!(
+                            "{} source(s) ou série(s) inaccessible(s)",
+                            self.scan_errors
+                        ));
+                    }
+                    if self.new_chapters.is_empty() && self.scan_pending == 0 {
+                        ui.label("Aucune nouveauté manquante détectée.");
+                    }
+                    egui::ScrollArea::vertical()
+                        .max_height(280.0)
+                        .show(ui, |ui| {
+                            for (series, detail) in self.new_chapters.clone().into_iter().rev() {
+                                if ui.button(format!("{} · {detail}", series.title)).clicked() {
+                                    self.section = 1;
+                                    self.select_series(series.clone());
+                                    self.only_missing = true;
+                                    self.dismiss_notification(&series.url);
+                                    self.notifications_open = false;
+                                }
+                            }
+                        });
+                });
+            self.notifications_open &= open;
+        }
+        let pane_progress = ctx.animate_bool(egui::Id::new("download_drawer"), self.queue_open);
+        if pane_progress > 0.0 {
+            let screen = ctx.screen_rect();
+            let top = header.response.rect.bottom();
+            let mut close_queue = false;
+            egui::Area::new(egui::Id::new("download_queue"))
+                .order(egui::Order::Foreground)
+                .constrain(false)
+                .fixed_pos(egui::pos2(screen.right() - 296.0 * pane_progress, top))
+                .show(ctx, |ui| {
+                    egui::Frame::window(ui.style()).show(ui, |ui| {
+                        ui.set_width(272.0);
+                        ui.set_min_height((screen.bottom() - top - 24.0).max(0.0));
+                        ui.set_max_height((screen.bottom() - top - 24.0).max(0.0));
+                        ui.horizontal(|ui| {
+                            ui.heading("Téléchargements");
+                            close_queue = ui.button("Fermer").clicked();
+                        });
+                        ui.separator();
+                        if self.queue.is_empty() {
+                            ui.label("La file est vide.");
+                        }
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            for entry in &self.queue {
+                                ui.group(|ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.label(RichText::new(&entry.title).strong());
+                                    match &entry.state {
+                                        DownloadState::Queued => {
+                                            ui.label("En attente");
+                                        }
+                                        DownloadState::Running => {
+                                            if let Some((completed, total)) = entry.pages {
+                                                let label = if completed == total {
+                                                    "Finalisation…".to_owned()
+                                                } else {
+                                                    format!("{completed} / {total} pages")
+                                                };
+                                                ui.add(
+                                                    egui::ProgressBar::new(
+                                                        completed as f32 / total.max(1) as f32,
+                                                    )
+                                                    .text(label),
+                                                );
+                                            } else {
+                                                ui.horizontal(|ui| {
+                                                    ui.spinner();
+                                                    ui.label("Chargement des pages…");
+                                                });
+                                            }
+                                        }
+                                        DownloadState::Complete(_) => {
+                                            ui.label("Terminé");
+                                        }
+                                        DownloadState::Failed(error) => {
+                                            ui.colored_label(
+                                                ui.visuals().error_fg_color,
+                                                format!("Échec : {error}"),
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    });
+                });
+            if close_queue {
+                self.queue_open = false;
+            }
+        }
+        if self.section == 0 {
+            self.dashboard(ctx);
+        } else if self.section == 5 {
+            self.reader_view(ctx);
+        } else if self.section == 6 {
+            egui::TopBottomPanel::bottom("themes_status")
+                .frame(
+                    egui::Frame::default()
+                        .fill(ctx.style().visuals.window_fill)
+                        .inner_margin(egui::Margin::symmetric(16.0, 6.0)),
+                )
+                .show(ctx, |ui| {
+                    let color = if is_error_status(&self.status) {
+                        ui.visuals().error_fg_color
+                    } else {
+                        ui.visuals().weak_text_color()
+                    };
+                    ui.label(RichText::new(&self.status).small().color(color));
+                });
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::same(16.0)),
+                )
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Thèmes").size(24.0).strong());
+                            ui.label(
+                                RichText::new("Choisis une palette. Elle s’applique et s’enregistre immédiatement.")
+                                    .small()
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Importer un thème…").clicked() {
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .add_filter("Thème JSON", &["json"])
+                                        .pick_file()
+                                    {
+                                        match std::fs::read(&path)
+                                            .map_err(|e| format!("Lecture impossible : {e}"))
+                                            .and_then(|bytes| crate::theme::parse_theme_json(&bytes))
+                                        {
+                                            Ok(colors) => {
+                                                self.theme_config.custom = colors;
+                                                self.theme_config.choice = ThemeChoice::Custom;
+                                                self.theme_config.apply(ctx);
+                                                match self.theme_config.save() {
+                                                    Ok(()) => {
+                                                        self.status = "Thème personnalisé importé et appliqué".into();
+                                                    }
+                                                    Err(error) => {
+                                                        self.status = format!("Impossible d’enregistrer le thème : {error}");
+                                                    }
+                                                }
+                                            }
+                                            Err(error) => {
+                                                self.status = format!("Import du thème impossible : {error}");
+                                            }
+                                        }
+                                    }
+                                }
+                                if ui.button("Exporter le thème…").clicked() {
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .add_filter("Thème JSON", &["json"])
+                                        .set_file_name("rustyneko-theme.json")
+                                        .save_file()
+                                    {
+                                        let export = ThemeConfig {
+                                            choice: ThemeChoice::Custom,
+                                            custom: self.theme_config.colors(),
+                                        };
+                                        match export.save_to(&path) {
+                                            Ok(()) => {
+                                                self.status = format!("Thème exporté vers {}", path.display());
+                                            }
+                                            Err(error) => {
+                                                self.status = format!("Export du thème impossible : {error}");
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                            ui.add_space(12.0);
+
+                            let spacing = 12.0_f32;
+                            let available = ui.available_width();
+                            let cols = ((available + spacing) / 184.0)
+                                .floor()
+                                .max(1.0) as usize;
+                            let card_outer_width =
+                                ((available - spacing * (cols.saturating_sub(1) as f32))
+                                    / cols as f32)
+                                    .max(150.0);
+                            let inner_width = (card_outer_width - 22.0).max(120.0);
+                            egui::Grid::new("theme_cards")
+                                .spacing([spacing, spacing])
+                                .show(ui, |ui| {
+                                    for (index, choice) in ThemeChoice::ALL.into_iter().enumerate() {
+                                        let palette = ThemeConfig {
+                                            choice: choice.clone(),
+                                            custom: self.theme_config.custom.clone(),
+                                        }
+                                        .colors();
+                                        let active = self.theme_config.choice == choice;
+                                        let background = ThemeColors::color(palette.background);
+                                        let surface = ThemeColors::color(palette.surface);
+                                        let accent = ThemeColors::color(palette.accent);
+                                        let border = ThemeColors::color(palette.border);
+                                        let frame = egui::Frame::group(ui.style())
+                                            .fill(surface)
+                                            .stroke(egui::Stroke::new(
+                                                if active { 2.0_f32 } else { 1.0_f32 },
+                                                if active { accent } else { border },
+                                            ))
+                                            .rounding(10.0)
+                                            .inner_margin(9.0)
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(inner_width);
+                                                ui.set_max_width(inner_width);
+                                                let (preview, _) = ui.allocate_exact_size(
+                                                    Vec2::new(inner_width, 38.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                ui.painter().rect_filled(preview, 6.0, background);
+                                                ui.painter().rect_filled(
+                                                    egui::Rect::from_min_size(
+                                                        preview.min + Vec2::new(7.0, 7.0),
+                                                        Vec2::new(40.0, 24.0),
+                                                    ),
+                                                    4.0,
+                                                    surface,
+                                                );
+                                                ui.painter().rect_filled(
+                                                    egui::Rect::from_min_size(
+                                                        preview.min + Vec2::new(52.0, 7.0),
+                                                        Vec2::new(24.0, 24.0),
+                                                    ),
+                                                    4.0,
+                                                    accent,
+                                                );
+                                                let bar1_w = (inner_width - 96.0).max(24.0);
+                                                let bar2_w = (inner_width - 106.0).max(18.0);
+                                                ui.painter().rect_filled(
+                                                    egui::Rect::from_min_size(
+                                                        preview.min + Vec2::new(88.0, 7.0),
+                                                        Vec2::new(bar1_w, 4.0),
+                                                    ),
+                                                    2.0,
+                                                    ThemeColors::color(palette.text),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    egui::Rect::from_min_size(
+                                                        preview.min + Vec2::new(88.0, 16.0),
+                                                        Vec2::new(bar2_w, 4.0),
+                                                    ),
+                                                    2.0,
+                                                    ThemeColors::color(palette.muted_text),
+                                                );
+                                                ui.add_space(5.0);
+                                                ui.label(RichText::new(choice.label()).strong());
+                                                ui.label(
+                                                    RichText::new(if active { "Actif" } else { " " })
+                                                        .small()
+                                                        .color(accent),
+                                                );
+                                            });
+                                        if ui
+                                            .interact(
+                                                frame.response.rect,
+                                                ui.id().with(("theme_card", index)),
+                                                egui::Sense::click(),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.theme_config.choice = choice;
+                                            self.theme_config.apply(ctx);
+                                            if let Err(error) = self.theme_config.save() {
+                                                self.status = format!(
+                                                    "Impossible d’enregistrer le thème : {error}"
+                                                );
+                                            }
+                                        }
+                                        if (index + 1) % cols == 0 {
+                                            ui.end_row();
+                                        }
+                                    }
+                                });
+
+                            if self.theme_config.choice == ThemeChoice::Custom {
+                                ui.add_space(14.0);
+                                egui::Frame::group(ui.style())
+                                    .fill(ui.visuals().window_fill)
+                                    .rounding(10.0)
+                                    .inner_margin(12.0)
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new("Palette personnalisée").strong());
+                                        ui.label(
+                                            RichText::new("Chaque couleur est modifiable ; les changements sont enregistrés automatiquement.")
+                                                .small()
+                                                .color(ui.visuals().weak_text_color()),
+                                        );
+                                        ui.add_space(8.0);
+                                        let original = self.theme_config.custom.clone();
+                                        let mut values = [
+                                            original.background,
+                                            original.surface,
+                                            original.surface_alt,
+                                            original.border,
+                                            original.text,
+                                            original.muted_text,
+                                            original.accent,
+                                            original.accent_hover,
+                                            original.success,
+                                        ];
+                                        let labels = [
+                                            "Fond",
+                                            "Surface",
+                                            "Surface secondaire",
+                                            "Bordure",
+                                            "Texte",
+                                            "Texte atténué",
+                                            "Accent",
+                                            "Accent survolé",
+                                            "Succès",
+                                        ];
+                                        egui::Grid::new("custom-theme-colors")
+                                            .num_columns(3)
+                                            .spacing(Vec2::new(12.0, 8.0))
+                                            .show(ui, |ui| {
+                                                for index in 0..values.len() {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(labels[index]);
+                                                        let mut color =
+                                                            ThemeColors::color(values[index]);
+                                                        ui.color_edit_button_srgba(&mut color);
+                                                        values[index] = pack_color(color);
+                                                    });
+                                                    if index % 3 == 2 {
+                                                        ui.end_row();
+                                                    }
+                                                }
+                                            });
+
+                                        if ui.button("Réinitialiser la palette").clicked() {
+                                            self.theme_config.custom = ThemeColors::midnight();
+                                            self.theme_config.apply(ctx);
+                                            self.theme_save_deadline = None;
+                                            if let Err(error) = self.theme_config.save() {
+                                                self.status = format!(
+                                                    "Impossible d’enregistrer le thème : {error}"
+                                                );
+                                            }
+                                        } else if values
+                                            != [
+                                                original.background,
+                                                original.surface,
+                                                original.surface_alt,
+                                                original.border,
+                                                original.text,
+                                                original.muted_text,
+                                                original.accent,
+                                                original.accent_hover,
+                                                original.success,
+                                            ]
+                                        {
+                                            self.theme_config.custom = ThemeColors {
+                                                background: values[0],
+                                                surface: values[1],
+                                                surface_alt: values[2],
+                                                border: values[3],
+                                                text: values[4],
+                                                muted_text: values[5],
+                                                accent: values[6],
+                                                accent_hover: values[7],
+                                                success: values[8],
+                                            };
+                                            self.theme_config.apply(ctx);
+                                            self.theme_save_deadline =
+                                                Some(Instant::now() + Duration::from_millis(350));
+                                        }
+                                    });
+                            }
+                        });
+                });
+        } else if self.section == 4 {
+            egui::TopBottomPanel::bottom("settings_status")
+                .frame(
+                    egui::Frame::default()
+                        .fill(ctx.style().visuals.window_fill)
+                        .inner_margin(egui::Margin::symmetric(16.0, 6.0)),
+                )
+                .show(ctx, |ui| {
+                    let color = if is_error_status(&self.status) {
+                        ui.visuals().error_fg_color
+                    } else {
+                        ui.visuals().weak_text_color()
+                    };
+                    ui.label(RichText::new(&self.status).small().color(color));
+                });
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::same(16.0)),
+                )
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Préférences").size(24.0).strong());
+                            ui.label(
+                                RichText::new(app_version_label())
+                                    .small()
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                            ui.add_space(14.0);
+                            egui::Frame::group(ui.style())
+                                .fill(ui.visuals().window_fill)
+                                .rounding(12.0)
+                                .inner_margin(18.0)
+                                .show(ui, |ui| {
+                                    let directory_sync_result =
+                                        self.download_settings_ui(ui).directory_sync;
+                                    ui.add_space(12.0);
+                                    ui.separator();
+                                    ui.label("Fichier de favoris");
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.text_edit_singleline(&mut self.bookmarks_file);
+                                        if ui.button("Choisir l’emplacement…").clicked() {
+                                            let mut dialog = rfd::FileDialog::new()
+                                                .set_title("Choisir le fichier de favoris RustyNeko")
+                                                .add_filter("Favoris JSON", &["json"])
+                                                .set_file_name("bookmarks.json");
+                                            let current = PathBuf::from(&self.bookmarks_file);
+                                            if let Some(parent) = current.parent().filter(|p| p.is_dir()) {
+                                                dialog = dialog.set_directory(parent);
+                                            }
+                                            if let Some(path) = dialog.save_file() {
+                                                self.bookmarks_file = path.display().to_string();
+                                            }
+                                        }
+                                    });
+                                    ui.label(
+                                        RichText::new("Au changement d’emplacement, les favoris actuels sont fusionnés avec le fichier choisi.")
+                                            .small()
+                                            .color(ui.visuals().weak_text_color()),
+                                    );
+                                    ui.add_space(12.0);
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new("Favoris HakuNeko")
+                                            .strong()
+                                            .size(17.0),
+                                    );
+                                    ui.label("Chemin vers le fichier JSON hakuneko.bookmarks");
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.text_edit_singleline(&mut self.hakuneko_bookmarks_path);
+                                        if ui.button("Choisir un fichier…").clicked() {
+                                            if let Some(path) = rfd::FileDialog::new()
+                                                .add_filter(
+                                                    "Favoris HakuNeko",
+                                                    &["bookmarks", "json"],
+                                                )
+                                                .pick_file()
+                                            {
+                                                self.hakuneko_bookmarks_path =
+                                                    path.display().to_string();
+                                            }
+                                        }
+                                    });
+                                    if ui.button("Importer les favoris compatibles").clicked() {
+                                        self.import_hakuneko_bookmarks();
+                                    }
+                                    ui.label(
+                                        RichText::new("Seuls les connecteurs déjà pris en charge sont importés. Les autres favoris sont comptés comme ignorés; le fichier d’origine n’est pas modifié.")
+                                            .small()
+                                            .color(ui.visuals().weak_text_color()),
+                                    );
+                                    ui.add_space(12.0);
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new("Règles et paramètres JSON")
+                                            .strong()
+                                            .size(17.0),
+                                    );
+                                    ui.label(
+                                        RichText::new("Importe ou exporte les réglages (délais, CBZ, dossier global et dossiers personnalisés par manga).")
+                                            .small()
+                                            .color(ui.visuals().weak_text_color()),
+                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui.button("Importer règles / paramètres…").clicked() {
+                                            if let Some(path) = rfd::FileDialog::new()
+                                                .add_filter("Paramètres JSON", &["json"])
+                                                .pick_file()
+                                            {
+                                                if let Err(error) = self.import_preferences_file(&path) {
+                                                    self.status = error;
+                                                }
+                                            }
+                                        }
+                                        if ui.button("Exporter les paramètres…").clicked() {
+                                            if let Some(path) = rfd::FileDialog::new()
+                                                .add_filter("Paramètres JSON", &["json"])
+                                                .set_file_name("rustyneko-preferences.json")
+                                                .save_file()
+                                            {
+                                                match self.export_preferences_file(&path) {
+                                                    Ok(()) => {
+                                                        self.status = format!(
+                                                            "Paramètres exportés vers {}",
+                                                            path.display()
+                                                        );
+                                                    }
+                                                    Err(error) => {
+                                                        self.status = error;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(12.0);
+                                    ui.label(RichText::new("Apparence").strong().size(17.0));
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Thème actif : {}",
+                                            self.theme_config.choice.label()
+                                        ))
+                                            .color(ui.visuals().weak_text_color()),
+                                    );
+                                    if ui.button("Gérer les thèmes").clicked() {
+                                        self.section = 6;
+                                    }
+                                    if ui.button("Enregistrer").clicked() {
+                                        let directory_result = match directory_sync_result {
+                                            Some(result) => result,
+                                            None if normalize_directory_input(
+                                                &self.download_directory,
+                                            )
+                                            .as_ref()
+                                                != Some(&*self.output_dir.lock().unwrap()) =>
+                                            {
+                                                let directory =
+                                                    PathBuf::from(&self.download_directory);
+                                                self.apply_download_directory(directory)
+                                            }
+                                            None => Ok(false),
+                                        };
+                                        match directory_result {
+                                            Ok(changed_folder) => {
+                                                match normalized_bookmarks_path(&self.bookmarks_file) {
+                                                    Ok(bookmarks_path) => match save_bookmarks_to_new_path(&self.bookmarks, &bookmarks_path) {
+                                                        Ok(bookmarks) => {
+                                                            self.bookmarks = bookmarks;
+                                                            self.bookmarks_path = bookmarks_path.clone();
+                                                            self.bookmarks_file = bookmarks_path.display().to_string();
+                                                            match self.persist_preferences() {
+                                                                Ok(()) => {
+                                                                    *self.delay.lock().unwrap() = self.request_delays;
+                                                                    self.cbz.store(self.export_cbz, Ordering::Relaxed);
+                                                                    self.status = "Préférences enregistrées".into();
+                                                                    if changed_folder && self.chapters.is_empty() {
+                                                                        if let Some(series) = self.selected.clone() {
+                                                                            self.select_series(series);
+                                                                        }
+                                                                    }
+                                                                }
+                                                                Err(error) => self.status = error,
+                                                            }
+                                                        }
+                                                        Err(error) => self.status = error,
+                                                    },
+                                                    Err(error) => self.status = error,
+                                                }
+                                            }
+                                            Err(error) => self.status = error,
+                                        }
+                                    }
+                                });
+                        });
+                });
+        } else {
+            egui::SidePanel::left("manga_list")
+                .default_width(350.0)
+                .min_width(275.0)
+                .max_width(460.0)
+                .resizable(true)
+                .frame(
+                    egui::Frame::side_top_panel(&ctx.style())
+                        .fill(ctx.style().visuals.window_fill)
+                        .inner_margin(13.0),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Liste des mangas").size(19.0).strong());
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .selectable_label(
+                                    self.section == 2,
+                                    format!("Favoris {}", self.bookmarks.len()),
+                                )
+                                .clicked()
+                            {
+                                self.section = 2;
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.section == 3,
+                                    format!("Résultats {}", self.results.len()),
+                                )
+                                .clicked()
+                            {
+                                self.section = 3;
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Source");
+                        egui::ComboBox::from_id_salt("manga-search-provider")
+                            .selected_text(self.search_provider.label())
+                            .show_ui(ui, |ui| {
+                                for provider in [
+                                    Provider::WeebCentral,
+                                    Provider::MangaDex,
+                                    Provider::MangaPill,
+                                    Provider::Kagane,
+                                    Provider::MangaDot,
+                                ] {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.search_provider,
+                                            provider,
+                                            provider.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        self.results.clear();
+                                    }
+                                }
+                            });
+                    });
+                    let search_input = search_input(ui, &mut self.query);
+                    let submit_with_enter = search_submitted_by_keyboard(&search_input);
+                    let submit_with_button = ui
+                        .add_enabled(
+                            !self.busy && !self.query.trim().is_empty(),
+                            egui::Button::new(format!(
+                                "Rechercher sur {}",
+                                self.search_provider.label()
+                            ))
+                            .min_size(Vec2::new(ui.available_width(), 32.0)),
+                        )
+                        .on_hover_text(format!("Rechercher sur {}", self.search_provider.label()))
+                        .clicked();
+                    if submit_with_button || submit_with_enter {
+                        self.submit_search();
+                    }
+                    ui.label(
+                        RichText::new(if self.section == 3 {
+                            "Résultats de recherche"
+                        } else {
+                            "Bibliothèque"
+                        })
+                        .small()
+                        .color(ui.visuals().weak_text_color()),
+                    );
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let items = if self.section == 3 {
+                                self.results.clone()
+                            } else {
+                                self.bookmarks.clone()
+                            };
+                            if items.is_empty() {
+                                ui.add_space(22.0);
+                                if self.section == 3 {
+                                    if self.search_in_progress {
+                                        ui.label(RichText::new("Recherche en cours…").strong());
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Le connecteur {} traite ta demande.",
+                                                self.search_provider.label()
+                                            ))
+                                            .small()
+                                            .color(ui.visuals().weak_text_color()),
+                                        );
+                                    } else if let Some(error) = &self.search_error {
+                                        ui.label(RichText::new("La recherche a échoué").strong());
+                                        ui.label(
+                                            RichText::new(error)
+                                                .small()
+                                                .color(ui.visuals().error_fg_color),
+                                        );
+                                    } else {
+                                        ui.label(RichText::new("Aucun résultat").strong());
+                                        ui.label(
+                                            RichText::new(
+                                                "Lance une recherche ou essaie un autre titre.",
+                                            )
+                                            .small()
+                                            .color(ui.visuals().weak_text_color()),
+                                        );
+                                    }
+                                } else {
+                                    ui.label(RichText::new("Pas encore de favoris").strong());
+                                    ui.label(
+                                        RichText::new("Recherche un titre pour commencer.")
+                                            .small()
+                                            .color(ui.visuals().weak_text_color()),
+                                    );
+                                }
+                            }
+                            for item in items {
+                                let active = self
+                                    .selected
+                                    .as_ref()
+                                    .map(|m| m.url == item.url)
+                                    .unwrap_or(false);
+                                let has_custom_folder = self
+                                    .series_directories
+                                    .lock()
+                                    .unwrap()
+                                    .contains_key(&item.url);
+                                let action = manga_row(
+                                    ui,
+                                    &item,
+                                    active,
+                                    self.section != 3,
+                                    has_custom_folder,
+                                );
+                                if action.open {
+                                    self.select_series(item.clone());
+                                }
+                                if action.remove {
+                                    self.bookmarks.retain(|entry| entry.url != item.url);
+                                    save_bookmarks(&self.bookmarks_path, &self.bookmarks);
+                                    self.dismiss_notification(&item.url);
+                                }
+                                if action.change_folder {
+                                    let initial_dir = self.effective_output_directory(&item.url);
+                                    if let Some(picked) = rfd::FileDialog::new()
+                                        .set_directory(&initial_dir)
+                                        .pick_folder()
+                                    {
+                                        if let Err(error) = self.set_series_directory(&item, picked)
+                                        {
+                                            self.status = error;
+                                        }
+                                    }
+                                }
+                                if action.reset_folder {
+                                    if let Err(error) = self.reset_series_directory(&item) {
+                                        self.status = error;
+                                    }
+                                }
+                                if self.section == 3 {
+                                    ui.horizontal(|ui| {
+                                        let is_saved = self
+                                            .bookmarks
+                                            .iter()
+                                            .any(|entry| entry.url == item.url);
+                                        let label = if is_saved {
+                                            "Déjà dans les favoris"
+                                        } else {
+                                            "Ajouter aux favoris"
+                                        };
+                                        if ui.button(label).clicked() && !is_saved {
+                                            self.bookmark(&item);
+                                        }
+                                    });
+                                }
+                            }
+                        });
+                });
+            egui::CentralPanel::default()
+                .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(14.0))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("Liste des chapitres").size(20.0).strong());
+                            ui.label(
+                                RichText::new(
+                                    self.selected
+                                        .as_ref()
+                                        .map(|m| m.title.as_str())
+                                        .unwrap_or("Sélectionne un manga à gauche"),
+                                )
+                                .small()
+                                .color(ui.visuals().weak_text_color()),
+                            );
+                        });
+                        let selected_for_actions = self.selected.clone();
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if let Some(item) = selected_for_actions.as_ref() {
+                                let saved =
+                                    self.bookmarks.iter().any(|entry| entry.url == item.url);
+                                if saved {
+                                    ui.label(
+                                        RichText::new("Dans les favoris")
+                                            .small()
+                                            .color(Color32::from_rgb(113, 211, 167)),
+                                    );
+                                } else if ui.button("Ajouter aux favoris").clicked() {
+                                    self.bookmark(item);
+                                }
+                                if ui
+                                    .add_enabled(!self.busy, egui::Button::new("Actualiser"))
+                                    .clicked()
+                                {
+                                    self.request_chapters(item);
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(7.0);
+                    let downloaded = self
+                        .chapters
+                        .iter()
+                        .filter(|chapter| chapter.downloaded)
+                        .count();
+                    let missing = self.chapters.len().saturating_sub(downloaded);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} chapitres", self.chapters.len()))
+                                .small()
+                                .color(ui.visuals().weak_text_color()),
+                        );
+                        ui.label(
+                            RichText::new(format!("{downloaded} téléchargés"))
+                                .small()
+                                .color(Color32::from_rgb(113, 211, 167)),
+                        );
+                        ui.label(
+                            RichText::new(format!("{missing} manquants"))
+                                .small()
+                                .color(Color32::from_rgb(241, 190, 104)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            ui.checkbox(&mut self.only_missing, "Manquants uniquement");
+                        });
+                    });
+                    ui.separator();
+                    if self.selected.is_none() {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(80.0);
+                            ui.label(
+                                RichText::new("Ta bibliothèque, au même endroit")
+                                    .size(22.0)
+                                    .strong(),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Choisis un manga à gauche pour parcourir ses chapitres.",
+                                )
+                                .color(ui.visuals().weak_text_color()),
+                            );
+                        });
+                    } else if self.chapters.is_empty() && self.busy {
+                        ui.spinner();
+                        ui.label("Chargement des chapitres…");
+                    } else {
+                        let title = self
+                            .selected
+                            .as_ref()
+                            .map(|m| m.title.clone())
+                            .unwrap_or_default();
+                        let series_url = self
+                            .selected
+                            .as_ref()
+                            .map(|m| m.url.clone())
+                            .unwrap_or_default();
+                        chapter_list(
+                            ui,
+                            &self.chapters,
+                            ChapterListContext {
+                                jobs: &self.download_jobs,
+                                queue: &mut self.queue,
+                                series_url: &series_url,
+                                series_title: &title,
+                                only_missing: &mut self.only_missing,
+                                reset_scroll: &mut self.reset_chapter_scroll,
+                                reader_progress: &mut self.reader_progress,
+                                progress_path: &self.progress_path,
+                                local_chapters: &self.local_chapters,
+                            },
+                        );
+                    }
+                    ui.with_layout(egui::Layout::bottom_up(Align::Min), |ui| {
+                        ui.label(
+                            RichText::new(&self.status)
+                                .small()
+                                .color(ui.visuals().weak_text_color()),
+                        );
+                        if let Some(path) = self.downloads.first() {
+                            ui.label(
+                                RichText::new(format!("Dernier téléchargement · {path}"))
+                                    .small()
+                                    .color(Color32::from_rgb(113, 211, 167)),
+                            );
+                        }
+                    });
+                });
+        }
+        if previous_section == 4 && self.section != 4 {
+            self.sync_pending_settings();
+        }
+        let download_active = self.queue.iter().any(|entry| entry.state.active());
+        let now = Instant::now();
+        let needs_poll = !self.has_event_wakeup
+            && background_poll_needed(
+                self.busy,
+                self.search_in_progress,
+                !self.chapter_requests_in_flight.is_empty(),
+                self.scan_pending,
+                download_active,
+            );
+        ctx.request_repaint_after(next_ui_repaint_delay(now, self.next_scan, needs_poll));
+    }
+}
+
+#[derive(Default)]
+struct MangaRowAction {
+    open: bool,
+    remove: bool,
+    change_folder: bool,
+    reset_folder: bool,
+}
+
+fn manga_row(
+    ui: &mut egui::Ui,
+    item: &Series,
+    selected: bool,
+    is_bookmark: bool,
+    has_custom_folder: bool,
+) -> MangaRowAction {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), egui::Sense::click());
+    let visuals = ui.visuals();
+    let fill = if selected || response.hovered() {
+        visuals.widgets.inactive.bg_fill
+    } else {
+        visuals.panel_fill
+    };
+    ui.painter().rect_filled(rect, 6.0, fill);
+    if selected {
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height())),
+            2.0,
+            visuals.selection.bg_fill,
+        );
+    }
+    let title_rect = rect.shrink2(Vec2::new(12.0, 0.0));
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(title_rect), |ui| {
+        ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+            let label = if has_custom_folder {
+                format!("{} · dossier perso", item.title)
+            } else {
+                item.title.clone()
+            };
+            ui.add(egui::Label::new(RichText::new(label).strong()).truncate());
+        });
+    });
+    let mut action = MangaRowAction::default();
+    response.context_menu(|ui| {
+        ui.label(&item.title);
+        ui.label(item.provider.label());
+        ui.separator();
+        if ui.button("Changer le dossier de ce manga…").clicked() {
+            action.change_folder = true;
+            ui.close_menu();
+        }
+        if has_custom_folder && ui.button("Réinitialiser le dossier").clicked() {
+            action.reset_folder = true;
+            ui.close_menu();
+        }
+        if is_bookmark && ui.button("Retirer des favoris").clicked() {
+            action.remove = true;
+            ui.close_menu();
+        }
+    });
+    action.open = response.on_hover_text(&item.title).clicked();
+    action
+}
+
+struct ChapterListContext<'a> {
+    jobs: &'a Sender<Job>,
+    queue: &'a mut Vec<DownloadEntry>,
+    series_url: &'a str,
+    series_title: &'a str,
+    only_missing: &'a mut bool,
+    reset_scroll: &'a mut bool,
+    reader_progress: &'a mut ProgressStore,
+    progress_path: &'a Path,
+    local_chapters: &'a [LocalChapter],
+}
+
+fn chapter_list(ui: &mut egui::Ui, chapters: &[Chapter], ctx: ChapterListContext<'_>) {
+    let ChapterListContext {
+        jobs,
+        queue,
+        series_url,
+        series_title,
+        only_missing,
+        reset_scroll,
+        reader_progress,
+        progress_path,
+        local_chapters,
+    } = ctx;
+    let visible: Vec<_> = chapters
+        .iter()
+        .filter(|c| !*only_missing || !c.downloaded)
+        .collect();
+    if visible.is_empty() {
+        *reset_scroll = false;
+        ui.centered_and_justified(|ui| {
+            ui.label(if *only_missing {
+                "Aucun chapitre manquant"
+            } else {
+                "Aucun chapitre disponible"
+            });
+        });
+        return;
+    }
+    let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
+    if *reset_scroll {
+        scroll = scroll.vertical_scroll_offset(0.0);
+        *reset_scroll = false;
+    }
+    scroll.show_rows(ui, 34.0, visible.len(), |ui, rows| {
+        for row in rows {
+            let c = visible[row];
+            ui.horizontal(|ui| {
+                ui.set_min_height(30.0);
+                let title_width =
+                    (ui.available_width() - CHAPTER_ACTION_BUTTON_SIZE[0] * 2.0 - 12.0).max(40.0);
+                ui.add_sized(
+                    [title_width, 30.0],
+                    egui::Label::new(RichText::new(&c.title).strong()).truncate(),
+                )
+                .on_hover_text(&c.title);
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    let chapter_key = chapter_read_key(c);
+                    let is_read = reader_progress.is_read(&chapter_key);
+                    if ui
+                        .add_sized(
+                            CHAPTER_ACTION_BUTTON_SIZE,
+                            egui::Button::new(if is_read { "Lu" } else { "Marquer lu" }),
+                        )
+                        .on_hover_text(if is_read {
+                            "Marquer comme non lu"
+                        } else {
+                            "Marquer ce chapitre comme lu"
+                        })
+                        .clicked()
+                    {
+                        let read = !is_read;
+                        set_chapter_read(reader_progress, c, series_title, local_chapters, read);
+                        if let Err(error) = reader_progress.save(progress_path) {
+                            eprintln!("Impossible d’enregistrer l’état de lecture : {error}");
+                        }
+                    }
+                    if c.downloaded {
+                        ui.label(
+                            RichText::new("Téléchargé")
+                                .small()
+                                .color(Color32::from_rgb(113, 211, 167)),
+                        );
+                    } else if let Some(entry) = queue
+                        .iter()
+                        .find(|entry| entry.url == c.url && entry.state.active())
+                    {
+                        ui.label(match entry.state {
+                            DownloadState::Running => "En cours",
+                            _ => "En attente",
+                        });
+                    } else if ui
+                        .add_sized(CHAPTER_ACTION_BUTTON_SIZE, egui::Button::new("Télécharger"))
+                        .clicked()
+                    {
+                        let queued = jobs.send(Job::Download {
+                            provider: c.provider,
+                            url: c.url.clone(),
+                            series_url: series_url.to_owned(),
+                            series_title: series_title.to_owned(),
+                            chapter_title: c.title.clone(),
+                            scanlation_group_id: c.scanlation_group_id.clone(),
+                            scanlation_group_name: c.scanlation_group_name.clone(),
+                        });
+                        queue.retain(|entry| entry.url != c.url);
+                        queue.push(DownloadEntry {
+                            url: c.url.clone(),
+                            title: format!("{series_title} · {}", c.title),
+                            pages: None,
+                            state: if queued.is_ok() {
+                                DownloadState::Queued
+                            } else {
+                                DownloadState::Failed("File de téléchargement indisponible".into())
+                            },
+                        });
+                    }
+                });
+            });
+        }
+    });
+}
+fn default_download_directory() -> PathBuf {
+    if let Ok(executable) = std::env::current_exe() {
+        if let Some(workspace) = executable.ancestors().skip(1).find(|path| {
+            path.join("Cargo.toml").is_file() && path.join("native/Cargo.toml").is_file()
+        }) {
+            return workspace.join("mangas");
+        }
+    }
+    dirs_next::download_dir()
+        .or_else(dirs_next::data_local_dir)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("RustyNeko")
+        .join("mangas")
+}
+
+fn data_path() -> PathBuf {
+    dirs_next::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("RustyNeko")
+        .join("bookmarks.json")
+}
+
+fn begin_chapter_download(directory: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    let marker = directory.join(".in-progress");
+    std::fs::write(&marker, b"downloading").map_err(|error| error.to_string())?;
+    let complete = directory.join(".complete");
+    if complete.exists() {
+        std::fs::remove_file(complete).map_err(|error| error.to_string())?;
+    }
+    let archive = crate::archive::chapter_archive_path(directory);
+    if archive.exists() {
+        std::fs::remove_file(archive).map_err(|error| error.to_string())?;
+    }
+    for entry in std::fs::read_dir(directory)
+        .map_err(|error| error.to_string())?
+        .filter_map(Result::ok)
+    {
+        let path = entry.path();
+        if is_page_file(&path) {
+            std::fs::remove_file(path).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn finish_chapter_download(directory: &Path) -> Result<(), String> {
+    std::fs::write(directory.join(".complete"), b"ok").map_err(|error| error.to_string())?;
+    let marker = directory.join(".in-progress");
+    if marker.exists() {
+        std::fs::remove_file(marker).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn is_page_file(path: &Path) -> bool {
+    let numbered = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| {
+            !stem.is_empty() && stem.chars().all(|character| character.is_ascii_digit())
+        });
+    let image = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "avif" | "bmp" | "gif" | "jpeg" | "jpg" | "jxl" | "png" | "tiff" | "webp"
+            )
+        });
+    numbered && image
+}
+
+fn load_bookmarks(path: &Path) -> Vec<Series> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+fn save_bookmarks(path: &Path, items: &[Series]) {
+    if let Err(error) = write_cache_json(path, items) {
+        eprintln!("Impossible d’enregistrer les favoris : {error}");
+    }
+}
+
+fn normalized_bookmarks_path(raw: &str) -> Result<PathBuf, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("Indique un emplacement pour le fichier de favoris".into());
+    }
+    let path = PathBuf::from(raw);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .map_err(|error| format!("Impossible de résoudre le chemin : {error}"))?
+            .join(path)
+    };
+    if path.file_name().is_none() {
+        return Err("L’emplacement des favoris doit être un fichier".into());
+    }
+    Ok(path)
+}
+
+fn save_bookmarks_to_new_path(current: &[Series], path: &Path) -> Result<Vec<Series>, String> {
+    if path.file_name().is_none() {
+        return Err("Choisis un chemin de fichier pour les favoris".into());
+    }
+    let mut merged = if path.exists() {
+        let bytes = std::fs::read(path)
+            .map_err(|error| format!("Impossible de lire le fichier choisi : {error}"))?;
+        serde_json::from_slice::<Vec<Series>>(&bytes).map_err(|error| {
+            format!("Le fichier choisi n’est pas un JSON de favoris valide : {error}")
+        })?
+    } else {
+        Vec::new()
+    };
+    for series in current {
+        if !merged.iter().any(|entry| entry.url == series.url) {
+            merged.push(series.clone());
+        }
+    }
+    write_cache_json(path, &merged).map_err(|error| {
+        format!("Impossible d’enregistrer les favoris au nouvel emplacement : {error}")
+    })?;
+    Ok(merged)
+}
+
+struct ImagePageDownload<'a> {
+    chapter_url: &'a str,
+    pages: &'a [Url],
+    output_directory: &'a Path,
+    series_title: &'a str,
+    chapter_title: &'a str,
+    chapter_id: &'a str,
+    provider_id: &'a str,
+    export_cbz: bool,
+    request_delay_ms: u64,
+    referer: &'a str,
+    kagane_origin: Option<&'a str>,
+}
+
+async fn download_image_pages(
+    client: &Client,
+    tx: &NotifySender,
+    request: ImagePageDownload<'_>,
+) -> Result<PathBuf, String> {
+    let ImagePageDownload {
+        chapter_url,
+        pages,
+        output_directory,
+        series_title,
+        chapter_title,
+        chapter_id,
+        provider_id,
+        export_cbz,
+        request_delay_ms,
+        referer,
+        kagane_origin,
+    } = request;
+    if pages.is_empty() {
+        return Err("Aucune page d’image trouvée".into());
+    }
+    let chapter_directory = crate::archive::chapter_output_directory(
+        output_directory,
+        series_title,
+        chapter_title,
+        chapter_id,
+    );
+    let staging = export_cbz
+        .then(tempfile::tempdir)
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let directory = staging
+        .as_ref()
+        .map(|temporary| temporary.path().to_owned())
+        .unwrap_or_else(|| chapter_directory.clone());
+    begin_chapter_download(&directory)?;
+    let _ = tx.send(Message::DownloadProgress(
+        chapter_url.to_owned(),
+        0,
+        pages.len(),
+    ));
+    for (index, page) in pages.iter().enumerate() {
+        tokio::time::sleep(Duration::from_millis(request_delay_ms)).await;
+        let mut request = client.get(page.clone()).header(header::REFERER, referer);
+        if let Some(origin) = kagane_origin {
+            request = request.header(header::ORIGIN, origin);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| error.to_string())?
+            .error_for_status()
+            .map_err(|error| error.to_string())?;
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if content_type.starts_with("text/html") {
+            return Err(format!("{} page {} returned HTML", provider_id, index + 1));
+        }
+        let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+        if bytes.is_empty() {
+            return Err(format!("{} page {} was empty", provider_id, index + 1));
+        }
+        let extension = connector::image_extension_from_content(page, &content_type, &bytes)
+            .ok_or_else(|| format!("Unknown {} image format at page {}", provider_id, index + 1))?;
+        tokio::fs::write(
+            directory.join(format!("{:03}.{extension}", index + 1)),
+            &bytes,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let _ = tx.send(Message::DownloadProgress(
+            chapter_url.to_owned(),
+            index + 1,
+            pages.len(),
+        ));
+    }
+    if export_cbz {
+        let archive = crate::archive::chapter_archive_path(&chapter_directory);
+        crate::archive::publish_cbz(&directory, &archive, |target| {
+            crate::archive::create_cbz_from_dir(&directory, target, series_title, chapter_title)
+        })
+        .map_err(|error| error.to_string())?;
+        Ok(archive)
+    } else {
+        finish_chapter_download(&directory)?;
+        Ok(directory)
+    }
+}
+
+fn normalize_directory_input(raw: &str) -> Option<PathBuf> {
+    let cleaned = raw.trim().trim_matches('"').trim();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(cleaned))
+    }
+}
+
+fn previous_default_download_directory() -> PathBuf {
+    dirs_next::download_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("RustyNeko")
+}
+
+fn resolve_download_directory_with_defaults(
+    preferences: &Preferences,
+    previous_default: &Path,
+    fallback_default: &Path,
+) -> PathBuf {
+    match normalize_directory_input(&preferences.download_directory) {
+        Some(configured) if configured != previous_default => configured,
+        _ => fallback_default.to_path_buf(),
+    }
+}
+
+fn resolve_download_directory(preferences: &Preferences) -> PathBuf {
+    resolve_download_directory_with_defaults(
+        preferences,
+        &previous_default_download_directory(),
+        &default_download_directory(),
+    )
+}
+
+fn preferences_path() -> PathBuf {
+    dirs_next::config_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("RustyNeko")
+        .join("preferences.json")
+}
+
+fn load_preferences_from(path: &Path) -> Preferences {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_preferences_to(path: &Path, value: &Preferences) -> Result<(), String> {
+    use std::io::Write as _;
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("Impossible d’enregistrer les préférences : {error}"))?;
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|error| format!("Impossible d’enregistrer les préférences : {error}"))?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|error| format!("Impossible d’enregistrer les préférences : {error}"))?;
+    temp.write_all(&bytes)
+        .map_err(|error| format!("Impossible d’enregistrer les préférences : {error}"))?;
+    temp.flush()
+        .map_err(|error| format!("Impossible d’enregistrer les préférences : {error}"))?;
+    temp.persist(path)
+        .map_err(|error| format!("Impossible d’enregistrer les préférences : {}", error.error))?;
+    Ok(())
+}
+async fn run_job(
+    client: &Client,
+    job: Job,
+    tx: &NotifySender,
+    request_delay_ms: u64,
+    export_cbz: bool,
+    output_directory: PathBuf,
+) -> Result<(), String> {
+    let scan = matches!(&job, Job::Check { .. });
+    let result: Result<Message, String> = async {
+        match job {
+            Job::Discover => {
+                let url = Url::parse(BASE).map_err(|error| error.to_string())?;
+                let response = client
+                    .get(url.clone())
+                    .header(header::REFERER, BASE)
+                    .send()
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .error_for_status()
+                    .map_err(|error| error.to_string())?;
+                let body = response.text().await.map_err(|error| error.to_string())?;
+                let out = parse_discovery_response(&body, &url)?;
+                Ok(Message::Discovery(out))
+            }
+            Job::Search { provider, query } => {
+                let out = match provider {
+                    Provider::WeebCentral => {
+                        let url = Url::parse_with_params(
+                            &format!("{BASE}/search/data"),
+                            &[
+                                ("text", query.as_str()),
+                                ("sort", "Best Match"),
+                                ("order", "Ascending"),
+                                ("official", "Any"),
+                                ("display_mode", "Full Display"),
+                                ("limit", "32"),
+                                ("offset", "0"),
+                            ],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let response = client
+                            .get(url.clone())
+                            .header(header::REFERER, format!("{BASE}/search"))
+                            .header("hx-request", "true")
+                            .header("hx-current-url", format!("{BASE}/search"))
+                            .send()
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .error_for_status()
+                            .map_err(|e| e.to_string())?;
+                        let body = response.text().await.map_err(|e| e.to_string())?;
+                        connector::parse_search_results(&body, &url)
+                            .map_err(|error| error.to_string())?
+                            .into_iter()
+                            .map(|manga| Series {
+                                title: manga.title,
+                                url: manga.url,
+                                latest: String::new(),
+                                provider,
+                                cover_url: manga.cover_url,
+                                latest_id: String::new(),
+                            })
+                            .collect()
+                    }
+                    Provider::MangaDex => mangadex::search(client, &query, 32)
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .into_iter()
+                        .map(|manga| Series {
+                            title: manga.title,
+                            url: format!("https://mangadex.org/title/{}", manga.id),
+                            latest: String::new(),
+                            provider,
+                            cover_url: None,
+                            latest_id: String::new(),
+                        })
+                        .collect(),
+                    Provider::MangaPill => mangapill::search(client, &query, 32)
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .into_iter()
+                        .map(|manga| Series {
+                            title: manga.title,
+                            url: manga.url.to_string(),
+                            latest: String::new(),
+                            provider,
+                            cover_url: manga.cover_url.map(|url| url.to_string()),
+                            latest_id: String::new(),
+                        })
+                        .collect(),
+                    Provider::MangaDot => mangadot::search(client, &query, 32)
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .into_iter()
+                        .map(|manga| Series {
+                            title: manga.title,
+                            url: manga.url.to_string(),
+                            latest: String::new(),
+                            provider,
+                            cover_url: manga.cover_url.map(|url| url.to_string()),
+                            latest_id: String::new(),
+                        })
+                        .collect(),
+                    Provider::Kagane => kagane::search_with_delay(
+                        client,
+                        &query,
+                        32,
+                        Duration::from_millis(request_delay_ms),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .into_iter()
+                    .map(|manga| Series {
+                        title: manga.title,
+                        url: manga.url.to_string(),
+                        latest: String::new(),
+                        provider,
+                        cover_url: manga.cover_url.map(|url| url.to_string()),
+                        latest_id: String::new(),
+                    })
+                    .collect(),
+                };
+                Ok(Message::Search(out))
+            }
+            Job::Chapters {
+                provider,
+                series_url,
+                series_title,
+            }
+            | Job::Check {
+                provider,
+                series_url,
+                series_title,
+            } => {
+                let u = Url::parse(&series_url).map_err(|e| e.to_string())?;
+                let series_id = provider
+                    .series_id_from_url(&u)
+                    .ok_or_else(|| format!("URL de série {} invalide", provider.label()))?;
+                let fetched = match provider {
+                    Provider::WeebCentral => {
+                        let list = u
+                            .join(&format!("/series/{series_id}/full-chapter-list"))
+                            .map_err(|e| e.to_string())?;
+                        let response = client
+                            .get(list.clone())
+                            .header(header::REFERER, u.as_str())
+                            .header("hx-request", "true")
+                            .header("hx-current-url", u.as_str())
+                            .send()
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .error_for_status()
+                            .map_err(|e| e.to_string())?;
+                        let body = response.text().await.map_err(|e| e.to_string())?;
+                        connector::parse_chapters(&body, &list)
+                            .map_err(|error| error.to_string())?
+                            .into_iter()
+                            .map(|chapter| {
+                                (
+                                    Chapter {
+                                        title: chapter.title,
+                                        url: chapter.url.to_string(),
+                                        downloaded: false,
+                                        provider,
+                                        scanlation_group_id: None,
+                                        scanlation_group_name: None,
+                                    },
+                                    chapter.id,
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    }
+                    Provider::MangaDex => mangadex::list_chapters(client, &series_id, Some("en"))
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .into_iter()
+                        .map(|chapter| {
+                            let chapter_url =
+                                format!("https://mangadex.org/chapter/{}", chapter.id);
+                            let chapter_title = chapter.display_title();
+                            (
+                                Chapter {
+                                    title: chapter_title,
+                                    url: chapter_url,
+                                    downloaded: false,
+                                    provider,
+                                    scanlation_group_id: chapter.scanlation_group_id,
+                                    scanlation_group_name: chapter.scanlation_group_name,
+                                },
+                                chapter.id,
+                            )
+                        })
+                        .collect(),
+                    Provider::MangaPill => mangapill::list_chapters(client, &series_url)
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .into_iter()
+                        .map(|chapter| {
+                            (
+                                Chapter {
+                                    title: chapter.title,
+                                    url: chapter.url.to_string(),
+                                    downloaded: false,
+                                    provider,
+                                    scanlation_group_id: None,
+                                    scanlation_group_name: None,
+                                },
+                                chapter.id,
+                            )
+                        })
+                        .collect(),
+                    Provider::MangaDot => mangadot::list_chapters(client, &series_url)
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .into_iter()
+                        .map(|chapter| {
+                            (
+                                Chapter {
+                                    title: chapter.title,
+                                    url: chapter.url.to_string(),
+                                    downloaded: false,
+                                    provider,
+                                    scanlation_group_id: chapter.scanlation_group_id,
+                                    scanlation_group_name: chapter.scanlation_group_name,
+                                },
+                                chapter.id,
+                            )
+                        })
+                        .collect(),
+                    Provider::Kagane => kagane::list_chapters_with_delay(
+                        client,
+                        &series_url,
+                        Duration::from_millis(request_delay_ms),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .into_iter()
+                    .map(|chapter| {
+                        (
+                            Chapter {
+                                title: chapter.title,
+                                url: chapter.url.to_string(),
+                                downloaded: false,
+                                provider,
+                                scanlation_group_id: None,
+                                scanlation_group_name: None,
+                            },
+                            chapter.id,
+                        )
+                    })
+                    .collect(),
+                };
+                let mut download_index = crate::archive::SeriesDownloadIndex::new(
+                    &output_directory,
+                    provider.id(),
+                    &series_id,
+                    &series_title,
+                );
+                let out = fetched
+                    .into_iter()
+                    .map(|(mut chapter, chapter_id)| {
+                        chapter.downloaded =
+                            download_index.has_chapter(&chapter.title, &chapter_id);
+                        chapter
+                    })
+                    .collect();
+                Ok(Message::Chapters {
+                    series_url,
+                    output_directory,
+                    scan,
+                    chapters: out,
+                })
+            }
+            Job::Download {
+                provider,
+                url: chapter,
+                series_url: _,
+                series_title,
+                chapter_title,
+                scanlation_group_id,
+                scanlation_group_name,
+            } => {
+                let u = Url::parse(&chapter).map_err(|e| e.to_string())?;
+                let saved_path = match provider {
+                    Provider::WeebCentral => {
+                        if connector::chapter_id_from_url(&u).is_none() {
+                            return Err("URL de chapitre WeebCentral invalide".into());
+                        }
+                        let mut images = u.clone();
+                        images
+                            .path_segments_mut()
+                            .map_err(|_| "URL invalide".to_string())?
+                            .pop_if_empty()
+                            .push("images");
+                        images.set_query(Some(
+                            "is_prev=False&current_page=1&reading_style=long_strip",
+                        ));
+                        let response = client
+                            .get(images)
+                            .header(header::REFERER, u.as_str())
+                            .send()
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .error_for_status()
+                            .map_err(|e| e.to_string())?;
+                        let body = response.text().await.map_err(|e| e.to_string())?;
+                        let urls = connector::parse_image_urls(&body, &u)
+                            .map_err(|error| error.to_string())?;
+                        let chapter_id = connector::chapter_id_from_url(&u).unwrap();
+                        let chapter_directory = crate::archive::chapter_output_directory(
+                            &output_directory,
+                            &series_title,
+                            &chapter_title,
+                            &chapter_id,
+                        );
+                        let staging = export_cbz
+                            .then(tempfile::tempdir)
+                            .transpose()
+                            .map_err(|error| error.to_string())?;
+                        let dir = staging
+                            .as_ref()
+                            .map(|directory| directory.path().to_owned())
+                            .unwrap_or_else(|| chapter_directory.clone());
+                        begin_chapter_download(&dir)?;
+                        let _ = tx.send(Message::DownloadProgress(chapter.clone(), 0, urls.len()));
+                        for (i, image) in urls.iter().enumerate() {
+                            let response = client
+                                .get(image.clone())
+                                .header(header::REFERER, u.as_str())
+                                .send()
+                                .await
+                                .map_err(|e| e.to_string())?
+                                .error_for_status()
+                                .map_err(|e| e.to_string())?;
+                            let content_type = response
+                                .headers()
+                                .get(header::CONTENT_TYPE)
+                                .and_then(|value| value.to_str().ok())
+                                .unwrap_or_default()
+                                .to_ascii_lowercase();
+                            if content_type.starts_with("text/html") {
+                                return Err(format!(
+                                    "WeebCentral page {} returned HTML instead of an image",
+                                    i + 1
+                                ));
+                            }
+                            let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+                            if bytes.is_empty() {
+                                return Err(format!("WeebCentral page {} was empty", i + 1));
+                            }
+                            let ext = connector::image_extension_from_content(
+                                image,
+                                &content_type,
+                                &bytes,
+                            )
+                            .ok_or_else(|| format!("Unknown image format at page {}", i + 1))?;
+                            let path = dir.join(format!("{:03}.{ext}", i + 1));
+                            tokio::fs::write(&path, &bytes)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            let _ = tx.send(Message::DownloadProgress(
+                                chapter.clone(),
+                                i + 1,
+                                urls.len(),
+                            ));
+                        }
+                        let saved_path = if export_cbz {
+                            let output = crate::archive::chapter_archive_path(&chapter_directory);
+                            crate::archive::publish_cbz(&dir, &output, |target| {
+                                crate::archive::create_cbz_from_dir(
+                                    &dir,
+                                    target,
+                                    &series_title,
+                                    &chapter_title,
+                                )
+                            })
+                            .map_err(|e| e.to_string())?;
+                            output
+                        } else {
+                            dir.clone()
+                        };
+                        if !export_cbz {
+                            finish_chapter_download(&dir)?;
+                        }
+                        saved_path
+                    }
+                    Provider::MangaDex => {
+                        let chapter_id = provider
+                            .chapter_id_from_url(&u)
+                            .ok_or_else(|| "URL de chapitre MangaDex invalide".to_owned())?;
+                        let pages = mangadex::chapter_pages(client, &chapter_id)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        let chapter_directory = crate::archive::chapter_output_directory(
+                            &output_directory,
+                            &series_title,
+                            &chapter_title,
+                            &chapter_id,
+                        );
+                        let staging = export_cbz
+                            .then(tempfile::tempdir)
+                            .transpose()
+                            .map_err(|error| error.to_string())?;
+                        let dir = staging
+                            .as_ref()
+                            .map(|directory| directory.path().to_owned())
+                            .unwrap_or_else(|| chapter_directory.clone());
+                        begin_chapter_download(&dir)?;
+                        let _ = tx.send(Message::DownloadProgress(chapter.clone(), 0, pages.len()));
+                        for (index, page) in pages.iter().enumerate() {
+                            tokio::time::sleep(Duration::from_millis(request_delay_ms.max(1_600)))
+                                .await;
+                            let response = client
+                                .get(page.clone())
+                                .header(header::USER_AGENT, "RustyNeko/0.1 (native manga client)")
+                                .send()
+                                .await
+                                .map_err(|error| error.to_string())?
+                                .error_for_status()
+                                .map_err(|error| error.to_string())?;
+                            let content_type = response
+                                .headers()
+                                .get(header::CONTENT_TYPE)
+                                .and_then(|value| value.to_str().ok())
+                                .unwrap_or_default()
+                                .to_ascii_lowercase();
+                            if content_type.starts_with("text/html") {
+                                return Err(format!(
+                                    "MangaDex page {} returned HTML instead of an image",
+                                    index + 1
+                                ));
+                            }
+                            let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+                            if bytes.is_empty() {
+                                return Err(format!("MangaDex page {} was empty", index + 1));
+                            }
+                            let extension = connector::image_extension_from_content(
+                                page,
+                                &content_type,
+                                &bytes,
+                            )
+                            .ok_or_else(|| {
+                                format!("Unknown MangaDex image format at page {}", index + 1)
+                            })?;
+                            tokio::fs::write(
+                                dir.join(format!("{:03}.{extension}", index + 1)),
+                                &bytes,
+                            )
+                            .await
+                            .map_err(|error| error.to_string())?;
+                            let _ = tx.send(Message::DownloadProgress(
+                                chapter.clone(),
+                                index + 1,
+                                pages.len(),
+                            ));
+                        }
+                        let metadata = serde_json::json!({
+                            "provider": "mangadex",
+                            "chapter_id": &chapter_id,
+                            "scanlation_group_id": &scanlation_group_id,
+                            "scanlation_group_name": &scanlation_group_name,
+                            "credit": &chapter_title,
+                        });
+                        tokio::fs::write(
+                            dir.join(".mangadex.json"),
+                            serde_json::to_vec_pretty(&metadata)
+                                .map_err(|error| error.to_string())?,
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?;
+                        let saved_path = if export_cbz {
+                            let output = crate::archive::chapter_archive_path(&chapter_directory);
+                            let metadata_title = scanlation_group_id
+                                .as_deref()
+                                .map(|group_id| {
+                                    format!("{chapter_title} [MangaDex group UUID: {group_id}]")
+                                })
+                                .unwrap_or_else(|| chapter_title.clone());
+                            crate::archive::publish_cbz(&dir, &output, |target| {
+                                crate::archive::create_cbz_from_dir(
+                                    &dir,
+                                    target,
+                                    &series_title,
+                                    &metadata_title,
+                                )
+                            })
+                            .map_err(|error| error.to_string())?;
+                            output
+                        } else {
+                            dir.clone()
+                        };
+                        if !export_cbz {
+                            finish_chapter_download(&dir)?;
+                        }
+                        saved_path
+                    }
+                    Provider::MangaPill => {
+                        let chapter_id = provider
+                            .chapter_id_from_url(&u)
+                            .ok_or_else(|| "URL de chapitre MangaPill invalide".to_owned())?;
+                        let pages = mangapill::page_urls(client, u.as_str())
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        let chapter_directory = crate::archive::chapter_output_directory(
+                            &output_directory,
+                            &series_title,
+                            &chapter_title,
+                            &chapter_id,
+                        );
+                        let staging = export_cbz
+                            .then(tempfile::tempdir)
+                            .transpose()
+                            .map_err(|error| error.to_string())?;
+                        let dir = staging
+                            .as_ref()
+                            .map(|directory| directory.path().to_owned())
+                            .unwrap_or_else(|| chapter_directory.clone());
+                        begin_chapter_download(&dir)?;
+                        let _ = tx.send(Message::DownloadProgress(chapter.clone(), 0, pages.len()));
+                        for (index, page) in pages.iter().enumerate() {
+                            tokio::time::sleep(Duration::from_millis(request_delay_ms.max(900)))
+                                .await;
+                            let response = client
+                                .get(page.clone())
+                                .header(header::REFERER, u.as_str())
+                                .send()
+                                .await
+                                .map_err(|error| error.to_string())?
+                                .error_for_status()
+                                .map_err(|error| error.to_string())?;
+                            let content_type = response
+                                .headers()
+                                .get(header::CONTENT_TYPE)
+                                .and_then(|value| value.to_str().ok())
+                                .unwrap_or_default()
+                                .to_ascii_lowercase();
+                            if content_type.starts_with("text/html") {
+                                return Err(format!(
+                                    "MangaPill page {} returned HTML instead of an image",
+                                    index + 1
+                                ));
+                            }
+                            let bytes =
+                                response.bytes().await.map_err(|error| error.to_string())?;
+                            if bytes.is_empty() {
+                                return Err(format!("MangaPill page {} was empty", index + 1));
+                            }
+                            let extension = connector::image_extension_from_content(
+                                page,
+                                &content_type,
+                                &bytes,
+                            )
+                            .ok_or_else(|| {
+                                format!("Unknown MangaPill image format at page {}", index + 1)
+                            })?;
+                            tokio::fs::write(
+                                dir.join(format!("{:03}.{extension}", index + 1)),
+                                &bytes,
+                            )
+                            .await
+                            .map_err(|error| error.to_string())?;
+                            let _ = tx.send(Message::DownloadProgress(
+                                chapter.clone(),
+                                index + 1,
+                                pages.len(),
+                            ));
+                        }
+                        let saved_path = if export_cbz {
+                            let output = crate::archive::chapter_archive_path(&chapter_directory);
+                            crate::archive::publish_cbz(&dir, &output, |target| {
+                                crate::archive::create_cbz_from_dir(
+                                    &dir,
+                                    target,
+                                    &series_title,
+                                    &chapter_title,
+                                )
+                            })
+                            .map_err(|error| error.to_string())?;
+                            output
+                        } else {
+                            dir.clone()
+                        };
+                        if !export_cbz {
+                            finish_chapter_download(&dir)?;
+                        }
+                        saved_path
+                    }
+                    Provider::MangaDot => {
+                        let chapter_id = provider
+                            .chapter_id_from_url(&u)
+                            .ok_or_else(|| "URL de chapitre MangaDot invalide".to_owned())?;
+                        let pages = mangadot::page_urls(client, u.as_str())
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        download_image_pages(
+                            client,
+                            tx,
+                            ImagePageDownload {
+                                chapter_url: &chapter,
+                                pages: &pages,
+                                output_directory: &output_directory,
+                                series_title: &series_title,
+                                chapter_title: &chapter_title,
+                                chapter_id: &chapter_id,
+                                provider_id: provider.id(),
+                                export_cbz,
+                                request_delay_ms: request_delay_ms.max(900),
+                                referer: u.as_str(),
+                                kagane_origin: None,
+                            },
+                        )
+                        .await?
+                    }
+                    Provider::Kagane => {
+                        let chapter_id = provider
+                            .chapter_id_from_url(&u)
+                            .ok_or_else(|| "URL de chapitre Kagane invalide".to_owned())?;
+                        let pages = kagane::page_urls_with_delay(
+                            client,
+                            u.as_str(),
+                            Duration::from_millis(request_delay_ms),
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?;
+                        let origin =
+                            format!("{}://{}", u.scheme(), u.host_str().unwrap_or_default());
+                        download_image_pages(
+                            client,
+                            tx,
+                            ImagePageDownload {
+                                chapter_url: &chapter,
+                                pages: &pages,
+                                output_directory: &output_directory,
+                                series_title: &series_title,
+                                chapter_title: &chapter_title,
+                                chapter_id: &chapter_id,
+                                provider_id: provider.id(),
+                                export_cbz,
+                                request_delay_ms: request_delay_ms.max(20_000),
+                                referer: u.as_str(),
+                                kagane_origin: Some(&origin),
+                            },
+                        )
+                        .await?
+                    }
+                };
+                Ok(Message::Downloaded {
+                    path: saved_path.display().to_string(),
+                    chapter_url: chapter,
+                })
+            }
+        }
+    }
+    .await;
+    let message = result?;
+    tx.send(message).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod download_detection_tests {
+    use super::*;
+
+    #[test]
+    fn search_job_trims_the_query_and_preserves_the_selected_source() {
+        match search_job(Provider::MangaPill, "  Berserk  ").unwrap() {
+            Job::Search { provider, query } => {
+                assert_eq!(provider, Provider::MangaPill);
+                assert_eq!(query, "Berserk");
+            }
+            _ => panic!("expected a search job"),
+        }
+    }
+
+    #[test]
+    fn empty_search_query_returns_a_visible_validation_message() {
+        assert!(matches!(
+            search_job(Provider::WeebCentral, "  "),
+            Err(error) if error == "Saisis un titre à rechercher"
+        ));
+    }
+
+    #[test]
+    fn connector_delays_are_independent_and_keep_the_mangadex_minimum() {
+        let delays = ConnectorDelays {
+            weebcentral_ms: 2200,
+            mangadex_ms: 900,
+            mangapill_ms: 3500,
+            ..ConnectorDelays::default()
+        };
+        assert_eq!(delays.for_provider(Provider::WeebCentral), 2200);
+        assert_eq!(delays.for_provider(Provider::MangaDex), 1600);
+        assert_eq!(delays.for_provider(Provider::MangaPill), 3500);
+        assert_eq!(delays.for_provider(Provider::Kagane), 20_000);
+        assert_eq!(delays.for_provider(Provider::MangaDot), 1200);
+        assert_eq!(
+            ConnectorDelays::default().for_provider(Provider::WeebCentral),
+            2500
+        );
+        assert_eq!(
+            ConnectorDelays {
+                weebcentral_ms: 0,
+                ..ConnectorDelays::default()
+            }
+            .for_provider(Provider::WeebCentral),
+            0
+        );
+    }
+
+    #[test]
+    fn legacy_global_delay_migrates_to_each_connector() {
+        let preferences: Preferences = serde_json::from_str(
+            r#"{"request_delay_ms":2400,"export_cbz":true,"download_directory":""}"#,
+        )
+        .unwrap();
+        let delays = preferences
+            .connector_delays
+            .unwrap_or_else(|| ConnectorDelays::from_legacy(preferences.request_delay_ms));
+        assert_eq!(delays.for_provider(Provider::WeebCentral), 2400);
+        assert_eq!(delays.for_provider(Provider::MangaDex), 2400);
+        assert_eq!(delays.for_provider(Provider::MangaPill), 2400);
+        assert_eq!(delays.for_provider(Provider::Kagane), 20_000);
+        assert_eq!(delays.for_provider(Provider::MangaDot), 2400);
+    }
+
+    #[test]
+    fn search_input_submits_the_typed_query_once_on_enter() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(760.0, 500.0));
+        let mut query = String::new();
+        let mut input_rect = egui::Rect::NOTHING;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    input_rect = search_input(ui, &mut query).rect;
+                });
+            },
+        );
+
+        let pointer = input_rect.center();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(pointer),
+                    egui::Event::PointerButton {
+                        pos: pointer,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    search_input(ui, &mut query);
+                });
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerButton {
+                        pos: pointer,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                    egui::Event::Text("Berserk".into()),
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    search_input(ui, &mut query);
+                });
+            },
+        );
+
+        assert_eq!(query, "Berserk");
+
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut jobs = Vec::new();
+        for events in [vec![enter.clone()], Vec::new(), vec![enter]] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if search_submitted_by_keyboard(&search_input(ui, &mut query)) {
+                            jobs.push(search_job(Provider::WeebCentral, &query).unwrap());
+                        }
+                    });
+                },
+            );
+        }
+        assert!(matches!(
+            jobs.as_slice(),
+            [Job::Search { provider: Provider::WeebCentral, query }] if query == "Berserk"
+        ));
+    }
+
+    #[test]
+    fn changing_bookmark_file_merges_existing_entries_without_duplicates() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("library.json");
+        let existing = Series {
+            title: "Berserk".into(),
+            url: "https://weebcentral.com/series/01BERSERK/Berserk".into(),
+            latest: "Chapter 1".into(),
+            provider: Provider::WeebCentral,
+            cover_url: None,
+            latest_id: "CH1".into(),
+        };
+        write_cache_json(&path, std::slice::from_ref(&existing)).unwrap();
+        let current = [
+            existing.clone(),
+            Series {
+                title: "Galaxias".into(),
+                url: "https://weebcentral.com/series/01GALAXIAS/Galaxias".into(),
+                latest: "À vérifier".into(),
+                provider: Provider::WeebCentral,
+                cover_url: None,
+                latest_id: String::new(),
+            },
+        ];
+
+        let merged = save_bookmarks_to_new_path(&current, &path).unwrap();
+
+        assert_eq!(merged.len(), 2);
+        assert_eq!(load_bookmarks(&path).len(), 2);
+        assert_eq!(
+            normalized_bookmarks_path(path.to_str().unwrap()).unwrap(),
+            path
+        );
+    }
+
+    #[test]
+    fn changing_bookmark_file_preserves_invalid_destination() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("invalid.json");
+        std::fs::write(&path, b"not json").unwrap();
+        let current = Series {
+            title: "Berserk".into(),
+            url: "https://weebcentral.com/series/01BERSERK/Berserk".into(),
+            latest: String::new(),
+            provider: Provider::WeebCentral,
+            cover_url: None,
+            latest_id: String::new(),
+        };
+
+        assert!(save_bookmarks_to_new_path(&[current], &path).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"not json");
+    }
+
+    #[test]
+    fn successful_discovery_cache_expires_after_24_hours() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+        let fetched_at = now - Duration::from_secs(23 * 60 * 60 + 59 * 60);
+        assert_eq!(
+            remaining_discovery_cache_ttl(Some(fetched_at), now),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            remaining_discovery_cache_ttl(Some(now - DISCOVERY_CACHE_TTL), now),
+            Duration::ZERO
+        );
+        assert_eq!(remaining_discovery_cache_ttl(None, now), Duration::ZERO);
+    }
+
+    #[test]
+    fn first_favorite_scan_starts_soon_then_respects_the_24_hour_interval() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+        assert_eq!(
+            remaining_favorite_scan_delay(None, now),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            remaining_favorite_scan_delay(
+                Some(now - Duration::from_secs(23 * 60 * 60 + 59 * 60)),
+                now,
+            ),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            remaining_favorite_scan_delay(Some(now - FAVORITE_SCAN_INTERVAL), now),
+            Duration::ZERO
+        );
+        assert_eq!(
+            remaining_favorite_scan_delay(Some(now + Duration::from_secs(60)), now),
+            FAVORITE_SCAN_INTERVAL
+        );
+    }
+
+    #[test]
+    fn failed_favorite_scan_does_not_count_as_a_successful_check() {
+        assert!(scan_succeeded(0));
+        assert!(!scan_succeeded(1));
+        assert!(!scan_succeeded(5));
+    }
+
+    #[test]
+    fn desktop_only_polls_again_while_background_work_is_active() {
+        assert!(!background_poll_needed(false, false, false, 0, false));
+        assert!(background_poll_needed(true, false, false, 0, false));
+        assert!(background_poll_needed(false, true, false, 0, false));
+        assert!(background_poll_needed(false, false, true, 0, false));
+        assert!(background_poll_needed(false, false, false, 1, false));
+        assert!(background_poll_needed(false, false, false, 0, true));
+    }
+
+    #[test]
+    fn idle_ui_wakes_at_the_next_automatic_scan_deadline() {
+        let now = Instant::now();
+        assert_eq!(
+            next_ui_repaint_delay(now, now + Duration::from_secs(90), false),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            next_ui_repaint_delay(now, now - Duration::from_secs(1), false),
+            Duration::ZERO
+        );
+        assert_eq!(
+            next_ui_repaint_delay(now, now + Duration::from_secs(90), true),
+            Duration::from_millis(120)
+        );
+    }
+
+    #[test]
+    fn new_chapter_summary_reports_count_and_low_to_high_range() {
+        let chapters = (11..=20)
+            .rev()
+            .map(|number| Chapter {
+                title: format!("Chapter {number}"),
+                url: format!("https://weebcentral.com/chapters/{number}"),
+                downloaded: false,
+                provider: Provider::WeebCentral,
+                scanlation_group_id: None,
+                scanlation_group_name: None,
+            })
+            .collect::<Vec<_>>();
+        let missing = chapters.iter().collect::<Vec<_>>();
+        assert_eq!(
+            missing_chapter_summary(&missing),
+            "10 nouveaux · Chapter 11–Chapter 20"
+        );
+    }
+
+    #[test]
+    fn notification_unread_state_and_last_scan_time_persist() {
+        let root = tempfile::tempdir().unwrap();
+        let unread_path = root.path().join("notifications-state.json");
+        let checked_path = root.path().join("last-chapter-check.json");
+        save_notifications_unread(&unread_path, true).unwrap();
+        assert!(load_notifications_unread(&unread_path, false));
+        save_notifications_unread(&unread_path, false).unwrap();
+        assert!(!load_notifications_unread(&unread_path, true));
+
+        let checked_at = SystemTime::now();
+        save_last_scan(&checked_path, Some(checked_at)).unwrap();
+        assert_eq!(load_last_scan(&checked_path), Some(checked_at));
+    }
+
+    #[test]
+    fn marking_remote_chapter_read_updates_the_matching_local_resume_entry() {
+        let chapter = Chapter {
+            title: "Chapter 11".into(),
+            url: "https://weebcentral.com/chapters/01ABC".into(),
+            downloaded: true,
+            provider: Provider::WeebCentral,
+            scanlation_group_id: None,
+            scanlation_group_name: None,
+        };
+        let local = vec![(
+            "GALAXIAS/Chapter 11".into(),
+            "GALAXIAS".into(),
+            "Chapter 11".into(),
+            PathBuf::new(),
+            20,
+        )];
+        let mut progress = ProgressStore::default();
+        set_chapter_read(&mut progress, &chapter, "GALAXIAS", &local, true);
+        assert!(progress.is_read(&chapter_read_key(&chapter)));
+        assert!(progress.is_read("GALAXIAS/Chapter 11"));
+        assert!(resume_chapters(&local, &progress).is_empty());
+
+        set_chapter_read(&mut progress, &chapter, "GALAXIAS", &local, false);
+        assert!(!progress.is_read(&chapter_read_key(&chapter)));
+        assert_eq!(resume_chapters(&local, &progress).len(), 1);
+    }
+
+    #[test]
+    fn empty_homepage_cannot_replace_the_successful_discovery_cache() {
+        let url = Url::parse(BASE).unwrap();
+        assert!(parse_discovery_response("<html><body></body></html>", &url).is_err());
+
+        let response = r#"<article data-tip="GALAXIAS"><a href="/series/01ABC/GALAXIAS">GALAXIAS</a></article>"#;
+        let series = parse_discovery_response(response, &url).unwrap();
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].title, "GALAXIAS");
+    }
+
+    #[test]
+    fn dashboard_cards_align_to_the_top_and_scrollbars_do_not_float_over_content() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        assert!(!ctx.style().spacing.scroll.floating);
+
+        let mut card_rects = Vec::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(760.0, 500.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        egui::ScrollArea::horizontal()
+                            .id_salt("dashboard_layout_regression")
+                            .show(ui, |ui| {
+                                dashboard_card_row(ui, |ui| {
+                                    for (title, subtitle, action) in [
+                                        ("Galaxias", "Chapter 10", "Reprendre"),
+                                        (
+                                            "A manga title that is much longer than the card width",
+                                            "Chapter 123 · Page 18 sur 42",
+                                            "Voir les chapitres",
+                                        ),
+                                        ("Berserk", "0 % lu", "Commencer"),
+                                    ] {
+                                        card_rects
+                                            .push(dashboard_card(ui, title, subtitle, action).rect);
+                                    }
+                                });
+                            });
+                    });
+                });
+            },
+        );
+
+        assert_eq!(card_rects.len(), 3);
+        assert!(card_rects
+            .iter()
+            .all(|rect| rect.min.y == card_rects[0].min.y));
+    }
+
+    #[test]
+    fn bell_pointer_click_opens_and_closes_notifications_at_minimum_width() {
+        let ctx = egui::Context::default();
+        let state_directory = tempfile::tempdir().unwrap();
+        let mut app = App::new();
+        app.notifications_state_path = state_directory.path().join("notifications-state.json");
+        app.notifications_open = false;
+        app.notifications_unread = true;
+        app.new_chapters.push((
+            Series {
+                title: "GALAXIAS".into(),
+                url: "https://weebcentral.com/series/01ABC/GALAXIAS".into(),
+                latest: "Chapter 20".into(),
+                provider: Provider::WeebCentral,
+                cover_url: None,
+                latest_id: "CH20".into(),
+            },
+            "10 nouveaux · Chapter 11–Chapter 20".into(),
+        ));
+        let state_path = app.notifications_state_path.clone();
+        let mut render = |events| {
+            let mut bell = egui::Rect::NOTHING;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(760.0, 500.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::TopBottomPanel::top("test_header").show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("RustyNeko");
+                            app.navigation(ui);
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                bell = app.notification_button(ui);
+                            });
+                        });
+                    });
+                },
+            );
+            (bell, app.notifications_open)
+        };
+        let (bell, open) = render(Vec::new());
+        assert!(!open);
+        assert!(bell.min.x >= 0.0 && bell.max.x <= 760.0);
+        let pos = bell.center();
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        render(vec![egui::Event::PointerMoved(pos), click(true)]);
+        assert!(render(vec![click(false)]).1);
+        assert!(!load_notifications_unread(&state_path, true));
+        render(vec![click(true)]);
+        assert!(!render(vec![click(false)]).1);
+    }
+
+    #[test]
+    fn notification_file_survives_reload_and_can_be_replaced_after_dismissal() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("new-chapters.json");
+        let notices = vec![(
+            Series {
+                title: "GALAXIAS".into(),
+                url: "https://weebcentral.com/series/01ABC/GALAXIAS".into(),
+                latest: "Chapter 35".into(),
+                provider: Provider::WeebCentral,
+                cover_url: None,
+                latest_id: "CH35".into(),
+            },
+            "Chapter 35".to_owned(),
+        )];
+        write_cache_json(&path, &notices).unwrap();
+        let mut restored: Vec<(Series, String)> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(restored[0].0.url, notices[0].0.url);
+        assert_eq!(restored[0].1, "Chapter 35");
+        retain_followed_notifications(&mut restored, std::slice::from_ref(&notices[0].0));
+        assert_eq!(restored.len(), 1);
+        retain_followed_notifications(&mut restored, &[]);
+        assert!(restored.is_empty());
+        write_cache_json(&path, &restored).unwrap();
+        let restored: Vec<(Series, String)> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(restored.is_empty());
+    }
+
+    #[test]
+    fn series_notification_is_updated_or_removed_when_no_chapters_are_missing() {
+        let series = Series {
+            title: "GALAXIAS".into(),
+            url: "https://weebcentral.com/series/01ABC/GALAXIAS".into(),
+            latest: "Chapter 20".into(),
+            provider: Provider::WeebCentral,
+            cover_url: None,
+            latest_id: "CH20".into(),
+        };
+        let mut notices = vec![(series.clone(), "10 nouveaux · Chapter 11–Chapter 20".into())];
+
+        assert!(!update_series_notification(
+            &mut notices,
+            &series,
+            Some("10 nouveaux · Chapter 11–Chapter 20".into())
+        ));
+        assert_eq!(notices.len(), 1);
+        assert!(update_series_notification(&mut notices, &series, None));
+        assert!(notices.is_empty());
+        assert!(update_series_notification(
+            &mut notices,
+            &series,
+            Some("2 nouveaux · Chapter 21–Chapter 22".into())
+        ));
+        assert_eq!(notices[0].1, "2 nouveaux · Chapter 21–Chapter 22");
+    }
+
+    #[test]
+    fn bell_reports_only_new_missing_chapters_for_both_marker_formats() {
+        let chapter = |id: &str, downloaded| Chapter {
+            title: id.into(),
+            url: format!("https://weebcentral.com/chapters/{id}"),
+            downloaded,
+            provider: Provider::WeebCentral,
+            scanlation_group_id: None,
+            scanlation_group_name: None,
+        };
+        let chapters = [
+            chapter("4", true),
+            chapter("3", false),
+            chapter("2", false),
+            chapter("1", false),
+        ];
+        for marker in ["2", "https://weebcentral.com/chapters/2"] {
+            let notices = missing_new_chapters(&chapters, Provider::WeebCentral, marker);
+            assert_eq!(
+                notices
+                    .iter()
+                    .map(|chapter| chapter.title.as_str())
+                    .collect::<Vec<_>>(),
+                ["3"]
+            );
+        }
+        assert!(missing_new_chapters(&chapters, Provider::WeebCentral, "4").is_empty());
+        let uninitialized = [
+            chapter("4", false),
+            chapter("3", false),
+            chapter("2", false),
+            chapter("1", false),
+        ];
+        assert!(missing_new_chapters(&uninitialized, Provider::WeebCentral, "").is_empty());
+    }
+
+    #[test]
+    fn first_favorite_scan_sets_a_baseline_without_a_false_notification() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = App::new();
+        app.bookmarks_path = directory.path().join("bookmarks.json");
+        app.new_chapters.clear();
+        app.notifications_unread = false;
+        app.bookmarks = vec![Series {
+            title: "GALAXIAS".into(),
+            url: "https://weebcentral.com/series/01ABC/GALAXIAS".into(),
+            latest: String::new(),
+            provider: Provider::WeebCentral,
+            cover_url: None,
+            latest_id: String::new(),
+        }];
+        let chapters = ["35", "34"].map(|id| Chapter {
+            title: format!("Chapter {id}"),
+            url: format!("https://weebcentral.com/chapters/{id}"),
+            downloaded: false,
+            provider: Provider::WeebCentral,
+            scanlation_group_id: None,
+            scanlation_group_name: None,
+        });
+
+        app.record_new_chapters(&app.bookmarks[0].url.clone(), &chapters);
+
+        assert_eq!(app.bookmarks[0].latest_id, "35");
+        assert!(app.new_chapters.is_empty());
+        assert!(!app.notifications_unread);
+        let saved: Vec<Series> =
+            serde_json::from_slice(&std::fs::read(&app.bookmarks_path).unwrap()).unwrap();
+        assert_eq!(saved[0].latest_id, "35");
+    }
+
+    #[test]
+    fn resume_selects_one_lowest_unfinished_chapter_per_series() {
+        let local = |series: &str, chapter: &str| {
+            (
+                format!("{series}/{chapter}"),
+                series.to_owned(),
+                chapter.to_owned(),
+                PathBuf::new(),
+                10,
+            )
+        };
+        let chapters = [
+            local("GALAXIAS", "Chapter 10"),
+            local("GALAXIAS", "Chapter 2"),
+            local("GALAXIAS", "Chapter 1.5"),
+            local("GALAXIAS", "Chapter 1"),
+            local("After God", "Chapter 4"),
+        ];
+        let mut progress = ProgressStore::default();
+        progress.update(
+            chapters[3].0.clone(),
+            crate::reader::ChapterProgress {
+                page: 9,
+                total_pages: 10,
+            },
+        );
+        progress.update(
+            chapters[2].0.clone(),
+            crate::reader::ChapterProgress {
+                page: 3,
+                total_pages: 10,
+            },
+        );
+        let result = resume_chapters(&chapters, &progress);
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[1].2, "Chapter 1.5");
+    }
+
+    #[tokio::test]
+    #[ignore = "queries the live WeebCentral homepage"]
+    async fn discovery_refresh_reads_weebcentral_and_persists_results() {
+        let client = Client::builder()
+            .user_agent("Mozilla/5.0 RustyNeko/0.1")
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let tx = NotifySender { tx, ctx: None };
+        run_job(&client, Job::Discover, &tx, 1200, true, root.path().into())
+            .await
+            .unwrap();
+        let Message::Discovery(series) = rx.try_recv().unwrap() else {
+            panic!("expected discoveries");
+        };
+        assert!(series.len() >= 3);
+        let path = root.path().join("discovery.json");
+        DiscoveryCache {
+            fetched_at: SystemTime::now(),
+            series,
+        }
+        .save(&path)
+        .unwrap();
+        let restored: DiscoveryCache =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(restored.fetched_at.elapsed().unwrap() < Duration::from_secs(30));
+        assert!(restored
+            .series
+            .iter()
+            .all(|series| Provider::from_series_url(&series.url) == Some(Provider::WeebCentral)));
+        println!("{} manga titles cached", restored.series.len());
+    }
+
+    #[test]
+    fn switching_series_restores_cached_chapters_without_a_second_request() {
+        let mut app = App::new();
+        let (jobs, requests) = mpsc::channel();
+        let (responses, rx) = mpsc::channel();
+        app.jobs = jobs;
+        app.rx = rx;
+        let series = |name: &str| Series {
+            title: name.into(),
+            url: name.into(),
+            latest: String::new(),
+            provider: Provider::WeebCentral,
+            cover_url: None,
+            latest_id: String::new(),
+        };
+        let a = series("A");
+        let b = series("B");
+        app.select_series(a.clone());
+        app.select_series(b);
+        let output_directory = app.output_dir.lock().unwrap().clone();
+        responses
+            .send(Message::Chapters {
+                series_url: a.url.clone(),
+                output_directory,
+                scan: false,
+                chapters: vec![Chapter {
+                    title: "Chapter 1".into(),
+                    url: "chapter-1".into(),
+                    downloaded: false,
+                    provider: Provider::WeebCentral,
+                    scanlation_group_id: None,
+                    scanlation_group_name: None,
+                }],
+            })
+            .unwrap();
+        app.poll();
+        assert!(
+            app.chapters.is_empty(),
+            "late response replaced the selected series"
+        );
+        app.select_series(a.clone());
+        assert_eq!(app.chapters[0].title, "Chapter 1");
+        assert_eq!(requests.try_iter().count(), 2);
+        app.chapter_cache.get_mut(&a.url).unwrap().loaded_at -= CHAPTER_CACHE_TTL;
+        app.select_series(a);
+        assert_eq!(
+            app.chapters[0].title, "Chapter 1",
+            "refresh blanked cached chapters"
+        );
+        assert!(matches!(requests.try_recv(), Ok(Job::Chapters { .. })));
+    }
+
+    #[test]
+    fn rapid_reselection_does_not_duplicate_a_pending_chapter_request() {
+        let mut app = App::new();
+        let (jobs, requests) = mpsc::channel();
+        let (responses, rx) = mpsc::channel();
+        app.jobs = jobs;
+        app.rx = rx;
+        let series = |name: &str| Series {
+            title: name.into(),
+            url: format!("https://weebcentral.com/series/{name}"),
+            latest: String::new(),
+            provider: Provider::WeebCentral,
+            cover_url: None,
+            latest_id: String::new(),
+        };
+        let a = series("A");
+        let b = series("B");
+
+        app.select_series(a.clone());
+        app.select_series(b.clone());
+        app.select_series(a.clone());
+        assert_eq!(requests.try_iter().count(), 2);
+        assert!(app.chapter_requests_in_flight.contains(&a.url));
+
+        responses
+            .send(Message::Error(
+                Some(a.url.clone()),
+                "temporary failure".into(),
+            ))
+            .unwrap();
+        app.poll();
+        assert!(!app.chapter_requests_in_flight.contains(&a.url));
+
+        app.select_series(a);
+        assert_eq!(requests.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn favorite_scan_skips_a_series_with_a_manual_chapter_request_in_flight() {
+        let mut app = App::new();
+        let (jobs, requests) = mpsc::channel();
+        app.scan_jobs = jobs;
+        let series = |name: &str| Series {
+            title: name.into(),
+            url: format!("https://weebcentral.com/series/{name}"),
+            latest: String::new(),
+            provider: Provider::WeebCentral,
+            cover_url: None,
+            latest_id: String::new(),
+        };
+        let loading = series("loading");
+        let idle = series("idle");
+        app.bookmarks = vec![loading.clone(), idle.clone()];
+        app.chapter_requests_in_flight.insert(loading.url.clone());
+
+        app.check_favorites();
+
+        assert_eq!(app.scan_pending, 1);
+        assert!(app.chapter_requests_in_flight.contains(&idle.url));
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Job::Check { series_url, .. }) if series_url == idle.url
+        ));
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn completed_queue_entry_only_reconciles_the_correct_local_chapter() {
+        let library = tempfile::tempdir().unwrap();
+        let other_library = tempfile::tempdir().unwrap();
+        let chapter_url = "https://weebcentral.com/chapters/example";
+        let archive = library.path().join("Chapter 1.cbz");
+        let entry = DownloadEntry {
+            url: chapter_url.into(),
+            title: "Chapter 1".into(),
+            pages: None,
+            state: DownloadState::Complete(archive.clone()),
+        };
+        std::fs::write(&archive, b"published output").unwrap();
+        assert!(entry.completed_in(chapter_url, library.path()));
+        assert!(!entry.completed_in(chapter_url, other_library.path()));
+        assert!(!entry.completed_in("another chapter", library.path()));
+        std::fs::remove_file(archive).unwrap();
+        assert!(!entry.completed_in(chapter_url, library.path()));
+    }
+
+    #[test]
+    fn saves_and_reloads_custom_unc_and_local_download_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs_file = dir.path().join("nested/preferences.json");
+        let previous_default = PathBuf::from(r"C:\Users\Example\Downloads\RustyNeko");
+        let fallback_default = PathBuf::from(r"C:\Users\Example\Downloads\RustyNeko\mangas");
+
+        for custom in [
+            r"\\NasNas\docker\kavita\mangas",
+            r#"  "\\NasNas\docker\kavita\mangas"  "#,
+            dir.path().to_str().unwrap(),
+        ] {
+            let prefs = Preferences {
+                download_directory: custom.to_owned(),
+                export_cbz: false,
+                ..Preferences::default()
+            };
+            save_preferences_to(&prefs_file, &prefs).unwrap();
+            let reloaded = load_preferences_from(&prefs_file);
+            let resolved = resolve_download_directory_with_defaults(
+                &reloaded,
+                &previous_default,
+                &fallback_default,
+            );
+            let expected = normalize_directory_input(custom).unwrap();
+            assert_eq!(resolved, expected);
+            assert!(!reloaded.export_cbz);
+        }
+
+        // Empty or legacy default falls back to the current default; custom paths do not.
+        let empty = Preferences::default();
+        assert_eq!(
+            resolve_download_directory_with_defaults(&empty, &previous_default, &fallback_default),
+            fallback_default
+        );
+        let legacy = Preferences {
+            download_directory: previous_default.display().to_string(),
+            ..Preferences::default()
+        };
+        assert_eq!(
+            resolve_download_directory_with_defaults(&legacy, &previous_default, &fallback_default),
+            fallback_default
+        );
+    }
+
+    #[test]
+    fn apply_download_directory_persists_preferences_detects_chapters_and_reports_write_errors() {
+        use std::io::Write as _;
+        use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+
+        let config_dir = tempfile::tempdir().unwrap();
+        let library_dir = tempfile::tempdir().unwrap();
+        let series_dir = library_dir.path().join("After God");
+        std::fs::create_dir_all(&series_dir).unwrap();
+        std::fs::write(series_dir.join("cover.jpg"), b"cover image").unwrap();
+        std::fs::write(series_dir.join("series.json"), b"{}").unwrap();
+        for (name, title) in [
+            ("Chapter 1.cbz", "Chapter 1"),
+            (
+                "Chapter 57 Friends Forever.cbz",
+                "Chapter 57: Friends Forever",
+            ),
+        ] {
+            let file = std::fs::File::create(series_dir.join(name)).unwrap();
+            let mut archive = ZipWriter::new(file);
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            archive.start_file("001.jpg", options).unwrap();
+            archive.write_all(b"page").unwrap();
+            archive.start_file("ComicInfo.xml", options).unwrap();
+            archive
+                .write_all(format!("<ComicInfo><Title>{title}</Title></ComicInfo>").as_bytes())
+                .unwrap();
+            archive.finish().unwrap();
+        }
+
+        let mut app = App::new();
+        app.preferences_path = config_dir.path().join("preferences.json");
+        app.selected = Some(Series {
+            title: "After God".into(),
+            url: "https://weebcentral.com/series/01TEST/After-God".into(),
+            latest: String::new(),
+            provider: Provider::WeebCentral,
+            cover_url: None,
+            latest_id: String::new(),
+        });
+        app.chapters = vec![
+            Chapter {
+                title: "Chapter 1".into(),
+                url: "https://weebcentral.com/chapters/1".into(),
+                downloaded: false,
+                provider: Provider::WeebCentral,
+                scanlation_group_id: None,
+                scanlation_group_name: None,
+            },
+            Chapter {
+                title: "Chapter 57".into(),
+                url: "https://weebcentral.com/chapters/57".into(),
+                downloaded: false,
+                provider: Provider::WeebCentral,
+                scanlation_group_id: None,
+                scanlation_group_name: None,
+            },
+            Chapter {
+                title: "Chapter 99".into(),
+                url: "https://weebcentral.com/chapters/99".into(),
+                downloaded: false,
+                provider: Provider::WeebCentral,
+                scanlation_group_id: None,
+                scanlation_group_name: None,
+            },
+        ];
+
+        let quoted = format!("\"{}\"", library_dir.path().display());
+        assert!(app.apply_download_directory(PathBuf::from(quoted)).unwrap());
+        assert_eq!(*app.output_dir.lock().unwrap(), library_dir.path());
+        assert_eq!(
+            app.download_directory,
+            library_dir.path().display().to_string()
+        );
+        assert!(app.chapters[0].downloaded);
+        assert!(app.chapters[1].downloaded);
+        assert!(!app.chapters[2].downloaded);
+
+        let saved = load_preferences_from(&app.preferences_path);
+        assert_eq!(
+            PathBuf::from(&saved.download_directory),
+            library_dir.path().to_path_buf()
+        );
+
+        let local = collect_local_chapters(library_dir.path());
+        assert_eq!(local.len(), 2);
+        assert!(local.iter().all(|(_, series, ..)| series == "After God"));
+
+        // Write error when preferences_path parent is an existing file must fail visibly.
+        let blocking_file = config_dir.path().join("not-a-directory");
+        std::fs::write(&blocking_file, b"occupied").unwrap();
+        app.preferences_path = blocking_file.join("preferences.json");
+        let other_dir = tempfile::tempdir().unwrap();
+        let err = app
+            .apply_download_directory(other_dir.path().to_path_buf())
+            .unwrap_err();
+        assert!(err.starts_with("Impossible d’enregistrer les préférences"));
+        assert_eq!(*app.output_dir.lock().unwrap(), library_dir.path());
+    }
+
+    #[test]
+    fn export_cbz_and_request_delays_persist_without_enregistrer() {
+        let config_dir = tempfile::tempdir().unwrap();
+        let library_dir = tempfile::tempdir().unwrap();
+        let mut app = App::new();
+        app.preferences_path = config_dir.path().join("preferences.json");
+        app.download_directory = library_dir.path().display().to_string();
+        *app.output_dir.lock().unwrap() = library_dir.path().to_path_buf();
+        app.export_cbz = true;
+        app.cbz.store(true, Ordering::Relaxed);
+        app.request_delays = ConnectorDelays::default();
+        *app.delay.lock().unwrap() = app.request_delays;
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(720.0, 480.0));
+        let run_settings_frame = |app: &mut App, events: Vec<egui::Event>| {
+            let mut out = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        out = Some(app.download_settings_ui(ui));
+                    });
+                },
+            );
+            out.unwrap()
+        };
+
+        // Initial layout without rendering or scrolling to "Enregistrer".
+        let frame_rects = run_settings_frame(&mut app, Vec::new());
+        let cbz_center = frame_rects.cbz_rect.center();
+        let slider_rect = frame_rects.first_delay_slider_rect;
+        assert!(!app.preferences_path.exists());
+
+        // 1. Clicking the CBZ checkbox syncs self.cbz and persists preferences.json immediately.
+        run_settings_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(cbz_center),
+                egui::Event::PointerButton {
+                    pos: cbz_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+        run_settings_frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: cbz_center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        assert!(!app.export_cbz);
+        assert!(!app.cbz.load(Ordering::Relaxed));
+        let saved = load_preferences_from(&app.preferences_path);
+        assert!(!saved.export_cbz);
+        assert_eq!(app.status, "Préférences enregistrées");
+
+        // 2. Dragging and releasing a request-delay slider syncs self.delay and persists on release.
+        let drag_start = egui::pos2(slider_rect.left() + 12.0, slider_rect.center().y);
+        let drag_end = egui::pos2(slider_rect.left() + 72.0, slider_rect.center().y);
+        run_settings_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(drag_start),
+                egui::Event::PointerButton {
+                    pos: drag_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+        run_settings_frame(&mut app, vec![egui::Event::PointerMoved(drag_end)]);
+        run_settings_frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: drag_end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        assert_ne!(
+            app.request_delays.weebcentral_ms,
+            ConnectorDelays::default().weebcentral_ms
+        );
+        assert_eq!(*app.delay.lock().unwrap(), app.request_delays);
+        let saved = load_preferences_from(&app.preferences_path);
+        assert_eq!(saved.connector_delays, Some(app.request_delays));
+        assert_eq!(saved.request_delay_ms, app.request_delays.weebcentral_ms);
+
+        // 3. Leaving section 4 (sync_pending_settings) and on_exit also flush pending edits.
+        app.export_cbz = true;
+        app.request_delays.mangadex_ms = 3200;
+        app.sync_pending_settings();
+        assert!(app.cbz.load(Ordering::Relaxed));
+        assert_eq!(app.delay.lock().unwrap().mangadex_ms, 3200);
+        let saved = load_preferences_from(&app.preferences_path);
+        assert!(saved.export_cbz);
+        assert_eq!(saved.connector_delays.unwrap().mangadex_ms, 3200);
+
+        app.request_delays.kagane_ms = 24_000;
+        eframe::App::on_exit(&mut app, None);
+        assert_eq!(app.delay.lock().unwrap().kagane_ms, 24_000);
+        let saved = load_preferences_from(&app.preferences_path);
+        assert_eq!(saved.connector_delays.unwrap().kagane_ms, 24_000);
+
+        // 4. Write errors report visibly and leave cbz/delay unsynced so retries still trigger.
+        let blocking_file = config_dir.path().join("blocked");
+        std::fs::write(&blocking_file, b"occupied").unwrap();
+        app.preferences_path = blocking_file.join("preferences.json");
+        app.export_cbz = false;
+        app.sync_pending_settings();
+        assert!(app
+            .status
+            .starts_with("Impossible d’enregistrer les préférences"));
+        assert!(app.cbz.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    #[ignore = "downloads one live WeebCentral chapter into a temporary library"]
+    async fn desktop_download_reports_each_page_and_only_publishes_the_cbz() {
+        use crate::archive::chapter_archive_path;
+
+        let library = tempfile::tempdir().unwrap();
+        let folder = library.path().join("GALAXIAS/Chapter 35");
+        let archive = chapter_archive_path(&folder);
+        let client = Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let tx = NotifySender { tx, ctx: None };
+        let url = "https://weebcentral.com/chapters/01M5DQ7JPV4Y2YCHJR5A9XHJA3";
+        let download = run_job(
+            &client,
+            Job::Download {
+                provider: Provider::WeebCentral,
+                url: url.into(),
+                series_url: "https://weebcentral.com/series/01J76XY9".into(),
+                series_title: "GALAXIAS".into(),
+                chapter_title: "Chapter 35".into(),
+                scanlation_group_id: None,
+                scanlation_group_name: None,
+            },
+            &tx,
+            900,
+            true,
+            library.path().to_owned(),
+        );
+        let mut download = std::pin::pin!(download);
+        loop {
+            tokio::select! {
+                result = &mut download => { result.unwrap(); break; }
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                    assert!(!folder.exists(), "image folder appeared in the library");
+                }
+            }
+        }
+
+        let mut progress = Vec::new();
+        let mut saved = None;
+        for event in rx.try_iter() {
+            match event {
+                Message::DownloadProgress(chapter, completed, total) => {
+                    assert_eq!(chapter, url);
+                    progress.push((completed, total));
+                }
+                Message::Downloaded { path, chapter_url } => {
+                    assert_eq!(chapter_url, url);
+                    saved = Some(PathBuf::from(path));
+                }
+                _ => panic!("unexpected download event"),
+            }
+        }
+        let total = progress.first().expect("initial progress").1;
+        assert!(total > 0);
+        assert_eq!(
+            progress,
+            (0..=total).map(|page| (page, total)).collect::<Vec<_>>()
+        );
+        assert_eq!(saved.as_deref(), Some(archive.as_path()));
+        assert_eq!(
+            std::fs::read_dir(archive.parent().unwrap())
+                .unwrap()
+                .count(),
+            1
+        );
+        let mut reader = ReaderState::open("galaxias-35", &archive).unwrap();
+        assert_eq!(reader.page_count(), total);
+        let (_, bytes) = reader.archive_page().unwrap().unwrap();
+        image::load_from_memory(&bytes).unwrap();
+        println!("Verified {total} page progress events, one CBZ and a decodable reader page");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires provided local Galaxias CBZ files and live WeebCentral access"]
+    async fn galaxias_live_chapters_match_existing_cbz_library() {
+        let output = default_download_directory();
+        assert!(
+            output.join("GALAXIAS/Chapter 35.cbz").is_file(),
+            "provided Galaxias library is required for this local regression check"
+        );
+        let client = Client::builder()
+            .user_agent("Mozilla/5.0 RustyNeko/0.1")
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let tx = NotifySender { tx, ctx: None };
+        run_job(
+            &client,
+            Job::Chapters {
+                provider: Provider::WeebCentral,
+                series_url: "https://weebcentral.com/series/01J76XYHG2EQ1BDMECZRFSKAY6/GALAXIAS"
+                    .into(),
+                series_title: "GALAXIAS".into(),
+            },
+            &tx,
+            1200,
+            true,
+            output,
+        )
+        .await
+        .unwrap();
+        match rx.recv().unwrap() {
+            Message::Chapters { chapters, .. } => {
+                assert!(chapters.len() >= 35);
+                for number in 1..=35 {
+                    let title = format!("Chapter {number}");
+                    let chapter = chapters
+                        .iter()
+                        .find(|chapter| chapter.title == title)
+                        .expect("chapter in WeebCentral list");
+                    assert!(
+                        chapter.downloaded,
+                        "{title} must be recognized as downloaded"
+                    );
+                }
+            }
+            _ => panic!("expected chapter list"),
+        }
+    }
+
+    #[test]
+    fn resolve_series_output_directory_uses_override_when_present() {
+        let base = PathBuf::from("C:/Mangas");
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            "https://weebcentral.com/series/abc".to_string(),
+            "D:/CustomMangas".to_string(),
+        );
+        assert_eq!(
+            resolve_series_output_directory(
+                &base,
+                &overrides,
+                Some("https://weebcentral.com/series/abc")
+            ),
+            PathBuf::from("D:/CustomMangas")
+        );
+        assert_eq!(
+            resolve_series_output_directory(
+                &base,
+                &overrides,
+                Some("https://weebcentral.com/series/other")
+            ),
+            base
+        );
+    }
+
+    #[test]
+    fn per_series_folder_scroll_reset_and_preferences_import_work() {
+        let home = tempfile::tempdir().unwrap();
+        let mut app = App::new();
+        app.preferences_path = home.path().join("preferences.json");
+        app.bookmarks_path = home.path().join("bookmarks.json");
+        let manga_a = Series {
+            provider: Provider::WeebCentral,
+            title: "GALAXIAS".into(),
+            url: "https://weebcentral.com/series/galaxias".into(),
+            cover_url: None,
+            latest: String::new(),
+            latest_id: String::new(),
+        };
+        let manga_b = Series {
+            provider: Provider::WeebCentral,
+            title: "Kagurabachi".into(),
+            url: "https://weebcentral.com/series/kagurabachi".into(),
+            cover_url: None,
+            latest: String::new(),
+            latest_id: String::new(),
+        };
+
+        app.select_series(manga_a.clone());
+        assert!(app.reset_chapter_scroll);
+        app.reset_chapter_scroll = false;
+        app.select_series(manga_a.clone());
+        assert!(!app.reset_chapter_scroll);
+        app.select_series(manga_b.clone());
+        assert!(app.reset_chapter_scroll);
+
+        let custom_root = home.path().join("OtherLibrary");
+        let picked_series_dir = custom_root.join("GALAXIAS");
+        app.set_series_directory(&manga_a, picked_series_dir)
+            .unwrap();
+        assert_eq!(app.effective_output_directory(&manga_a.url), custom_root);
+
+        let import_path = home.path().join("rules.json");
+        let extra_dir = home.path().join("ExtraLibrary");
+        let rules = Preferences {
+            request_delay_ms: 450,
+            export_cbz: false,
+            download_directory: String::new(),
+            connector_delays: None,
+            bookmarks_file: String::new(),
+            series_directories: HashMap::from([(
+                manga_b.url.clone(),
+                extra_dir.display().to_string(),
+            )]),
+        };
+        save_preferences_to(&import_path, &rules).unwrap();
+        app.import_preferences_file(&import_path).unwrap();
+        assert!(!app.export_cbz);
+        assert_eq!(app.request_delays.weebcentral_ms, 450);
+        assert_eq!(app.effective_output_directory(&manga_b.url), extra_dir);
+    }
+}

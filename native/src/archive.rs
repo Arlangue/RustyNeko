@@ -1,0 +1,882 @@
+//! CBZ archive writer for downloaded chapter pages.
+//!
+//! Files are inserted in filename order, so zero-padded page names such as
+//! `001.png` and `002.webp` remain in the intended reading order.
+
+use anyhow::{Context, Result};
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
+
+/// A filesystem-safe name for manga and chapter directories. Keep readable
+/// titles while preventing separators, reserved Windows names and traversal.
+pub fn safe_path_component(value: &str, fallback: &str) -> String {
+    let mut name = value
+        .trim()
+        .chars()
+        .map(|character| {
+            if character.is_control()
+                || matches!(
+                    character,
+                    '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
+                )
+            {
+                '_'
+            } else {
+                character
+            }
+        })
+        .take(120)
+        .collect::<String>();
+    name = name.trim().trim_end_matches(['.', ' ']).to_owned();
+    if name.is_empty() {
+        name = fallback.to_owned();
+    }
+    let reserved = ["CON", "PRN", "AUX", "NUL"]
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+        || (1..=9).any(|index| {
+            name.eq_ignore_ascii_case(&format!("COM{index}"))
+                || name.eq_ignore_ascii_case(&format!("LPT{index}"))
+        });
+    if reserved {
+        name.insert(0, '_');
+    }
+    name
+}
+
+/// Store a chapter inside its manga directory, with images beside the CBZ.
+pub fn chapter_output_directory(
+    output_root: &Path,
+    series_title: &str,
+    chapter_title: &str,
+    chapter_id: &str,
+) -> PathBuf {
+    find_child_by_title(output_root, series_title, true)
+        .unwrap_or_else(|| output_root.join(safe_path_component(series_title, "Manga")))
+        .join(safe_path_component(chapter_title, chapter_id))
+}
+
+/// Append `.cbz` to the whole chapter folder name rather than replacing a
+/// possible dotted chapter number such as `Chapter 1.5`.
+pub fn chapter_archive_path(chapter_directory: &Path) -> PathBuf {
+    let Some(name) = chapter_directory.file_name() else {
+        return chapter_directory.with_extension("cbz");
+    };
+    let mut archive_name = name.to_os_string();
+    archive_name.push(".cbz");
+    chapter_directory.with_file_name(archive_name)
+}
+
+/// Pre-scanned index of downloaded chapters for one series inside `output_root`,
+/// avoiding repeated directory listings and ZIP opens over SMB/UNC shares.
+pub struct SeriesDownloadIndex {
+    output_root: PathBuf,
+    provider_id: String,
+    series_id: String,
+    series_directory: Option<PathBuf>,
+    root_entries: std::collections::HashSet<std::ffi::OsString>,
+    mangadex_entries: std::collections::HashSet<std::ffi::OsString>,
+    subdir_names: std::collections::HashSet<std::ffi::OsString>,
+    subdirs: Vec<(String, PathBuf)>,
+    cbzs: Vec<IndexedCbz>,
+}
+
+struct IndexedCbz {
+    path: PathBuf,
+    file_name: std::ffi::OsString,
+    normalized_stem: String,
+    in_progress: bool,
+    matched_by_stem: bool,
+    has_pages: Option<bool>,
+    comic_title: Option<Option<String>>,
+}
+
+impl SeriesDownloadIndex {
+    pub fn new(output_root: &Path, provider_id: &str, series_id: &str, series_title: &str) -> Self {
+        let mut root_entries = std::collections::HashSet::new();
+        let wanted_series = normalized_title(series_title);
+        let mut series_directory = None;
+        if let Ok(entries) = fs::read_dir(output_root) {
+            for entry in entries.filter_map(Result::ok) {
+                let name = entry.file_name();
+                root_entries.insert(name.clone());
+                if series_directory.is_none() && !wanted_series.is_empty() {
+                    let path = entry.path();
+                    if path.is_dir()
+                        && name
+                            .to_str()
+                            .is_some_and(|raw| normalized_title(raw) == wanted_series)
+                    {
+                        series_directory = Some(path);
+                    }
+                }
+            }
+        }
+
+        let mut mangadex_entries = std::collections::HashSet::new();
+        if provider_id == "mangadex" {
+            let mangadex_dir = output_root.join("mangadex").join(series_id);
+            if let Ok(entries) = fs::read_dir(mangadex_dir) {
+                for entry in entries.filter_map(Result::ok) {
+                    mangadex_entries.insert(entry.file_name());
+                }
+            }
+        }
+
+        let mut subdir_names = std::collections::HashSet::new();
+        let mut subdirs = Vec::new();
+        let mut cbzs = Vec::new();
+        if let Some(dir) = series_directory.as_deref() {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.filter_map(Result::ok) {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        if let Some(os_name) = path.file_name() {
+                            subdir_names.insert(os_name.to_os_string());
+                            if let Some(name) = os_name.to_str() {
+                                subdirs.push((normalized_title(name), path));
+                            }
+                        }
+                    } else if is_cbz_file(&path) {
+                        let file_name = entry.file_name();
+                        let normalized_stem = path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .map(normalized_title)
+                            .unwrap_or_default();
+                        cbzs.push(IndexedCbz {
+                            path,
+                            file_name,
+                            normalized_stem,
+                            in_progress: false,
+                            matched_by_stem: false,
+                            has_pages: None,
+                            comic_title: None,
+                        });
+                    }
+                }
+            }
+        }
+        for cbz in &mut cbzs {
+            if let Some(stem) = cbz.path.file_stem() {
+                if subdir_names.contains(stem) {
+                    cbz.in_progress = cbz.path.with_extension("").join(".in-progress").exists();
+                }
+            }
+        }
+        Self {
+            output_root: output_root.to_owned(),
+            provider_id: provider_id.to_owned(),
+            series_id: series_id.to_owned(),
+            series_directory,
+            root_entries,
+            mangadex_entries,
+            subdir_names,
+            subdirs,
+            cbzs,
+        }
+    }
+
+    pub fn has_chapter(&mut self, chapter_title: &str, chapter_id: &str) -> bool {
+        let safe_chapter = safe_path_component(chapter_title, chapter_id);
+        let safe_chapter_os = std::ffi::OsString::from(&safe_chapter);
+        let mut safe_cbz_os = safe_chapter_os.clone();
+        safe_cbz_os.push(".cbz");
+        if self.series_directory.is_some() && self.subdir_names.contains(&safe_chapter_os) {
+            let current = self
+                .series_directory
+                .as_deref()
+                .unwrap()
+                .join(&safe_chapter);
+            if directory_has_pages_or_completion(&current) {
+                return true;
+            }
+        }
+        if let Some(cbz) = self
+            .cbzs
+            .iter_mut()
+            .find(|cbz| !cbz.in_progress && cbz.file_name == safe_cbz_os)
+        {
+            cbz.matched_by_stem = true;
+            if *cbz
+                .has_pages
+                .get_or_insert_with(|| fast_cbz_has_pages(&cbz.path))
+            {
+                return true;
+            }
+        }
+        let old_flat_os = std::ffi::OsString::from(chapter_id);
+        if self.root_entries.contains(&old_flat_os) {
+            let old_flat = self.output_root.join(chapter_id);
+            if directory_has_pages_or_completion(&old_flat) {
+                return true;
+            }
+        }
+        if self.provider_id == "mangadex" && self.mangadex_entries.contains(&old_flat_os) {
+            let old_mangadex = self
+                .output_root
+                .join("mangadex")
+                .join(&self.series_id)
+                .join(chapter_id);
+            if directory_has_pages_or_completion(&old_mangadex) {
+                return true;
+            }
+        }
+        let wanted = normalized_title(chapter_title);
+        if wanted.is_empty() {
+            return false;
+        }
+        if self.subdirs.iter().any(|(name, path)| {
+            normalized_titles_match(name, &wanted) && directory_has_pages_or_completion(path)
+        }) {
+            return true;
+        }
+        for cbz in &mut self.cbzs {
+            if cbz.in_progress || !normalized_titles_match(&cbz.normalized_stem, &wanted) {
+                continue;
+            }
+            cbz.matched_by_stem = true;
+            if *cbz
+                .has_pages
+                .get_or_insert_with(|| fast_cbz_has_pages(&cbz.path))
+            {
+                return true;
+            }
+        }
+        if self.cbzs.len() <= 20 {
+            for cbz in &mut self.cbzs {
+                if cbz.in_progress || cbz.matched_by_stem {
+                    continue;
+                }
+                let title_matches = cbz
+                    .comic_title
+                    .get_or_insert_with(|| comic_info_title(&cbz.path))
+                    .as_deref()
+                    .is_some_and(|title| {
+                        normalized_titles_match(&normalized_title(title), &wanted)
+                    });
+                if title_matches
+                    && *cbz
+                        .has_pages
+                        .get_or_insert_with(|| fast_cbz_has_pages(&cbz.path))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Detect new RustyNeko downloads, older flat ID-based layouts, and HakuNeko
+/// style archives such as `mangas/GALAXIAS/Chapter 1.cbz`.
+pub fn has_downloaded_chapter(
+    output_root: &Path,
+    provider_id: &str,
+    series_id: &str,
+    series_title: &str,
+    chapter_title: &str,
+    chapter_id: &str,
+) -> bool {
+    let current = chapter_output_directory(output_root, series_title, chapter_title, chapter_id);
+    if directory_has_pages_or_completion(&current) {
+        return true;
+    }
+
+    if legacy_locations_have_chapter(output_root, provider_id, series_id, &current, chapter_id) {
+        return true;
+    }
+
+    let Some(series_directory) = find_child_by_title(output_root, series_title, true) else {
+        return false;
+    };
+    if let Some(chapter_directory) = find_child_by_title(&series_directory, chapter_title, true) {
+        if directory_has_pages_or_completion(&chapter_directory) {
+            return true;
+        }
+    }
+
+    let wanted = normalized_title(chapter_title);
+    if wanted.is_empty() {
+        return false;
+    }
+    fs::read_dir(series_directory)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .any(|path| {
+            if !is_cbz_file(&path) {
+                return false;
+            }
+            let filename_matches = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| normalized_titles_match(&normalized_title(stem), &wanted));
+            let title_matches = filename_matches
+                || comic_info_title(&path).is_some_and(|title| {
+                    normalized_titles_match(&normalized_title(&title), &wanted)
+                });
+            let chapter_folder = path.with_extension("");
+            title_matches && !chapter_folder.join(".in-progress").exists() && cbz_has_pages(&path)
+        })
+}
+
+fn is_cbz_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("cbz"))
+}
+
+fn legacy_locations_have_chapter(
+    output_root: &Path,
+    provider_id: &str,
+    series_id: &str,
+    current: &Path,
+    chapter_id: &str,
+) -> bool {
+    let old_flat = output_root.join(chapter_id);
+    if old_flat != current && directory_has_pages_or_completion(&old_flat) {
+        return true;
+    }
+    if provider_id == "mangadex" {
+        let old_mangadex = output_root
+            .join("mangadex")
+            .join(series_id)
+            .join(chapter_id);
+        if directory_has_pages_or_completion(&old_mangadex) {
+            return true;
+        }
+    }
+    false
+}
+
+fn directory_has_pages_or_completion(directory: &Path) -> bool {
+    if directory.join(".in-progress").exists() {
+        return false;
+    }
+    if directory.join(".complete").is_file() || cbz_has_pages(&chapter_archive_path(directory)) {
+        return true;
+    }
+    fs::read_dir(directory)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .any(|entry| entry.path().is_file() && is_image(&entry.path()))
+}
+
+fn find_child_by_title(parent: &Path, title: &str, directories_only: bool) -> Option<PathBuf> {
+    let wanted = normalized_title(title);
+    if wanted.is_empty() {
+        return None;
+    }
+    fs::read_dir(parent)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            (!directories_only || path.is_dir())
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| normalized_title(name) == wanted)
+        })
+}
+
+fn normalized_title(value: &str) -> String {
+    let raw: String = value
+        .chars()
+        .flat_map(char::to_lowercase)
+        .filter(|character| character.is_alphanumeric() || *character == '.')
+        .collect();
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            let trimmed = chars[start..i]
+                .iter()
+                .collect::<String>()
+                .trim_start_matches('0')
+                .to_owned();
+            if trimmed.is_empty() {
+                out.push('0');
+            } else {
+                out.push_str(&trimmed);
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn normalized_titles_match(left: &str, right: &str) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    if left == right {
+        return true;
+    }
+    let (short, long) = if left.len() <= right.len() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    if !short.ends_with(|ch: char| ch.is_ascii_digit()) {
+        return false;
+    }
+    let Some(suffix) = long.strip_prefix(short) else {
+        return false;
+    };
+    // Allow "Chapter 57" to match "Chapter 57: Friends Forever" while keeping
+    // "Chapter 57.5", "Chapter 570", and "Chapter 57 Part 1" distinct.
+    suffix.starts_with(|ch: char| ch.is_alphabetic())
+        && !suffix.starts_with("part")
+        && !suffix.starts_with("pt")
+        && !suffix.starts_with("half")
+}
+
+/// Keep the pages outside the library and publish the archive only after verification.
+pub fn publish_cbz(
+    pages: &Path,
+    target: &Path,
+    create: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let parent = target
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .context("CBZ has no destination folder")?;
+    fs::create_dir_all(parent)?;
+    let temporary = tempfile::Builder::new()
+        .prefix(".rustyneko-")
+        .suffix(".part")
+        .tempfile_in(parent)?;
+    create(temporary.path())?;
+    validate_generated_pages(pages, temporary.path())?;
+    temporary.persist(target)?;
+    Ok(())
+}
+
+/// Remove generated pages only after the completed archive can be opened.
+pub fn retain_cbz_only(directory: &Path) -> Result<()> {
+    let pages = validate_generated_pages(directory, &chapter_archive_path(directory))?;
+    for page in pages {
+        fs::remove_file(page)?;
+    }
+    for marker in [".complete", ".in-progress", ".mangadex.json"] {
+        match fs::remove_file(directory.join(marker)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if fs::read_dir(directory)?.next().is_none() {
+        fs::remove_dir(directory)?;
+    }
+    Ok(())
+}
+
+fn validate_generated_pages(directory: &Path, archive: &Path) -> Result<Vec<PathBuf>> {
+    let mut cbz = ZipArchive::new(File::open(archive)?)?;
+    let mut pages = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let path = entry.path();
+        if entry.file_type()?.is_file()
+            && is_image(&path)
+            && path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            let mut archived = cbz.by_name(name)?;
+            anyhow::ensure!(
+                archived.size() > 0 && archived.size() == entry.metadata()?.len(),
+                "Invalid archived page: {name}"
+            );
+            std::io::copy(&mut archived, &mut std::io::sink())?;
+            pages.push(path);
+        }
+    }
+    anyhow::ensure!(!pages.is_empty(), "No generated pages found in the CBZ");
+    Ok(pages)
+}
+
+fn fast_cbz_has_pages(path: &Path) -> bool {
+    // Real CBZ archives (>= 1 KiB) are accepted without opening the ZIP over SMB;
+    // smaller files (including unit-test fixtures) still verify image entries.
+    if fs::metadata(path).is_ok_and(|meta| meta.len() >= 1024) {
+        return true;
+    }
+    cbz_has_pages(path)
+}
+
+fn cbz_has_pages(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        return false;
+    };
+    (0..archive.len()).any(|index| {
+        archive
+            .by_index(index)
+            .ok()
+            .is_some_and(|entry| is_image(Path::new(entry.name())))
+    })
+}
+
+fn comic_info_title(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut archive = ZipArchive::new(file).ok()?;
+    let entry = archive.by_name("ComicInfo.xml").ok()?;
+    let mut xml = String::new();
+    entry.take(256 * 1024).read_to_string(&mut xml).ok()?;
+    let start = xml.find("<Title>")? + "<Title>".len();
+    let end = start + xml[start..].find("</Title>")?;
+    Some(
+        xml[start..end]
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'"),
+    )
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ComicMetadata<'a> {
+    pub volume: Option<&'a str>,
+    pub number: Option<&'a str>,
+    pub translator: Option<&'a str>,
+    pub language: Option<&'a str>,
+}
+
+/// Create a CBZ from the image files in `source_dir`.
+///
+/// Only common image formats are included. Names (including their original
+/// extensions) are kept in the archive and sorted lexicographically.
+pub fn create_cbz_from_dir(
+    source_dir: &Path,
+    output_file: &Path,
+    series_title: &str,
+    chapter_title: &str,
+) -> Result<()> {
+    create_cbz_from_dir_with_metadata(source_dir, output_file, series_title, chapter_title, None)
+}
+
+pub fn create_cbz_from_dir_with_metadata(
+    source_dir: &Path,
+    output_file: &Path,
+    series_title: &str,
+    chapter_title: &str,
+    extra: Option<&ComicMetadata<'_>>,
+) -> Result<()> {
+    let mut files = fs::read_dir(source_dir)
+        .with_context(|| format!("read chapter image directory {}", source_dir.display()))?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.is_file() && is_image(path))
+        .collect::<Vec<_>>();
+    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    anyhow::ensure!(!files.is_empty(), "no image files to put in CBZ");
+
+    if let Some(parent) = output_file.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let output = File::create(output_file)
+        .with_context(|| format!("create CBZ {}", output_file.display()))?;
+    let mut archive = ZipWriter::new(output);
+    // Manga images are already compressed (JPEG/PNG/WebP); storing them avoids
+    // spending CPU on deflate for little or no size reduction.
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Stored)
+        .unix_permissions(0o644);
+
+    for path in files {
+        let name = path
+            .file_name()
+            .context("image has no filename")?
+            .to_string_lossy();
+        archive.start_file(name.as_ref(), options)?;
+        let mut image =
+            File::open(&path).with_context(|| format!("open image {}", path.display()))?;
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let count = image.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            archive.write_all(&buffer[..count])?;
+        }
+    }
+    let metadata = comic_info_xml(series_title, chapter_title, extra);
+    archive.start_file("ComicInfo.xml", options)?;
+    archive.write_all(metadata.as_bytes())?;
+    archive.finish()?;
+    Ok(())
+}
+
+fn comic_info_xml(
+    series_title: &str,
+    chapter_title: &str,
+    extra: Option<&ComicMetadata<'_>>,
+) -> String {
+    fn escape(value: &str) -> String {
+        value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    }
+    fn optional_tag(name: &str, value: Option<&str>) -> String {
+        value
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| format!("\n  <{name}>{}</{name}>", escape(value)))
+            .unwrap_or_default()
+    }
+
+    let extra = extra.copied().unwrap_or_default();
+    let notes = extra
+        .language
+        .filter(|lang| !lang.trim().is_empty())
+        .map(|lang| format!("Translated language: {lang}"));
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<ComicInfo>\n  <Series>{}</Series>\n  <Title>{}</Title>\n  <Manga>YesAndRightToLeft</Manga>{}{}{}{}\n</ComicInfo>\n",
+        escape(series_title),
+        escape(chapter_title),
+        optional_tag("Volume", extra.volume),
+        optional_tag("Number", extra.number),
+        optional_tag("Translator", extra.translator),
+        optional_tag("Notes", notes.as_deref()),
+    )
+}
+
+pub(crate) fn is_image(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("jpg" | "jpeg" | "png" | "webp" | "gif" | "avif" | "jxl" | "bmp" | "tiff")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn fixture_archive(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = File::create(path).unwrap();
+        let mut archive = ZipWriter::new(file);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        archive.start_file("001.jpg", options).unwrap();
+        archive.write_all(b"fixture image bytes").unwrap();
+        archive.start_file("ComicInfo.xml", options).unwrap();
+        archive
+            .write_all(b"<ComicInfo><Title>Chapter 1</Title><Series>GALAXIAS</Series></ComicInfo>")
+            .unwrap();
+        archive.finish().unwrap();
+    }
+
+    #[test]
+    fn recognizes_named_manga_folder_and_cbz_chapter() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("rustyneko-archive-{nonce}"));
+        fixture_archive(&root.join("GALAXIAS").join("Chapter 1.cbz"));
+
+        assert!(has_downloaded_chapter(
+            &root,
+            "weebcentral",
+            "series-id",
+            "Galaxias",
+            "Chapter 1",
+            "chapter-id",
+        ));
+        assert!(!has_downloaded_chapter(
+            &root,
+            "weebcentral",
+            "series-id",
+            "Galaxias",
+            "Chapter 2",
+            "chapter-id-2",
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn publishes_cbz_without_a_chapter_folder_or_partial_archive() {
+        let pages = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let chapter = library.path().join("Manga/Chapter 1");
+        let archive = chapter_archive_path(&chapter);
+        fs::write(pages.path().join("001.jpg"), b"fixture page").unwrap();
+        assert!(publish_cbz(pages.path(), &archive, |_| Ok(())).is_err());
+        assert!(!archive.exists());
+        publish_cbz(pages.path(), &archive, |target| {
+            assert!(!chapter.exists());
+            assert!(!archive.exists());
+            create_cbz_from_dir(pages.path(), target, "Manga", "Chapter 1")
+        })
+        .unwrap();
+        assert!(cbz_has_pages(&archive));
+        assert_eq!(fs::read_dir(archive.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn keeps_generated_images_until_the_cbz_is_verified() {
+        let root = std::env::temp_dir().join(format!(
+            "rustyneko-cbz-cleanup-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let chapter = root.join("Chapter 1.5");
+        fs::create_dir_all(&chapter).unwrap();
+        let image = chapter.join("001.jpg");
+        fs::write(&image, b"example page").unwrap();
+        assert!(retain_cbz_only(&chapter).is_err());
+        assert!(image.is_file());
+        let target = chapter_archive_path(&chapter);
+        create_cbz_from_dir(&chapter, &target, "Example", "Chapter 1.5").unwrap();
+        retain_cbz_only(&chapter).unwrap();
+        assert!(!chapter.exists());
+        assert!(cbz_has_pages(&target));
+        #[cfg(feature = "gui")]
+        {
+            let mut reader = crate::reader::ReaderState::open("example", &target).unwrap();
+            assert_eq!(
+                reader.archive_page().unwrap().unwrap().1.as_ref(),
+                b"example page"
+            );
+        }
+        fs::remove_file(target).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn keeps_decimal_chapters_distinct_and_inside_the_series_folder() {
+        let root = PathBuf::from("mangas");
+        let directory = chapter_output_directory(&root, "Manga: Title", "Chapter 1.5", "id");
+        assert_eq!(
+            directory.parent(),
+            Some(root.join("Manga_ Title").as_path())
+        );
+        assert_eq!(
+            chapter_archive_path(&directory).file_name().unwrap(),
+            "Chapter 1.5.cbz"
+        );
+        assert_ne!(
+            normalized_title("Chapter 1.5"),
+            normalized_title("Chapter 15")
+        );
+        assert!(!Path::new(&safe_path_component("../Manga", "Manga")).is_absolute());
+    }
+
+    #[test]
+    fn recognizes_hakuneko_cbz_files_in_a_named_manga_folder() {
+        let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("native crate has a workspace parent")
+            .to_path_buf();
+        let downloads = workspace.join("mangas");
+        let series_directory = downloads.join("GALAXIAS");
+        if !series_directory.join("Chapter 1.cbz").is_file() {
+            return;
+        }
+
+        for chapter in 1..=35 {
+            let title = format!("Chapter {chapter}");
+            assert!(
+                has_downloaded_chapter(
+                    &downloads,
+                    "weebcentral",
+                    "01J76XYHG2EQ1BDMECZRFSKAY6",
+                    "Galaxias",
+                    &title,
+                    &format!("test-id-{chapter}"),
+                ),
+                "{} should be recognized from the provided GALAXIAS CBZ folder",
+                title
+            );
+        }
+    }
+
+    #[test]
+    fn recognizes_subtitled_cbz_chapters_and_series_index_without_false_matches() {
+        let root = tempfile::tempdir().unwrap();
+        let series_dir = root.path().join("After God");
+        fixture_archive(&series_dir.join("Chapter 1.cbz"));
+        let subtitled = series_dir.join("Chapter 57 Friends Forever.cbz");
+        fs::create_dir_all(&series_dir).unwrap();
+        {
+            let file = File::create(&subtitled).unwrap();
+            let mut archive = ZipWriter::new(file);
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            archive.start_file("001.jpg", options).unwrap();
+            archive.write_all(b"page").unwrap();
+            archive.start_file("ComicInfo.xml", options).unwrap();
+            archive
+                .write_all(
+                    b"<ComicInfo><Title>Chapter 57: Friends Forever</Title><Series>After God</Series></ComicInfo>",
+                )
+                .unwrap();
+            archive.finish().unwrap();
+        }
+        fixture_archive(&series_dir.join("Chapter 58.cbz"));
+        fs::create_dir_all(series_dir.join("Chapter 58")).unwrap();
+        fs::write(series_dir.join("Chapter 58/.in-progress"), b"1").unwrap();
+
+        let mut index = SeriesDownloadIndex::new(root.path(), "weebcentral", "s1", "After God");
+        assert!(index.has_chapter("Chapter 1", "c1"));
+        assert!(index.has_chapter("Chapter 57", "c57"));
+        assert!(index.has_chapter("Chapter 57: Friends Forever", "c57"));
+        assert!(!index.has_chapter("Chapter 5", "c5"));
+        assert!(!index.has_chapter("Chapter 57.5", "c57-5"));
+        assert!(!index.has_chapter("Chapter 570", "c570"));
+        assert!(!index.has_chapter("Chapter 57 Part 1", "c57p1"));
+        assert!(!index.has_chapter("Chapter 58", "c58"));
+
+        assert!(has_downloaded_chapter(
+            root.path(),
+            "weebcentral",
+            "s1",
+            "After God",
+            "Chapter 57",
+            "c57",
+        ));
+        assert!(!has_downloaded_chapter(
+            root.path(),
+            "weebcentral",
+            "s1",
+            "After God",
+            "Chapter 57.5",
+            "c57-5",
+        ));
+    }
+}
