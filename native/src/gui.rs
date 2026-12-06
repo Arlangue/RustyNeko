@@ -1373,6 +1373,8 @@ impl App {
                     {
                         self.busy = false;
                         self.status = format!("Échec du chargement des chapitres : {error}");
+                    } else if error.contains("429") || error.contains("Rate limit") {
+                        self.status = error.clone();
                     }
                     eprintln!("Contrôle des favoris : {error}");
                 }
@@ -1387,6 +1389,7 @@ impl App {
                     }
                 }
                 Message::DownloadFailed(url, error) => {
+                    self.status = format!("Échec du téléchargement : {error}");
                     if let Some(entry) = self.queue.iter_mut().find(|entry| entry.url == url) {
                         entry.state = DownloadState::Failed(error);
                     }
@@ -2295,6 +2298,11 @@ fn is_error_status(status: &str) -> bool {
         || status.starts_with("Fichier HakuNeko invalide")
         || status.starts_with("Le connecteur")
         || status.starts_with("Aucune page locale")
+        || status.starts_with("Rate limit")
+        || status.starts_with("Erreur HTTP")
+        || status.starts_with("Délai d’attente")
+        || status.starts_with("Import du thème")
+        || status.starts_with("Export du thème")
 }
 
 impl eframe::App for App {
@@ -3824,6 +3832,38 @@ fn save_preferences_to(path: &Path, value: &Preferences) -> Result<(), String> {
         .map_err(|error| format!("Impossible d’enregistrer les préférences : {}", error.error))?;
     Ok(())
 }
+fn format_request_error(error: reqwest::Error) -> String {
+    if error.is_timeout() {
+        "Délai d’attente dépassé (timeout réseau)".into()
+    } else {
+        error.to_string()
+    }
+}
+
+fn check_http_response(response: reqwest::Response) -> Result<reqwest::Response, String> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let retry = response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        return Err(match retry {
+            Some(delay) => format!("Rate limit (HTTP 429) — patienter {delay} s"),
+            None => "Rate limit (HTTP 429) — trop de requêtes, réessaie dans un moment".into(),
+        });
+    }
+    Err(format!(
+        "Erreur HTTP {} ({})",
+        status.as_u16(),
+        status.canonical_reason().unwrap_or("requête refusée")
+    ))
+}
+
 async fn run_job(
     client: &Client,
     job: Job,
@@ -3872,9 +3912,8 @@ async fn run_job(
                             .header("hx-current-url", format!("{BASE}/search"))
                             .send()
                             .await
-                            .map_err(|e| e.to_string())?
-                            .error_for_status()
-                            .map_err(|e| e.to_string())?;
+                            .map_err(format_request_error)?;
+                        let response = check_http_response(response)?;
                         let body = response.text().await.map_err(|e| e.to_string())?;
                         connector::parse_search_results(&body, &url)
                             .map_err(|error| error.to_string())?
@@ -3975,9 +4014,8 @@ async fn run_job(
                             .header("hx-current-url", u.as_str())
                             .send()
                             .await
-                            .map_err(|e| e.to_string())?
-                            .error_for_status()
-                            .map_err(|e| e.to_string())?;
+                            .map_err(format_request_error)?;
+                        let response = check_http_response(response)?;
                         let body = response.text().await.map_err(|e| e.to_string())?;
                         connector::parse_chapters(&body, &list)
                             .map_err(|error| error.to_string())?
@@ -4127,9 +4165,8 @@ async fn run_job(
                             .header(header::REFERER, u.as_str())
                             .send()
                             .await
-                            .map_err(|e| e.to_string())?
-                            .error_for_status()
-                            .map_err(|e| e.to_string())?;
+                            .map_err(format_request_error)?;
+                        let response = check_http_response(response)?;
                         let body = response.text().await.map_err(|e| e.to_string())?;
                         let urls = connector::parse_image_urls(&body, &u)
                             .map_err(|error| error.to_string())?;
