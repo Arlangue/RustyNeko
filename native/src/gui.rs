@@ -4342,7 +4342,11 @@ fn manga_row(
     };
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(text_rect), |ui| {
         ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
-            ui.add(egui::Label::new(RichText::new(&item.title).strong()).truncate());
+            ui.add(
+                egui::Label::new(RichText::new(&item.title).strong())
+                    .truncate()
+                    .selectable(false),
+            );
         });
     });
     if let Some(icon_rect) = icon_rect {
@@ -4360,6 +4364,10 @@ fn manga_row(
         ui.label(&item.title);
         ui.label(item.provider.label());
         ui.separator();
+        if ui.button(text("Copier le nom", "Copy title")).clicked() {
+            ui.ctx().copy_text(item.title.clone());
+            ui.close_menu();
+        }
         if ui
             .button(text(
                 "Changer le dossier de ce manga…",
