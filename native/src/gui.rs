@@ -798,6 +798,9 @@ impl App {
                 self.scan_total += 1;
             }
         }
+        if self.scan_total > 0 {
+            self.status = format!("Vérification de {} favori(s)…", self.scan_total);
+        }
     }
 
     fn record_new_chapters(&mut self, url: &str, chapters: &[Chapter]) {
@@ -875,6 +878,14 @@ impl App {
         if let Err(error) = save_last_scan(&last_scan_path(), self.last_scan_at) {
             eprintln!("Impossible d’enregistrer la date du dernier contrôle : {error}");
         }
+        self.status = if self.new_chapters.is_empty() {
+            "Vérification terminée : aucun nouveau chapitre".into()
+        } else {
+            format!(
+                "Vérification terminée : {} série(s) avec nouveaux chapitres",
+                self.new_chapters.len()
+            )
+        };
     }
 
     fn select_series(&mut self, series: Series) {
@@ -1572,7 +1583,7 @@ impl App {
                                     }
                                     if ui
                                         .add_enabled(
-                                            !self.busy && !self.bookmarks.is_empty(),
+                                            self.scan_pending == 0 && !self.bookmarks.is_empty(),
                                             egui::Button::new("Vérifier les nouveautés"),
                                         )
                                         .clicked()
@@ -1581,79 +1592,6 @@ impl App {
                                     }
                                 });
                             });
-
-                        ui.add_space(12.0);
-                        ui.heading("Reprendre la lecture");
-                        if self
-                            .local_refresh
-                            .is_none_or(|refresh| refresh.elapsed() >= Duration::from_secs(30))
-                        {
-                            self.trigger_local_library_scan();
-                        }
-                        let local = resume_chapters(&self.local_chapters, &self.reader_progress);
-                        let local_series: std::collections::HashSet<_> = self
-                            .local_chapters
-                            .iter()
-                            .map(|(_, series, ..)| series.to_lowercase())
-                            .collect();
-                        let favorites = self.bookmarks.clone();
-                        if local.is_empty() && favorites.is_empty() {
-                            dashboard_placeholder(
-                                ui,
-                                "Aucune lecture pour le moment",
-                                "Ajoute un manga aux favoris pour commencer.",
-                            );
-                        } else {
-                            egui::ScrollArea::horizontal()
-                                .id_salt("resume_row")
-                                .show(ui, |ui| {
-                                    dashboard_card_row(ui, |ui| {
-                                        for (id, series, chapter, path, total) in &local {
-                                            let progress = self.reader_progress.get(id);
-                                            let detail = match progress {
-                                                Some(progress) => format!(
-                                                    "{chapter} · Page {} sur {total}",
-                                                    progress.page + 1
-                                                ),
-                                                None => format!("{chapter} · 0 % lu"),
-                                            };
-                                            if dashboard_card(
-                                                ui,
-                                                series,
-                                                &detail,
-                                                if progress.is_some() {
-                                                    "Reprendre"
-                                                } else {
-                                                    "Commencer"
-                                                },
-                                            )
-                                            .clicked()
-                                            {
-                                                self.open_reader(id.clone(), path.clone());
-                                            }
-                                        }
-                                        for series in &favorites {
-                                            if !local_series.contains(
-                                                &crate::archive::safe_path_component(
-                                                    &series.title,
-                                                    "Manga",
-                                                )
-                                                .to_lowercase(),
-                                            ) && dashboard_card(
-                                                ui,
-                                                &series.title,
-                                                "0 % lu",
-                                                "Commencer",
-                                            )
-                                            .clicked()
-                                            {
-                                                self.section = 1;
-                                                self.select_series(series.clone());
-                                            }
-                                        }
-                                    });
-                                });
-                        }
 
                         ui.add_space(12.0);
                         ui.heading("Nouveaux chapitres");
@@ -1845,20 +1783,26 @@ fn missing_new_chapters<'a>(
     provider: Provider,
     marker: &str,
 ) -> Vec<&'a Chapter> {
+    let first_downloaded = chapters.iter().position(|chapter| chapter.downloaded);
     if marker.trim().is_empty() {
-        // If this bookmark already has locally downloaded chapters (e.g. imported
-        // from HakuNeko), any newer undownloaded chapters above the latest local
-        // one are missing. Otherwise establish a baseline without false alerts.
-        if let Some(first_downloaded) = chapters.iter().position(|chapter| chapter.downloaded) {
-            return chapters[..first_downloaded].iter().collect();
+        // If this bookmark already has locally downloaded chapters, any newer
+        // undownloaded chapters above the latest local one are missing.
+        // Otherwise establish a baseline without false alerts.
+        if let Some(idx) = first_downloaded {
+            return chapters[..idx].iter().collect();
         }
         return Vec::new();
     }
     let marker = provider.chapter_marker(marker);
-    let cutoff = chapters
+    let mut cutoff = chapters
         .iter()
         .position(|chapter| provider.chapter_marker(&chapter.url) == marker)
         .unwrap_or_else(|| chapters.len().min(1));
+    if cutoff == 0 {
+        if let Some(idx) = first_downloaded {
+            cutoff = idx;
+        }
+    }
     chapters[..cutoff]
         .iter()
         .filter(|chapter| !chapter.downloaded)
@@ -1939,6 +1883,7 @@ fn set_chapter_read(
     }
 }
 
+#[cfg(test)]
 fn resume_chapters(chapters: &[LocalChapter], progress: &ProgressStore) -> Vec<LocalChapter> {
     fn number(title: &str) -> f64 {
         title
