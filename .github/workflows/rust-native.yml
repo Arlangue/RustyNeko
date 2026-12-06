@@ -42,13 +42,16 @@ jobs:
         run: cargo test --locked -p rustyneko
       - name: Build Windows desktop executable
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-        run: cargo build --locked --release -p rustyneko
+        shell: pwsh
+        run: |
+          cargo build --locked --release -p rustyneko
+          Copy-Item target/release/rustyneko.exe RustyNeko-windows-x86_64.exe
       - name: Upload Windows desktop executable
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: actions/upload-artifact@v7
         with:
           name: rustyneko-windows-x86_64
-          path: target/release/rustyneko.exe
+          path: RustyNeko-windows-x86_64.exe
           if-no-files-found: error
 
   headless-linux:
@@ -141,12 +144,13 @@ jobs:
           set -euo pipefail
           NOTES="Automated build from commit ${{ github.sha }} ([workflow run](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}))."
           FILES=(
-            "artifacts/rustyneko-windows-x86_64/rustyneko.exe"
+            "artifacts/rustyneko-windows-x86_64/RustyNeko-windows-x86_64.exe"
             "artifacts/rustyneko-linux-x86_64/rustyneko-linux-x86_64.tar.gz"
             "artifacts/rustyneko-headless-linux-x86_64/rustyneko-headless-linux-x86_64.tar.gz"
             "artifacts/rustyneko-docker-linux-amd64/rustyneko-docker-linux-amd64.tar.gz"
           )
           if gh release view latest >/dev/null 2>&1; then
+            gh release delete-asset latest rustyneko.exe --yes || true
             gh release upload latest "${FILES[@]}" --clobber
             gh release edit latest --notes "$NOTES"
           else
