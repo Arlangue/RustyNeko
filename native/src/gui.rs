@@ -325,6 +325,7 @@ pub fn launch_reader(path: PathBuf) -> eframe::Result<()> {
 
 fn launch_with_initial_cbz(initial_cbz: Option<PathBuf>) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
+        centered: true,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 780.0])
             .with_min_inner_size([760.0, 500.0]),
@@ -2582,18 +2583,19 @@ impl eframe::App for App {
 
                             let spacing = 12.0_f32;
                             let available = ui.available_width();
-                            let cols = ((available + spacing) / 184.0)
-                                .floor()
-                                .max(1.0) as usize;
+                            let count = ThemeChoice::ALL.len().max(1);
+                            let cols = (((available + spacing) / 160.0).floor().max(1.0) as usize)
+                                .min(count);
                             let card_outer_width =
                                 ((available - spacing * (cols.saturating_sub(1) as f32))
                                     / cols as f32)
-                                    .max(150.0);
-                            let inner_width = (card_outer_width - 22.0).max(120.0);
-                            egui::Grid::new("theme_cards")
-                                .spacing([spacing, spacing])
-                                .show(ui, |ui| {
-                                    for (index, choice) in ThemeChoice::ALL.into_iter().enumerate() {
+                                    .max(130.0);
+                            let inner_width = (card_outer_width - 18.0).max(110.0);
+                            for (row_idx, row_choices) in ThemeChoice::ALL.chunks(cols).enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = spacing;
+                                    for (col_idx, choice) in row_choices.iter().cloned().enumerate() {
+                                        let index = row_idx * cols + col_idx;
                                         let palette = ThemeConfig {
                                             choice: choice.clone(),
                                             custom: self.theme_config.custom.clone(),
@@ -2636,8 +2638,8 @@ impl eframe::App for App {
                                                     4.0,
                                                     accent,
                                                 );
-                                                let bar1_w = (inner_width - 96.0).max(24.0);
-                                                let bar2_w = (inner_width - 106.0).max(18.0);
+                                                let bar1_w = (inner_width - 96.0).max(20.0);
+                                                let bar2_w = (inner_width - 106.0).max(16.0);
                                                 ui.painter().rect_filled(
                                                     egui::Rect::from_min_size(
                                                         preview.min + Vec2::new(88.0, 7.0),
@@ -2678,11 +2680,10 @@ impl eframe::App for App {
                                                 );
                                             }
                                         }
-                                        if (index + 1) % cols == 0 {
-                                            ui.end_row();
-                                        }
                                     }
                                 });
+                                ui.add_space(spacing);
+                            }
 
                             if self.theme_config.choice == ThemeChoice::Custom {
                                 ui.add_space(14.0);
@@ -2917,17 +2918,33 @@ impl eframe::App for App {
                                     });
                                     ui.add_space(12.0);
                                     ui.label(RichText::new("Apparence").strong().size(17.0));
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Thème actif : {}",
-                                            self.theme_config.choice.label()
-                                        ))
-                                            .color(ui.visuals().weak_text_color()),
-                                    );
-                                    if ui.button("Gérer les thèmes").clicked() {
-                                        self.section = 6;
-                                    }
+                                    ui.horizontal_wrapped(|ui| {
+                                        egui::ComboBox::from_label("Thème")
+                                            .selected_text(self.theme_config.choice.label())
+                                            .show_ui(ui, |ui| {
+                                                for choice in ThemeChoice::ALL {
+                                                    let selected = self.theme_config.choice == choice;
+                                                    if ui
+                                                        .selectable_label(selected, choice.label())
+                                                        .clicked()
+                                                    {
+                                                        self.theme_config.choice = choice;
+                                                        self.theme_config.apply(ctx);
+                                                    }
+                                                }
+                                            });
+                                        if ui.button("Gérer les thèmes").clicked() {
+                                            self.section = 6;
+                                        }
+                                    });
                                     if ui.button("Enregistrer").clicked() {
+                                        if let Err(error) = self.theme_config.save() {
+                                            self.status = format!(
+                                                "Impossible d’enregistrer le thème : {error}"
+                                            );
+                                        } else {
+                                            self.theme_save_deadline = None;
+                                        }
                                         let directory_result = match directory_sync_result {
                                             Some(result) => result,
                                             None if normalize_directory_input(
