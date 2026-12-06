@@ -81,6 +81,7 @@ pub struct HeadlessConfig {
     pub export_cbz: bool,
     pub request_delay: Duration,
     pub mangadex_language: Option<String>,
+    pub log_enabled: bool,
 }
 
 impl HeadlessConfig {
@@ -108,6 +109,7 @@ impl HeadlessConfig {
             export_cbz: env_bool("RUSTYNEKO_EXPORT_CBZ", true),
             request_delay: Duration::from_millis(delay_ms),
             mangadex_language,
+            log_enabled: env_bool("RUSTYNEKO_LOG_ENABLED", false),
         }
     }
 }
@@ -211,6 +213,7 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
+    crate::logger::set_enabled(config.log_enabled);
     let state = AppState {
         client,
         cover_client,
@@ -251,19 +254,22 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
         .await
         .with_context(|| format!("bind local web dashboard at {address}"))?;
     println!("RustyNeko web dashboard: http://{address}/");
+    crate::logger::info(format!("RustyNeko web dashboard: http://{address}/"));
     if !state.config.poll_interval.is_zero() {
         let scheduler_state = state.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(scheduler_state.config.poll_interval).await;
                 let report = perform_check(&scheduler_state, None).await;
-                println!(
+                let summary = format!(
                     "Scheduled manga check: {} updated, {} unchanged, {} downloaded, {} errors",
                     report.updated,
                     report.unchanged,
                     report.downloaded,
                     report.errors.len()
                 );
+                println!("{summary}");
+                crate::logger::info(&summary);
             }
         });
     }
@@ -2247,6 +2253,7 @@ mod library_reader_tests {
             export_cbz: true,
             request_delay: Duration::from_secs(2),
             mangadex_language: Some("en".to_owned()),
+            log_enabled: false,
         };
         assert_eq!(
             provider_delay(&config, Provider::Kagane),

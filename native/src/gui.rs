@@ -312,6 +312,7 @@ struct Preferences {
     auto_download: bool,
     auto_scan_interval_minutes: u64,
     desktop_notifications: bool,
+    log_enabled: bool,
 }
 
 impl Default for Preferences {
@@ -328,6 +329,7 @@ impl Default for Preferences {
             auto_download: false,
             auto_scan_interval_minutes: 60,
             desktop_notifications: true,
+            log_enabled: false,
         }
     }
 }
@@ -513,6 +515,7 @@ struct App {
     auto_download: bool,
     auto_scan_interval_minutes: u64,
     desktop_notifications: bool,
+    log_enabled: bool,
     notifications_open: bool,
     notifications_unread: bool,
     notifications_state_path: PathBuf,
@@ -742,6 +745,15 @@ impl App {
         let auto_scan_enabled = preferences.auto_scan_enabled;
         let auto_scan_interval_minutes = preferences.auto_scan_interval_minutes.clamp(1, 1440);
         let desktop_notifications = preferences.desktop_notifications;
+        let log_enabled = preferences.log_enabled;
+        crate::logger::set_enabled(log_enabled);
+        if log_enabled {
+            crate::logger::info(format!(
+                "RustyNeko GUI started (v{}, log={})",
+                env!("CARGO_PKG_VERSION"),
+                crate::logger::log_file_path().display()
+            ));
+        }
         let mut app = Self {
             rx,
             jobs: job_tx,
@@ -760,6 +772,7 @@ impl App {
             auto_download: preferences.auto_download,
             auto_scan_interval_minutes,
             desktop_notifications,
+            log_enabled,
             notifications_open: false,
             notifications_unread,
             notifications_state_path,
@@ -1257,13 +1270,12 @@ impl App {
             notification_added = notification_changed && has_missing_chapters;
             if notification_changed {
                 if let Err(error) = save_notifications(&self.new_chapters) {
-                    eprintln!(
-                        "{}",
-                        localized_format!(
-                            "Impossible d’enregistrer les nouveautés : {error}",
-                            "Could not save new chapters: {error}"
-                        )
+                    let msg = localized_format!(
+                        "Impossible d’enregistrer les nouveautés : {error}",
+                        "Could not save new chapters: {error}"
                     );
+                    eprintln!("{msg}");
+                    crate::logger::error(&msg);
                 }
             }
             if (bookmark.latest_id.is_empty() || missing.is_empty())
@@ -1299,13 +1311,12 @@ impl App {
     fn dismiss_notification(&mut self, url: &str) {
         self.new_chapters.retain(|(series, _)| series.url != url);
         if let Err(error) = save_notifications(&self.new_chapters) {
-            eprintln!(
-                "{}",
-                localized_format!(
-                    "Impossible d’enregistrer les nouveautés : {error}",
-                    "Could not save new chapters: {error}"
-                )
+            let msg = localized_format!(
+                "Impossible d’enregistrer les nouveautés : {error}",
+                "Could not save new chapters: {error}"
             );
+            eprintln!("{msg}");
+            crate::logger::error(&msg);
         }
         if self.new_chapters.is_empty() {
             self.set_notifications_unread(false);
@@ -1318,13 +1329,12 @@ impl App {
         }
         self.notifications_unread = unread;
         if let Err(error) = save_notifications_unread(&self.notifications_state_path, unread) {
-            eprintln!(
-                "{}",
-                localized_format!(
-                    "Impossible d’enregistrer l’état de la cloche : {error}",
-                    "Could not save notification state: {error}"
-                )
+            let msg = localized_format!(
+                "Impossible d’enregistrer l’état de la cloche : {error}",
+                "Could not save notification state: {error}"
             );
+            eprintln!("{msg}");
+            crate::logger::error(&msg);
         }
     }
 
@@ -1360,13 +1370,12 @@ impl App {
             Instant::now() + Duration::from_secs(self.auto_scan_interval_minutes.max(1) * 60);
         self.verified_this_session = true;
         if let Err(error) = save_last_scan(&last_scan_path(), self.last_scan_at) {
-            eprintln!(
-                "{}",
-                localized_format!(
-                    "Impossible d’enregistrer la date du dernier contrôle : {error}",
-                    "Could not save the last check date: {error}"
-                )
+            let msg = localized_format!(
+                "Impossible d’enregistrer la date du dernier contrôle : {error}",
+                "Could not save the last check date: {error}"
             );
+            eprintln!("{msg}");
+            crate::logger::error(&msg);
         }
         self.status = if self.new_chapters.is_empty() {
             text(
@@ -1569,6 +1578,8 @@ impl App {
         self.auto_download = imported.auto_download;
         self.auto_scan_interval_minutes = imported.auto_scan_interval_minutes.clamp(1, 1440);
         self.desktop_notifications = imported.desktop_notifications;
+        self.log_enabled = imported.log_enabled;
+        crate::logger::set_enabled(self.log_enabled);
         self.next_scan = Instant::now() + Duration::from_secs(self.auto_scan_interval_minutes * 60);
         *self.delay.lock().unwrap() = delays;
         self.cbz.store(imported.export_cbz, Ordering::Relaxed);
@@ -1616,6 +1627,7 @@ impl App {
             auto_download: self.auto_download,
             auto_scan_interval_minutes: self.auto_scan_interval_minutes,
             desktop_notifications: self.desktop_notifications,
+            log_enabled: self.log_enabled,
         }
     }
 
@@ -4039,6 +4051,41 @@ impl eframe::App for App {
                                             self.status = error;
                                         }
                                     }
+                                    if ui
+                                        .checkbox(
+                                            &mut self.log_enabled,
+                                            text(
+                                                "Activer les logs dans un fichier (max 512 Ko)",
+                                                "Enable file logging (max 512 KB)",
+                                            ),
+                                        )
+                                        .changed()
+                                    {
+                                        let previous_log_enabled = !self.log_enabled;
+                                        if let Err(error) = self.persist_preferences() {
+                                            self.log_enabled = previous_log_enabled;
+                                            self.status = error;
+                                        } else {
+                                            crate::logger::set_enabled(self.log_enabled);
+                                            if self.log_enabled {
+                                                crate::logger::info(format!(
+                                                    "File logging enabled (max 512 KiB, path={})",
+                                                    crate::logger::log_file_path().display()
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    if self.log_enabled {
+                                        ui.label(
+                                            RichText::new(
+                                                crate::logger::log_file_path()
+                                                    .display()
+                                                    .to_string(),
+                                            )
+                                            .size(12.0)
+                                            .color(ui.visuals().weak_text_color()),
+                                        );
+                                    }
                                     ui.add_space(12.0);
                                     ui.label(RichText::new(text("Apparence", "Appearance")).strong().size(17.0));
                                     ui.horizontal_wrapped(|ui| {
@@ -5484,7 +5531,9 @@ async fn download_and_save_cover_webp(
 async fn cache_discovery_covers(client: &Client, series_list: &mut [Series], delay_ms: u64) {
     let cover_dir = local_cover_directory();
     if let Err(error) = std::fs::create_dir_all(&cover_dir) {
-        eprintln!("Impossible de créer le dossier cover : {error}");
+        let msg = format!("Impossible de créer le dossier cover : {error}");
+        eprintln!("{msg}");
+        crate::logger::error(&msg);
         return;
     }
     let mut fetched_any = false;
@@ -5504,13 +5553,17 @@ async fn cache_discovery_covers(client: &Client, series_list: &mut [Series], del
                         series.cover_url = Some(dest.display().to_string());
                     }
                     Err(error) => {
-                        eprintln!("Cover {} ({cover_url}) : {error}", series.title);
+                        let msg = format!("Cover {} ({cover_url}) : {error}", series.title);
+                        eprintln!("{msg}");
+                        crate::logger::error(&msg);
                     }
                 }
             }
             Ok(None) => {}
             Err(error) => {
-                eprintln!("Recherche cover {} : {error}", series.title);
+                let msg = format!("Recherche cover {} : {error}", series.title);
+                eprintln!("{msg}");
+                crate::logger::error(&msg);
             }
         }
     }
@@ -5851,7 +5904,9 @@ async fn run_job(
                             }
                             Err(error) => {
                                 errors += 1;
-                                eprintln!("Copie cover {} : {error}", series.title);
+                                let msg = format!("Copie cover {} : {error}", series.title);
+                                eprintln!("{msg}");
+                                crate::logger::error(&msg);
                             }
                         }
                         let _ = tx.send(Message::CoverProgress(index + 1, total));
@@ -5874,14 +5929,18 @@ async fn run_job(
                                         &series_output_root,
                                         &series,
                                     ) {
-                                        eprintln!("Copie cover {} : {error}", series.title);
+                                        let msg = format!("Copie cover {} : {error}", series.title);
+                                        eprintln!("{msg}");
+                                        crate::logger::error(&msg);
                                     }
                                     updated += 1;
                                     paths.push((series.url, dest.display().to_string()));
                                 }
                                 Err(error) => {
                                     errors += 1;
-                                    eprintln!("Cover {} ({cover_url}) : {error}", series.title);
+                                    let msg = format!("Cover {} ({cover_url}) : {error}", series.title);
+                                    eprintln!("{msg}");
+                                    crate::logger::error(&msg);
                                 }
                             }
                         }
@@ -5890,11 +5949,16 @@ async fn run_job(
                         }
                         Err(error) => {
                             errors += 1;
-                            eprintln!("Recherche cover {} : {error}", series.title);
+                            let msg = format!("Recherche cover {} : {error}", series.title);
+                            eprintln!("{msg}");
+                            crate::logger::error(&msg);
                         }
                     }
                     let _ = tx.send(Message::CoverProgress(index + 1, total));
                 }
+                crate::logger::info(format!(
+                    "Covers mises à jour : {updated} téléchargée(s), {skipped} introuvable(s), {errors} erreur(s)"
+                ));
                 Ok(Message::CoversRefreshed {
                     updated,
                     skipped,
@@ -8080,5 +8144,12 @@ mod download_detection_tests {
             parse_anilist_cover_url(anilist_json, "One Piece: Red").unwrap(),
             Some("https://s4.anilist.co/op-red.jpg".to_string())
         );
+    }
+
+    #[test]
+    fn file_logging_defaults_to_disabled() {
+        assert!(!Preferences::default().log_enabled);
+        let parsed: Preferences = serde_json::from_str("{}").unwrap();
+        assert!(!parsed.log_enabled);
     }
 }

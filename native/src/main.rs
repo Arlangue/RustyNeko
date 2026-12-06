@@ -23,6 +23,7 @@ mod headless;
 mod kagane;
 #[cfg(feature = "gui")]
 mod locale;
+mod logger;
 mod mangadex;
 mod mangadot;
 mod mangapill;
@@ -701,6 +702,19 @@ async fn main() -> Result<()> {
             }
         }
     });
+    let mode = match &command {
+        #[cfg(feature = "gui")]
+        Command::Ui => "ui",
+        #[cfg(feature = "gui")]
+        Command::Read { .. } => "read",
+        Command::Headless { .. } => "headless",
+        Command::Search { .. } => "search",
+        Command::Chapters { .. } => "chapters",
+        Command::Download { .. } => "download",
+        Command::MihonRepo { .. } => "mihon-repo",
+        Command::ImportTachibk { .. } => "import-tachibk",
+    };
+    logger::init(mode);
     match command {
         #[cfg(feature = "gui")]
         Command::Ui => {
