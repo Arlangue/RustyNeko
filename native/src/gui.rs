@@ -2543,9 +2543,9 @@ impl eframe::App for App {
                             ui.add_space(12.0);
 
                             let spacing = 12.0_f32;
-                            let available = panel_width;
+                            let available = (ctx.screen_rect().width() - 56.0).max(200.0);
                             let count = ThemeChoice::ALL.len().max(1);
-                            let cols = (((available + spacing) / (180.0 + spacing))
+                            let cols = (((available + spacing) / (175.0 + spacing))
                                 .floor()
                                 .max(1.0) as usize)
                                 .min(count);
@@ -2555,11 +2555,9 @@ impl eframe::App for App {
                                     .floor()
                                     .max(130.0);
                             let inner_width = (card_outer_width - 20.0).max(110.0);
-                            for (row_idx, row_choices) in ThemeChoice::ALL.chunks(cols).enumerate() {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = spacing;
-                                    for (col_idx, choice) in row_choices.iter().cloned().enumerate() {
-                                        let index = row_idx * cols + col_idx;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::splat(spacing);
+                                for (index, choice) in ThemeChoice::ALL.into_iter().enumerate() {
                                         let palette = ThemeConfig {
                                             choice: choice.clone(),
                                             custom: self.theme_config.custom.clone(),
@@ -2644,10 +2642,8 @@ impl eframe::App for App {
                                                 );
                                             }
                                         }
-                                    }
-                                });
-                                ui.add_space(spacing);
-                            }
+                                }
+                            });
 
                             if self.theme_config.choice == ThemeChoice::Custom {
                                 ui.add_space(14.0);
