@@ -6,6 +6,18 @@ macOS. Build for the host CPU architecture or use a compatible Linux image.
 
 ## Quick start
 
+To use the prebuilt AMD64 image, download and unzip the
+`rustyneko-docker-linux-amd64` artifact from a successful
+[GitHub Actions run](https://github.com/Arlangue/RustyNeko/actions/workflows/rust-native.yml).
+Load the image and start Compose from the repository root.
+
+```sh
+docker load -i rustyneko-docker-linux-amd64.tar.gz
+docker compose up -d --no-build
+```
+
+### Build locally
+
 From the repository root, copy `.env.example` to `.env` if you want to override
 the defaults. Then run:
 

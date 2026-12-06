@@ -1,6 +1,7 @@
 name: RustyNeko native checks
 
 on:
+  workflow_dispatch:
   push:
     paths:
       - "Cargo.toml"
@@ -39,10 +40,20 @@ jobs:
         run: cargo clippy --locked --all-targets -p rustyneko -- -D warnings
       - name: Test desktop build and deterministic checks
         run: cargo test --locked -p rustyneko
+      - name: Build Windows desktop executable
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: cargo build --locked --release -p rustyneko
+      - name: Upload Windows desktop executable
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustyneko-windows-x86_64
+          path: target/release/rustyneko.exe
+          if-no-files-found: error
 
   headless-linux:
-    name: Linux headless and container smoke check
-    runs-on: ubuntu-latest
+    name: Linux builds and container smoke check
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -58,7 +69,7 @@ jobs:
       - name: Check the Linux desktop build
         run: cargo check --locked -p rustyneko
       - name: Build the headless Docker image
-        run: docker build --tag rustyneko:ci .
+        run: docker build --tag rustyneko:local .
       - name: Start container and check the web dashboard API
         shell: bash
         run: |
@@ -66,7 +77,7 @@ jobs:
             --name rustyneko-ci-smoke \
             --publish 127.0.0.1:18765:8765 \
             --env HAKUNEKO_POLL_SECONDS=0 \
-            rustyneko:ci
+            rustyneko:local
           cleanup() { docker stop rustyneko-ci-smoke >/dev/null 2>&1 || true; }
           trap cleanup EXIT
           for attempt in $(seq 1 30); do
@@ -77,3 +88,36 @@ jobs:
           done
           jq -e '.ok == true and .product == "RustyNeko" and .scope == "manga" and .poll_interval_seconds == 0 and .auto_download == false' health.json
           curl --fail --silent http://127.0.0.1:18765/ | grep -q "RustyNeko"
+      - name: Build release executables and save the Docker image
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          cargo build --locked --release -p rustyneko
+          tar -czf rustyneko-linux-x86_64.tar.gz -C target/release rustyneko
+          cargo build --locked --release -p rustyneko --no-default-features
+          tar -czf rustyneko-headless-linux-x86_64.tar.gz -C target/release rustyneko
+          docker save rustyneko:local | gzip > rustyneko-docker-linux-amd64.tar.gz
+      - name: Upload Linux desktop executable
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustyneko-linux-x86_64
+          path: rustyneko-linux-x86_64.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+      - name: Upload Linux headless executable
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustyneko-headless-linux-x86_64
+          path: rustyneko-headless-linux-x86_64.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+      - name: Upload Docker image
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustyneko-docker-linux-amd64
+          path: rustyneko-docker-linux-amd64.tar.gz
+          compression-level: 0
+          if-no-files-found: error

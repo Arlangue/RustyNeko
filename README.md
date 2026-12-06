@@ -17,6 +17,11 @@ headless HTTP API.
 
 ## Desktop Application
 
+GitHub Actions builds Windows and Linux x86-64 executables and a Linux AMD64
+Docker image when code or build configuration changes on `main`. Sign in to
+GitHub, open the latest successful [workflow run](https://github.com/Arlangue/RustyNeko/actions/workflows/rust-native.yml),
+and choose an archive under **Artifacts**.
+
 ```powershell
 cargo run -p rustyneko -- ui
 cargo run -p rustyneko -- read "mangas/GALAXIAS/Chapter 1.cbz"
