@@ -384,12 +384,33 @@ pub fn launch_reader(path: PathBuf) -> eframe::Result<()> {
     launch_with_initial_cbz(Some(path))
 }
 
+/// Logo shown in the window title bar, task switcher and desktop entry.
+fn window_icon() -> egui::IconData {
+    match image::load_from_memory(include_bytes!("../assets/rustyneko-icon-256.png")) {
+        Ok(image) => {
+            let rgba = image.to_rgba8();
+            let (width, height) = rgba.dimensions();
+            egui::IconData {
+                rgba: rgba.into_raw(),
+                width,
+                height,
+            }
+        }
+        Err(_) => egui::IconData {
+            rgba: vec![0, 0, 0, 0],
+            width: 1,
+            height: 1,
+        },
+    }
+}
+
 fn launch_with_initial_cbz(initial_cbz: Option<PathBuf>) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         centered: true,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 780.0])
-            .with_min_inner_size([760.0, 500.0]),
+            .with_min_inner_size([760.0, 500.0])
+            .with_icon(window_icon()),
         ..Default::default()
     };
     eframe::run_native(

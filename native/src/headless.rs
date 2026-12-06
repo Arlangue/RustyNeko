@@ -53,6 +53,23 @@ struct AppState {
     config: HeadlessConfig,
     request_gate: Arc<Mutex<()>>,
     activity: Arc<Mutex<Vec<ActivityItem>>>,
+    check_progress: Arc<Mutex<CheckProgress>>,
+}
+
+/// Live counters for the check running right now, polled by the dashboard so
+/// the check button can show how many chapters have been inspected.
+#[derive(Clone, Debug, Default, Serialize)]
+struct CheckProgress {
+    active: bool,
+    series_checked: usize,
+    series_total: usize,
+    chapters_checked: usize,
+}
+
+async fn bump_check_progress(state: &AppState, series_checked: usize, chapters: usize) {
+    let mut progress = state.check_progress.lock().await;
+    progress.series_checked = series_checked;
+    progress.chapters_checked += chapters;
 }
 
 #[derive(Clone, Debug)]
@@ -202,6 +219,7 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
         config,
         request_gate: Arc::new(Mutex::new(())),
         activity: Arc::new(Mutex::new(Vec::new())),
+        check_progress: Arc::new(Mutex::new(CheckProgress::default())),
     };
     let app = Router::new()
         .route("/", get(index))
@@ -223,6 +241,7 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
         .route("/api/search", get(search_manga))
         .route("/api/activity", get(get_activity))
         .route("/api/check", post(check_bookmarks))
+        .route("/api/check/progress", get(check_progress))
         .route("/api/library", get(list_library))
         .route("/api/library/pages", get(library_cbz_pages))
         .route("/api/library/page", get(library_cbz_page))
@@ -1045,10 +1064,23 @@ async fn check_bookmarks(
     (StatusCode::OK, Json(perform_check(&state, opt_in).await))
 }
 
+async fn check_progress(State(state): State<AppState>) -> Json<CheckProgress> {
+    Json(state.check_progress.lock().await.clone())
+}
+
 async fn perform_check(state: &AppState, auto_download: Option<bool>) -> CheckReport {
     let auto_download = auto_download.unwrap_or(state.config.auto_download);
     let _request_gate = state.request_gate.lock().await;
     let mut list = state.bookmarks.lock().await;
+    {
+        let mut progress = state.check_progress.lock().await;
+        *progress = CheckProgress {
+            active: true,
+            series_checked: 0,
+            series_total: list.len(),
+            chapters_checked: 0,
+        };
+    }
     let mut report = CheckReport {
         updated: 0,
         unchanged: 0,
@@ -1073,6 +1105,7 @@ async fn perform_check(state: &AppState, auto_download: Option<bool>) -> CheckRe
             Err(error) => {
                 report.errors.push(format!("{}: {error}", bookmark.title));
                 set_activity(state, &bookmark.title, "", "error", error.to_string()).await;
+                bump_check_progress(state, index + 1, 0).await;
                 continue;
             }
         };
@@ -1083,14 +1116,17 @@ async fn perform_check(state: &AppState, auto_download: Option<bool>) -> CheckRe
                     .errors
                     .push(format!("{}: aucun chapitre trouvé", bookmark.title));
                 set_activity(state, &bookmark.title, "", "error", "Aucun chapitre trouvé").await;
+                bump_check_progress(state, index + 1, 0).await;
                 continue;
             }
             Err(error) => {
                 report.errors.push(format!("{}: {error}", bookmark.title));
                 set_activity(state, &bookmark.title, "", "error", error.to_string()).await;
+                bump_check_progress(state, index + 1, 0).await;
                 continue;
             }
         };
+        bump_check_progress(state, index + 1, chapters.len()).await;
         let newest = &chapters[0];
         bookmark.latest_id = bookmark.provider.chapter_marker(&bookmark.latest_id);
         if bookmark.latest_id.is_empty() {
@@ -1225,6 +1261,7 @@ async fn perform_check(state: &AppState, auto_download: Option<bool>) -> CheckRe
             .await;
         }
     }
+    state.check_progress.lock().await.active = false;
     if let Err(error) = write_bookmarks(&state.storage_path, &list) {
         report
             .errors
