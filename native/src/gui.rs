@@ -772,6 +772,61 @@ impl App {
         freshness.max(retry)
     }
 
+    fn download_all_new_chapters(&mut self) {
+        let updates = self.new_chapters.clone();
+        if updates.is_empty() {
+            return;
+        }
+        let mut queued_count = 0usize;
+        for (series, _) in updates {
+            let Some(cached) = self.chapter_cache.get(&series.url) else {
+                continue;
+            };
+            let bookmark_marker = self
+                .bookmarks
+                .iter()
+                .find(|b| b.url == series.url)
+                .map(|b| b.latest_id.as_str())
+                .unwrap_or(series.latest_id.as_str());
+            let missing = missing_new_chapters(&cached.chapters, series.provider, bookmark_marker);
+            for chapter in missing {
+                let already_active = self
+                    .queue
+                    .iter()
+                    .any(|entry| entry.url == chapter.url && entry.state.active());
+                if already_active {
+                    continue;
+                }
+                let queued = self.download_jobs.send(Job::Download {
+                    provider: chapter.provider,
+                    url: chapter.url.clone(),
+                    series_url: series.url.clone(),
+                    series_title: series.title.clone(),
+                    chapter_title: chapter.title.clone(),
+                    scanlation_group_id: chapter.scanlation_group_id.clone(),
+                    scanlation_group_name: chapter.scanlation_group_name.clone(),
+                });
+                self.queue.retain(|entry| entry.url != chapter.url);
+                self.queue.push(DownloadEntry {
+                    url: chapter.url.clone(),
+                    title: format!("{} · {}", series.title, chapter.title),
+                    pages: None,
+                    state: if queued.is_ok() {
+                        queued_count += 1;
+                        DownloadState::Queued
+                    } else {
+                        DownloadState::Failed("File de téléchargement indisponible".into())
+                    },
+                });
+            }
+        }
+        self.status = if queued_count > 0 {
+            format!("{queued_count} nouveau(x) chapitre(s) ajouté(s) aux téléchargements")
+        } else {
+            "Aucun nouveau chapitre à ajouter aux téléchargements".into()
+        };
+    }
+
     fn check_favorites(&mut self) {
         if self.scan_pending != 0 {
             return;
@@ -2340,6 +2395,16 @@ impl eframe::App for App {
                         {
                             self.check_favorites();
                         }
+                        if ui
+                            .add_enabled(
+                                !self.new_chapters.is_empty(),
+                                egui::Button::new("Tout télécharger"),
+                            )
+                            .on_hover_text("Télécharger tous les nouveaux chapitres détectés")
+                            .clicked()
+                        {
+                            self.download_all_new_chapters();
+                        }
                     });
                 });
             });
@@ -2454,25 +2519,38 @@ impl eframe::App for App {
                 self.queue_open = false;
             }
         }
-        if self.section == 0 {
-            self.dashboard(ctx);
-        } else if self.section == 5 {
-            self.reader_view(ctx);
-        } else if self.section == 6 {
-            egui::TopBottomPanel::bottom("themes_status")
+        if self.section != 5 {
+            egui::TopBottomPanel::bottom("app_status_bar")
                 .frame(
                     egui::Frame::default()
                         .fill(ctx.style().visuals.window_fill)
                         .inner_margin(egui::Margin::symmetric(16.0, 6.0)),
                 )
                 .show(ctx, |ui| {
-                    let color = if is_error_status(&self.status) {
-                        ui.visuals().error_fg_color
-                    } else {
-                        ui.visuals().weak_text_color()
-                    };
-                    ui.label(RichText::new(&self.status).small().color(color));
+                    ui.horizontal(|ui| {
+                        let color = if is_error_status(&self.status) {
+                            ui.visuals().error_fg_color
+                        } else {
+                            ui.visuals().weak_text_color()
+                        };
+                        ui.label(RichText::new(&self.status).small().color(color));
+                        if let Some(path) = self.downloads.first() {
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("Dernier téléchargement · {path}"))
+                                        .small()
+                                        .color(Color32::from_rgb(113, 211, 167)),
+                                );
+                            });
+                        }
+                    });
                 });
+        }
+        if self.section == 0 {
+            self.dashboard(ctx);
+        } else if self.section == 5 {
+            self.reader_view(ctx);
+        } else if self.section == 6 {
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::same(16.0)),
@@ -2545,7 +2623,7 @@ impl eframe::App for App {
                             let spacing = 12.0_f32;
                             let available = (ctx.screen_rect().width() - 56.0).max(200.0);
                             let count = ThemeChoice::ALL.len().max(1);
-                            let cols = (((available + spacing) / (175.0 + spacing))
+                            let cols = (((available + spacing) / (190.0 + spacing))
                                 .floor()
                                 .max(1.0) as usize)
                                 .min(count);
@@ -2554,10 +2632,13 @@ impl eframe::App for App {
                                     / cols as f32)
                                     .floor()
                                     .max(130.0);
+                            let card_height = 88.0_f32;
                             let inner_width = (card_outer_width - 20.0).max(110.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::splat(spacing);
-                                for (index, choice) in ThemeChoice::ALL.into_iter().enumerate() {
+                            for (row_idx, row_choices) in ThemeChoice::ALL.chunks(cols).enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = spacing;
+                                    for (col_idx, choice) in row_choices.iter().cloned().enumerate() {
+                                        let index = row_idx * cols + col_idx;
                                         let palette = ThemeConfig {
                                             choice: choice.clone(),
                                             custom: self.theme_config.custom.clone(),
@@ -2568,67 +2649,84 @@ impl eframe::App for App {
                                         let surface = ThemeColors::color(palette.surface);
                                         let accent = ThemeColors::color(palette.accent);
                                         let border = ThemeColors::color(palette.border);
-                                        let frame = egui::Frame::group(ui.style())
-                                            .fill(surface)
-                                            .stroke(egui::Stroke::new(
-                                                if active { 2.0_f32 } else { 1.0_f32 },
-                                                if active { accent } else { border },
-                                            ))
-                                            .rounding(10.0)
-                                            .inner_margin(9.0)
-                                            .show(ui, |ui| {
-                                                ui.set_min_width(inner_width);
-                                                ui.set_max_width(inner_width);
-                                                let (preview, _) = ui.allocate_exact_size(
-                                                    Vec2::new(inner_width, 38.0),
-                                                    egui::Sense::hover(),
-                                                );
-                                                ui.painter().rect_filled(preview, 6.0, background);
-                                                ui.painter().rect_filled(
-                                                    egui::Rect::from_min_size(
-                                                        preview.min + Vec2::new(7.0, 7.0),
-                                                        Vec2::new(40.0, 24.0),
-                                                    ),
-                                                    4.0,
-                                                    surface,
-                                                );
-                                                ui.painter().rect_filled(
-                                                    egui::Rect::from_min_size(
-                                                        preview.min + Vec2::new(52.0, 7.0),
-                                                        Vec2::new(24.0, 24.0),
-                                                    ),
-                                                    4.0,
-                                                    accent,
-                                                );
-                                                let bar1_w = (inner_width - 96.0).max(20.0);
-                                                let bar2_w = (inner_width - 106.0).max(16.0);
-                                                ui.painter().rect_filled(
-                                                    egui::Rect::from_min_size(
-                                                        preview.min + Vec2::new(88.0, 7.0),
-                                                        Vec2::new(bar1_w, 4.0),
-                                                    ),
-                                                    2.0,
-                                                    ThemeColors::color(palette.text),
-                                                );
-                                                ui.painter().rect_filled(
-                                                    egui::Rect::from_min_size(
-                                                        preview.min + Vec2::new(88.0, 16.0),
-                                                        Vec2::new(bar2_w, 4.0),
-                                                    ),
-                                                    2.0,
-                                                    ThemeColors::color(palette.muted_text),
-                                                );
-                                                ui.add_space(5.0);
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(choice.label()).strong(),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                            });
+                                        let cell = ui.allocate_ui_with_layout(
+                                            Vec2::new(card_outer_width, card_height),
+                                            egui::Layout::top_down(Align::Min),
+                                            |ui| {
+                                                egui::Frame::group(ui.style())
+                                                    .fill(surface)
+                                                    .stroke(egui::Stroke::new(
+                                                        if active { 2.0_f32 } else { 1.0_f32 },
+                                                        if active { accent } else { border },
+                                                    ))
+                                                    .rounding(10.0)
+                                                    .inner_margin(9.0)
+                                                    .show(ui, |ui| {
+                                                        ui.set_min_size(Vec2::new(
+                                                            inner_width,
+                                                            card_height - 20.0,
+                                                        ));
+                                                        ui.set_max_size(Vec2::new(
+                                                            inner_width,
+                                                            card_height - 20.0,
+                                                        ));
+                                                        let (preview, _) = ui.allocate_exact_size(
+                                                            Vec2::new(inner_width, 38.0),
+                                                            egui::Sense::hover(),
+                                                        );
+                                                        ui.painter().rect_filled(
+                                                            preview,
+                                                            6.0,
+                                                            background,
+                                                        );
+                                                        ui.painter().rect_filled(
+                                                            egui::Rect::from_min_size(
+                                                                preview.min + Vec2::new(7.0, 7.0),
+                                                                Vec2::new(40.0, 24.0),
+                                                            ),
+                                                            4.0,
+                                                            surface,
+                                                        );
+                                                        ui.painter().rect_filled(
+                                                            egui::Rect::from_min_size(
+                                                                preview.min + Vec2::new(52.0, 7.0),
+                                                                Vec2::new(24.0, 24.0),
+                                                            ),
+                                                            4.0,
+                                                            accent,
+                                                        );
+                                                        let bar1_w = (inner_width - 96.0).max(20.0);
+                                                        let bar2_w = (inner_width - 106.0).max(16.0);
+                                                        ui.painter().rect_filled(
+                                                            egui::Rect::from_min_size(
+                                                                preview.min + Vec2::new(88.0, 7.0),
+                                                                Vec2::new(bar1_w, 4.0),
+                                                            ),
+                                                            2.0,
+                                                            ThemeColors::color(palette.text),
+                                                        );
+                                                        ui.painter().rect_filled(
+                                                            egui::Rect::from_min_size(
+                                                                preview.min + Vec2::new(88.0, 16.0),
+                                                                Vec2::new(bar2_w, 4.0),
+                                                            ),
+                                                            2.0,
+                                                            ThemeColors::color(palette.muted_text),
+                                                        );
+                                                        ui.add_space(5.0);
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(choice.label())
+                                                                    .strong(),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    })
+                                            },
+                                        );
                                         if ui
                                             .interact(
-                                                frame.response.rect,
+                                                cell.response.rect,
                                                 ui.id().with(("theme_card", index)),
                                                 egui::Sense::click(),
                                             )
@@ -2642,8 +2740,10 @@ impl eframe::App for App {
                                                 );
                                             }
                                         }
-                                }
-                            });
+                                    }
+                                });
+                                ui.add_space(spacing);
+                            }
 
                             if self.theme_config.choice == ThemeChoice::Custom {
                                 ui.add_space(14.0);
@@ -2742,20 +2842,6 @@ impl eframe::App for App {
                         });
                 });
         } else if self.section == 4 {
-            egui::TopBottomPanel::bottom("settings_status")
-                .frame(
-                    egui::Frame::default()
-                        .fill(ctx.style().visuals.window_fill)
-                        .inner_margin(egui::Margin::symmetric(16.0, 6.0)),
-                )
-                .show(ctx, |ui| {
-                    let color = if is_error_status(&self.status) {
-                        ui.visuals().error_fg_color
-                    } else {
-                        ui.visuals().weak_text_color()
-                    };
-                    ui.label(RichText::new(&self.status).small().color(color));
-                });
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::same(16.0)),
@@ -3261,20 +3347,6 @@ impl eframe::App for App {
                             },
                         );
                     }
-                    ui.with_layout(egui::Layout::bottom_up(Align::Min), |ui| {
-                        ui.label(
-                            RichText::new(&self.status)
-                                .small()
-                                .color(ui.visuals().weak_text_color()),
-                        );
-                        if let Some(path) = self.downloads.first() {
-                            ui.label(
-                                RichText::new(format!("Dernier téléchargement · {path}"))
-                                    .small()
-                                    .color(Color32::from_rgb(113, 211, 167)),
-                            );
-                        }
-                    });
                 });
         }
         if previous_section == 4 && self.section != 4 {
