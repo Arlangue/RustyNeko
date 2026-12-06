@@ -237,7 +237,7 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(scheduler_state.config.poll_interval).await;
-                let report = perform_check(&scheduler_state).await;
+                let report = perform_check(&scheduler_state, None).await;
                 println!(
                     "Scheduled manga check: {} updated, {} unchanged, {} downloaded, {} errors",
                     report.updated,
@@ -1028,11 +1028,25 @@ fn normalize_uuid(value: &str) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("invalid UUID"))
 }
 
-async fn check_bookmarks(State(state): State<AppState>) -> impl IntoResponse {
-    (StatusCode::OK, Json(perform_check(&state).await))
+/// A dashboard request can opt into downloading found chapters for this run.
+/// The server setting or an explicit `download: true` enables it; `download: false`
+/// can scope a check down but never silently overrides `RUSTYNEKO_AUTO_DOWNLOAD`.
+#[derive(Deserialize, Default)]
+struct CheckRequest {
+    #[serde(default)]
+    download: Option<bool>,
 }
 
-async fn perform_check(state: &AppState) -> CheckReport {
+async fn check_bookmarks(
+    State(state): State<AppState>,
+    body: Option<Json<CheckRequest>>,
+) -> impl IntoResponse {
+    let opt_in = body.and_then(|Json(request)| request.download);
+    (StatusCode::OK, Json(perform_check(&state, opt_in).await))
+}
+
+async fn perform_check(state: &AppState, auto_download: Option<bool>) -> CheckReport {
+    let auto_download = auto_download.unwrap_or(state.config.auto_download);
     let _request_gate = state.request_gate.lock().await;
     let mut list = state.bookmarks.lock().await;
     let mut report = CheckReport {
@@ -1130,7 +1144,7 @@ async fn perform_check(state: &AppState) -> CheckReport {
         let mut new_chapters = chapters[..old_index].to_vec();
         new_chapters.reverse(); // oldest first, preserving reading order
         let mut completed = true;
-        if state.config.auto_download {
+        if auto_download {
             for chapter in &new_chapters {
                 if crate::archive::has_downloaded_chapter(
                     &state.config.download_dir,
