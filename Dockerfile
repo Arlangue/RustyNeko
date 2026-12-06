@@ -1,4 +1,4 @@
-# Build a small headless-only binary for NAS deployment.
+# Build the headless service for Linux containers.
 FROM rust:1-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -17,7 +17,7 @@ COPY --from=builder /src/target/release/rustyneko /usr/local/bin/rustyneko
 ENV HAKUNEKO_DATA_DIR=/config \
     HAKUNEKO_DOWNLOAD_DIR=/downloads \
     HAKUNEKO_POLL_SECONDS=900 \
-    HAKUNEKO_AUTO_DOWNLOAD=true \
+    HAKUNEKO_AUTO_DOWNLOAD=false \
     HAKUNEKO_EXPORT_CBZ=true \
     HAKUNEKO_REQUEST_DELAY_MS=1200 \
     RUST_LOG=info

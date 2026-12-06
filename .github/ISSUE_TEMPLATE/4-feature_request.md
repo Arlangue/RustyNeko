@@ -1,23 +1,20 @@
 ---
-name: 🚀 Feature request
-about: Suggest an idea for this project
+name: Feature request
+about: Suggest an improvement to RustyNeko
 title: "[Feature]"
 labels: Enhancement
-assignees: ''
-
 ---
 
-**Is your feature request related to a problem? Please describe.**
-A clear and concise description of what the problem is. Ex. I'm always frustrated when [...]
+## Use case
 
-**Describe the solution you'd like**
-A clear and concise description of what you want to happen.
+Describe what you are trying to do and how the current behavior falls short.
 
-**Describe alternatives you've considered**
-A clear and concise description of any alternative solutions or features you've considered.
+## Desired behavior
 
-**Context (please complete the following information):**
- - Your current HakuNeko Version [e.g. 6.17]
+Describe the change and which interface it affects (desktop, CLI, headless web
+dashboard, or agent API). For automation requests, include an example command or
+workflow.
 
-**Additional context**
-Add any other context or screenshots about the feature request here.
+## Environment
+
+Provide your RustyNeko version or Git commit, if relevant.

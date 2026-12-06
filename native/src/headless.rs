@@ -84,7 +84,7 @@ impl HeadlessConfig {
         };
         Self {
             poll_interval: Duration::from_secs(seconds),
-            auto_download: env_bool("HAKUNEKO_AUTO_DOWNLOAD", true),
+            auto_download: env_bool("HAKUNEKO_AUTO_DOWNLOAD", false),
             download_dir: std::env::var_os("HAKUNEKO_DOWNLOAD_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("/downloads")),
@@ -1145,7 +1145,7 @@ async fn perform_check(state: &AppState) -> CheckReport {
                         &bookmark.title,
                         &chapter.title,
                         "already-downloaded",
-                        "Chapitre déjà présent sur le NAS",
+                        "Chapitre déjà disponible localement",
                     )
                     .await;
                     continue;
@@ -2168,7 +2168,7 @@ mod library_reader_tests {
     }
 
     #[test]
-    fn nas_dashboard_stays_focused_on_downloads_and_administration() {
+    fn web_dashboard_stays_focused_on_downloads_and_administration() {
         assert!(HTML.contains("id=\"page-library\""));
         assert!(HTML.contains("id=\"page-admin\""));
         assert!(HTML.contains("Ajouter un manga"));

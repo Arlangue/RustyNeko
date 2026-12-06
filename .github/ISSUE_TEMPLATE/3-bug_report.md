@@ -1,34 +1,23 @@
 ---
-name: 🐞 Bug report
-about: Create a report to help us improve (issues not related to a connector)
+name: Bug report
+about: Report a RustyNeko bug unrelated to a specific connector
 title: "[Bug]"
 labels: Bug
-assignees: ''
-
 ---
 
-**Did you read [the troubleshooting guide](https://hakuneko.download/docs/troubleshoot/)**
-Yes/No
+## What happened?
 
-**Describe the bug**
-A clear and concise description of what the bug is.
+Describe the actual and expected behavior and provide the steps to reproduce it.
 
-**To Reproduce**
-Steps to reproduce the behavior:
-1. Go to '...'
-2. Click on '....'
-3. Scroll down to '....'
-4. See error
+## Environment
 
-**Expected behavior**
-A clear and concise description of what you expected to happen.
+- RustyNeko version or Git commit
+- Operating system and architecture
+- Interface (desktop, CLI, or headless HTTP API)
+- Deployment (native binary or Docker)
+- Command, endpoint, or screen involved
 
-**Screenshots**
-If applicable, add screenshots to help explain your problem.
+## Evidence
 
-**Context (please complete the following information):**
- - OS: [e.g. Windows10]
- - HakuNeko Version [e.g. 6.17]
-
-**Additional context**
-Add any other context about the problem here.
+Include relevant logs or screenshots. Remove credentials and personal data.
+For a security issue, follow the [security policy](https://github.com/Arlangue/RustyNeko/blob/main/SECURITY.md).

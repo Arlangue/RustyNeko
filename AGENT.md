@@ -38,12 +38,37 @@ The single `rustyneko` binary exposes multiple modes via `clap`
 | :--- | :--- | :--- | :--- |
 | **Desktop GUI** | `cargo run -p rustyneko -- ui` | `gui` (default) | Native `eframe` / `egui` 0.29 UI (library, search, discovery, CBZ downloads, built-in reader, themes). |
 | **Direct CBZ Reader** | `cargo run -p rustyneko -- read <path.cbz>` | `gui` (default) | Opens a `.cbz` archive or chapter directory directly in the lightweight `egui` reader. |
-| **Headless / NAS Server** | `cargo run --no-default-features -p rustyneko -- headless --bind 127.0.0.1:8765` | none (`--no-default-features`) | `axum` HTTP server + periodic scheduler + embedded SPA dashboard + lightweight web CBZ reader. |
+| **Headless Server** | `cargo run --no-default-features -p rustyneko -- headless --bind 127.0.0.1:8765` | none (`--no-default-features`) | `axum` HTTP server + periodic scheduler + embedded web dashboard and JSON API. |
 | **CLI** | `search`, `chapters`, `download [--cbz]`, `mihon-repo`, `import-tachibk` | none | Terminal commands supporting `--provider weebcentral\|mangadex\|mangapill\|kagane\|mangadot`. |
 
 ---
 
-## 3. Rust Source Map (`native/src/`)
+## 3. Operating RustyNeko from an agent
+
+An agent with terminal access can use the native CLI to search sources, list
+chapters, or download a chapter to a chosen directory. Run `rustyneko --help` or
+`rustyneko <command> --help` for parameters and provider options.
+
+An HTTP client can control the headless service started from the binary or
+with Docker. Use the JSON responses for agent workflows.
+
+| Request | Purpose |
+| --- | --- |
+| `GET /api/health` | Read health and active settings |
+| `GET /api/search?q=One%20Piece&provider=weebcentral` | Search a connector by title |
+| `GET /api/bookmarks` | List followed series |
+| `POST /api/bookmarks` | Follow a series with JSON fields `title`, `url`, and `provider` |
+| `DELETE /api/bookmarks/:provider/:id` | Remove a followed series by provider and series ID |
+| `POST /api/check` | Check followed titles and download updates if enabled |
+| `GET /api/activity` | Read recent check and download activity |
+| `GET /api/library` | List downloaded CBZ archives |
+| `GET /api/library/pages`, `GET /api/library/page` | Inspect an archive's pages using the series and chapter filenames |
+
+See the [Docker guide](docs/DOCKER.md) for deployment and API access.
+
+---
+
+## 4. Rust Source Map (`native/src/`)
 
 | File | Responsibility |
 | :--- | :--- |
@@ -60,43 +85,44 @@ The single `rustyneko` binary exposes multiple modes via `clap`
 | `mihon.rs` | Pure-Rust Protobuf wire decoder for Mihon repositories (`index.pb` Keiyoushi / `index.min.json`) and `.tachibk` (`.proto.gz`) backup import. |
 | `reader.rs` | Native reader state (`ReaderState` for folders and `.cbz` with current-page memory cache, `Contain`/`Width`/`Original` fit modes) and reading progress persistence (`ProgressStore`). *(Gated by `#[cfg(feature = "gui")]`)* |
 | `theme.rs` | 6 dark presets + custom palette persisted in `theme.json`. *(Gated by `#[cfg(feature = "gui")]`)* |
-| `gui.rs` | Full `eframe`/`egui` desktop app (~4,540 lines): UI state, dedicated worker thread, chapter/discovery caches, notifications, library/search/settings/reader views. *(Gated by `#[cfg(feature = "gui")]`)* |
-| `headless.rs` | `axum` HTTP server for NAS/Docker: `/api/health`, `/api/bookmarks`, `/api/bookmarks/import`, `/api/bookmarks/import-tachibk`, `/api/mihon/extensions`, `/api/search`, `/api/activity`, `/api/check`, `/api/library`, `/api/library/pages`, `/api/library/page` + `tokio` scheduler. |
-| `headless.html` | Embedded SPA web UI (library, search, lightweight CBZ reader, admin/import & Mihon catalog). |
+| `gui.rs` | Native `eframe`/`egui` desktop app: UI state, request workers, chapter/discovery caches, notifications, library/search/settings/reader views. *(Gated by `#[cfg(feature = "gui")]`)* |
+| `headless.rs` | Headless `axum` HTTP server: `/api/health`, `/api/bookmarks`, `/api/bookmarks/import`, `/api/bookmarks/import-tachibk`, `/api/mihon/extensions`, `/api/search`, `/api/activity`, `/api/check`, `/api/library`, `/api/library/pages`, `/api/library/page` + `tokio` scheduler. |
+| `headless.html` | Embedded web dashboard for library, search, activity, and administration. |
 
 ---
 
-## 4. Storage, Configuration & Deployment
+## 5. Storage, Configuration & Deployment
 
 - **Desktop GUI**:
-  - Bookmarks, preferences (`preferences.json`), discovery cache (`discovery.json`), notifications, and progress (`reading-progress.json`) are stored in `dirs_next::data_local_dir()/RustyNeko`; themes live in `config_dir()/RustyNeko/theme.json`.
+  - Bookmarks, discovery caches, notifications, and reading progress live under `data_local_dir()/RustyNeko`. Preferences and themes live under `config_dir()/RustyNeko`.
+  - English is used until a language is selected. Automatic checks run every 60 minutes by default. Automatic downloads are opt-in. The Linux desktop uses `notify-send` to deliver notifications.
   - Downloads are organized per series: `<download_dir>/<Series>/<Chapter>.cbz` (or `<Chapter>/` folder when CBZ export is disabled).
-- **Headless / Docker / Synology**:
+- **Headless service and Docker**:
   - `HAKUNEKO_*` environment variables:
     - `HAKUNEKO_DATA_DIR` (container default `/config`)
     - `HAKUNEKO_DOWNLOAD_DIR` (container default `/downloads`)
     - `HAKUNEKO_POLL_SECONDS` (`900` in `Dockerfile`/`docker-compose.yml`, `21600` in `HeadlessConfig::from_env`, `0` disables the scheduler)
-    - `HAKUNEKO_AUTO_DOWNLOAD` (`true`/`false`)
+    - `HAKUNEKO_AUTO_DOWNLOAD` (defaults to `false`)
     - `HAKUNEKO_EXPORT_CBZ` (`true`/`false`)
     - `HAKUNEKO_REQUEST_DELAY_MS` (enforced floor: `900` ms)
-  - Containerization: `Dockerfile` (multi-stage `rust:1-bookworm` → `debian:bookworm-slim`, non-root user `10001:10001`), `docker-compose.yml`, guide in `docs/SYNOLOGY_DOCKER.md`.
+  - Containerization: `Dockerfile` (multi-stage `rust:1-bookworm` → `debian:bookworm-slim`, non-root user `10001:10001`), `docker-compose.yml`, guide in `docs/DOCKER.md`.
 
 ---
 
-## 5. Mandatory Rules & Invariants
+## 6. Mandatory Rules & Invariants
 
 1. **No anti-bot / CAPTCHA bypassing**: If a site returns an interstitial (Cloudflare, "Verify you are human", etc.), the request **must stop cleanly** with a clear error (`validate_site_response` / `validate_response`).
 2. **Respectful request pacing**: Requests remain sequential with delays (≥ 900 ms for WeebCentral/MangaPill, ≥ 1,600 ms for MangaDex, honoring `Retry-After` on HTTP 429).
 3. **URL and path safety**:
    - Accept `https://` only and strictly validate allowed hosts per connector (`Provider::from_series_url`, `ensure_at_home_host`).
    - Always sanitize series/chapter names via `archive::safe_path_component` before touching disk.
-   - In the web CBZ reader (`headless.rs`), `resolve_cbz_path` rejects `.`, `..`, `/`, `\`, and non-`.cbz` filenames to prevent path traversal outside `download_dir`.
+   - In the headless CBZ API (`headless.rs`), `resolve_cbz_path` rejects `.`, `..`, `/`, `\`, and non-`.cbz` filenames to prevent path traversal outside `download_dir`.
 4. **MangaDex web policy**: Never expose or hotlink MangaDex cover URLs to the web dashboard (`cover_url = None`).
 5. **Atomic writes**: CBZ files are built outside the library (`tempfile`) and validated (`validate_generated_pages`) before `persist`; `bookmarks.json` writes via `.json.tmp` + `sync_all` + `rename`.
 
 ---
 
-## 6. Verification Commands
+## 7. Verification Commands
 
 Run before any validation or commit (aligned with `.github/workflows/rust-native.yml`):
 
@@ -111,7 +137,7 @@ cargo clippy --locked --all-targets --no-default-features -p rustyneko -- -D war
 # Desktop unit tests and build
 cargo test --locked -p rustyneko
 
-# Headless tests and build (no GUI dependencies, NAS/Linux target)
+# Headless tests and build (no GUI dependencies)
 cargo test --locked -p rustyneko --no-default-features
 cargo check --locked --no-default-features -p rustyneko
 ```
@@ -120,7 +146,7 @@ cargo check --locked --no-default-features -p rustyneko
 
 ---
 
-## 7. Adding a New Manga Connector
+## 8. Adding a New Manga Connector
 
 1. Add the variant to `Provider` (`native/src/provider.rs`) with strict HTTPS series and chapter URL validation.
 2. Create `native/src/<source>.rs` containing typed network calls and side-effect-free HTML/JSON parsers (with anti-bot detection).
@@ -132,10 +158,11 @@ cargo check --locked --no-default-features -p rustyneko
 
 ---
 
-## 8. Known Technical Debt
+## 9. Known Technical Debt
 
-- **Desktop CPU/GPU idle usage**: `gui.rs` currently calls `ctx.request_repaint_after(Duration::from_millis(120))` unconditionally every frame; replacing this with event-driven `ctx.request_repaint()` from the worker thread will drop idle CPU/GPU to ~0%.
-- **Download pipeline consolidation**: Page-by-page download logic is shared via `downloader.rs` (`download_pages`); minor duplication remains around CBZ creation helpers (`create_cbz_with_credits` in `headless.rs` vs `archive::create_cbz_from_dir`).
-- **`gui.rs` size** (~4,540 lines): Should be split into submodules (`state`, `worker`, `views`).
-- **MangaDex language filter mismatch**: `main.rs` and `gui.rs` filter on `Some("en")`, while `headless.rs` passes `None` (all languages).
-- **Minor `dead_code` warnings** on unused metadata fields/helpers.
+- **Desktop module size**: `gui.rs` contains UI state, rendering, and worker
+  dispatch. Keep behavior covered as those responsibilities are extracted.
+- **Download pipeline**: Page transfer and archive publication share common
+  helpers. Some connector-specific paths still duplicate orchestration.
+- **MangaDex filtering**: Desktop and CLI request English chapters. The
+  headless server defaults to English and supports a configurable language.

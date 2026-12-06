@@ -3,15 +3,15 @@ use std::cell::Cell;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Language {
-    #[default]
     #[serde(rename = "fr")]
     French,
+    #[default]
     #[serde(rename = "en")]
     English,
 }
 
 thread_local! {
-    static LANGUAGE: Cell<Language> = const { Cell::new(Language::French) };
+    static LANGUAGE: Cell<Language> = const { Cell::new(Language::English) };
 }
 
 pub fn set_language(language: Language) {

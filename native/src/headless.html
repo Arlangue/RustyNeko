@@ -11,9 +11,9 @@ main{max-width:1450px;margin:auto;padding:36px 5vw 70px}.page{display:none}.page
 @media(max-width:700px){header{padding:0 16px}.tag,.online{display:none}.nav{margin-left:auto}main{padding:25px 16px 50px}.hero{align-items:start;flex-direction:column}.metrics{grid-template-columns:1fr}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.admin-grid{grid-template-columns:1fr}.config{grid-template-columns:1fr;gap:2px}.config dd{margin-bottom:10px}.activity-row{align-items:start}.state{white-space:nowrap}}
 .reader-toolbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:14px}.reader-toolbar select{min-width:160px}.reader-stage{background:#0b0d12;border:1px solid var(--line);border-radius:14px;min-height:60vh;display:flex;align-items:center;justify-content:center;padding:12px;overflow:auto;position:relative;cursor:pointer}.reader-stage img{display:block;max-width:100%;max-height:82vh;object-fit:contain;border-radius:6px;user-select:none}.reader-stage.fit-width img{width:100%;max-height:none}.reader-stage.fit-original img{max-width:none;max-height:none}.reader-nav{display:flex;align-items:center;gap:8px;margin-left:auto}
 </style></head>
-<body><header><span class="logo">◈</span><span class="brand">RUSTYNEKO</span><span class="tag">MANGA · NAS</span><nav class="nav"><button id="nav-library" class="active" onclick="showPage('library')">Bibliothèque</button><button id="nav-admin" onclick="showPage('admin')">Admin</button></nav><div class="right"><span class="online" id="header-health">● WEBCENTRAL</span></div></header>
+<body><header><span class="logo">◈</span><span class="brand">RUSTYNEKO</span><span class="tag">MANGA · WEB</span><nav class="nav"><button id="nav-library" class="active" onclick="showPage('library')">Bibliothèque</button><button id="nav-admin" onclick="showPage('admin')">Admin</button></nav><div class="right"><span class="online" id="header-health">● WEBCENTRAL</span></div></header>
 <main>
-<section class="page active" id="page-library"><section class="hero"><div><h1>Votre bibliothèque</h1><p>Suivi des séries, nouveautés et téléchargements depuis votre NAS.</p></div><button id="check" onclick="checkUpdates()">↻ &nbsp; Vérifier les nouveautés</button></section>
+<section class="page active" id="page-library"><section class="hero"><div><h1>Votre bibliothèque</h1><p>Suivi des séries, nouveautés et téléchargements.</p></div><button id="check" onclick="checkUpdates()">↻ &nbsp; Vérifier les nouveautés</button></section>
 <section class="metrics"><div class="metric"><small>SÉRIES SUIVIES</small><b id="count">—</b></div><div class="metric"><small>PLANIFICATEUR</small><b id="schedule">—</b></div><div class="metric"><small>TÉLÉCHARGEMENT AUTO</small><b id="automation">—</b></div></section>
 <section class="panel"><div class="section-title" style="margin-top:0"><h2>Ajouter un manga</h2><span>Recherche sur le catalogue sélectionné</span></div><form class="searchbar" onsubmit="searchManga(event)"><select id="provider" class="input"><option value="weebcentral">WeebCentral</option><option value="mangadex">MangaDex</option><option value="mangapill">MangaPill</option><option value="kagane">Kagane</option><option value="mangadot">MangaDot</option></select><input id="query" class="input" placeholder="Titre du manga" maxlength="200" autocomplete="off"><button id="search-button">Rechercher</button></form><div class="grid" id="results"></div><div class="status" id="search-status"></div></section>
 <section><div class="section-title"><h2>Mangas suivis</h2><span id="subcount"></span></div><div class="grid" id="cards"></div><div class="status" id="status">Chargement…</div></section>
@@ -22,13 +22,13 @@ main{max-width:1450px;margin:auto;padding:36px 5vw 70px}.page{display:none}.page
 </main>
 <script>
 
-const language = localStorage.getItem('rustyneko-language') === 'en' ? 'en' : 'fr';
+const language = localStorage.getItem('rustyneko-language') === 'fr' ? 'fr' : 'en';
 const t = (fr, en) => language === 'en' ? en : fr;
 const staticTranslations = new Map(Object.entries({
     "RustyNeko · Bibliothèque": "RustyNeko · Library",
     "Bibliothèque": "Library",
     "Votre bibliothèque": "Your library",
-    "Suivi des séries, nouveautés et téléchargements depuis votre NAS.": "Track series, releases and downloads from your NAS.",
+    "Suivi des séries, nouveautés et téléchargements.": "Track series, releases and downloads.",
     "↻ Vérifier les nouveautés": "↻   Check for updates",
     "SÉRIES SUIVIES": "FOLLOWED SERIES",
     "PLANIFICATEUR": "SCHEDULE",
@@ -117,7 +117,7 @@ const statusTranslations = new Map([
     ['Référence initialisée, historique ignoré', 'Baseline set. Older chapters skipped.'],
     ['Aucun nouveau chapitre', 'No new chapters'],
     ['Marqueur introuvable, référence réinitialisée sans historique', 'Previous chapter unavailable. Baseline reset.'],
-    ['Chapitre déjà présent sur le NAS', 'Chapter already on the NAS'],
+    ['Chapitre déjà disponible localement', 'Chapter already available locally'],
     ['Téléchargement en cours', 'Downloading'],
     ['Chapitre téléchargé', 'Chapter downloaded'],
     ['Échec partiel : le prochain contrôle réessaiera', 'Partial failure. The next check will retry.'],

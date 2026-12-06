@@ -298,6 +298,7 @@ struct Preferences {
     #[serde(default)]
     series_directories: HashMap<String, String>,
     auto_scan_enabled: bool,
+    auto_download: bool,
     auto_scan_interval_minutes: u64,
     desktop_notifications: bool,
 }
@@ -313,6 +314,7 @@ impl Default for Preferences {
             bookmarks_file: String::new(),
             series_directories: HashMap::new(),
             auto_scan_enabled: true,
+            auto_download: false,
             auto_scan_interval_minutes: 60,
             desktop_notifications: true,
         }
@@ -476,6 +478,7 @@ struct App {
     scan_found_new_count: usize,
     next_scan: Instant,
     auto_scan_enabled: bool,
+    auto_download: bool,
     auto_scan_interval_minutes: u64,
     desktop_notifications: bool,
     notifications_open: bool,
@@ -721,6 +724,7 @@ impl App {
             scan_found_new_count: 0,
             next_scan: Instant::now() + Duration::from_secs(auto_scan_interval_minutes * 60),
             auto_scan_enabled,
+            auto_download: preferences.auto_download,
             auto_scan_interval_minutes,
             desktop_notifications,
             notifications_open: false,
@@ -1014,42 +1018,12 @@ impl App {
                 .map(|b| b.latest_id.as_str())
                 .unwrap_or(series.latest_id.as_str());
             let missing = missing_new_chapters(&cached.chapters, series.provider, bookmark_marker);
-            for chapter in missing.into_iter().rev() {
-                let already_active = self
-                    .queue
-                    .iter()
-                    .any(|entry| entry.url == chapter.url && entry.state.active());
-                if already_active {
-                    continue;
-                }
-                let queued = self.download_jobs.send(Job::Download {
-                    provider: chapter.provider,
-                    url: chapter.url.clone(),
-                    series_url: series.url.clone(),
-                    series_title: series.title.clone(),
-                    chapter_title: chapter.title.clone(),
-                    scanlation_group_id: chapter.scanlation_group_id.clone(),
-                    scanlation_group_name: chapter.scanlation_group_name.clone(),
-                });
-                self.queue.retain(|entry| entry.url != chapter.url);
-                self.queue.push(DownloadEntry {
-                    url: chapter.url.clone(),
-                    title: format!("{} · {}", series.title, chapter.title),
-                    pages: None,
-                    state: if queued.is_ok() {
-                        queued_count += 1;
-                        DownloadState::Queued
-                    } else {
-                        DownloadState::Failed(
-                            text(
-                                "File de téléchargement indisponible",
-                                "The download queue is unavailable",
-                            )
-                            .into(),
-                        )
-                    },
-                });
-            }
+            queued_count += Self::queue_new_chapters(
+                &self.download_jobs,
+                &mut self.queue,
+                &series,
+                missing.into_iter(),
+            );
         }
         self.status = if queued_count > 0 {
             localized_format!(
@@ -1063,6 +1037,51 @@ impl App {
             )
             .into()
         };
+    }
+
+    fn queue_new_chapters<'a>(
+        jobs: &Sender<Job>,
+        queue: &mut Vec<DownloadEntry>,
+        series: &Series,
+        chapters: impl DoubleEndedIterator<Item = &'a Chapter>,
+    ) -> usize {
+        let mut queued_count = 0;
+        for chapter in chapters.rev() {
+            let already_active = queue
+                .iter()
+                .any(|entry| entry.url == chapter.url && entry.state.active());
+            if already_active {
+                continue;
+            }
+            let queued = jobs.send(Job::Download {
+                provider: chapter.provider,
+                url: chapter.url.clone(),
+                series_url: series.url.clone(),
+                series_title: series.title.clone(),
+                chapter_title: chapter.title.clone(),
+                scanlation_group_id: chapter.scanlation_group_id.clone(),
+                scanlation_group_name: chapter.scanlation_group_name.clone(),
+            });
+            queue.retain(|entry| entry.url != chapter.url);
+            queue.push(DownloadEntry {
+                url: chapter.url.clone(),
+                title: format!("{} · {}", series.title, chapter.title),
+                pages: None,
+                state: if queued.is_ok() {
+                    queued_count += 1;
+                    DownloadState::Queued
+                } else {
+                    DownloadState::Failed(
+                        text(
+                            "File de téléchargement indisponible",
+                            "The download queue is unavailable",
+                        )
+                        .into(),
+                    )
+                },
+            });
+        }
+        queued_count
     }
 
     fn check_favorites(&mut self) {
@@ -1109,6 +1128,7 @@ impl App {
         let mut notification_changed;
         let notification_added;
         let mut bookmark_changed = false;
+        let mut download = None;
         {
             let Some(bookmark) = self.bookmarks.iter_mut().find(|series| series.url == url) else {
                 return;
@@ -1141,7 +1161,6 @@ impl App {
                             "Could not save new chapters: {error}"
                         )
                     );
-                    return;
                 }
             }
             if (bookmark.latest_id.is_empty() || missing.is_empty())
@@ -1151,6 +1170,17 @@ impl App {
                 bookmark.latest = latest.title.clone();
                 bookmark_changed = true;
             }
+            if self.auto_download && has_missing_chapters {
+                download = Some((bookmark.clone(), missing));
+            }
+        }
+        if let Some((series, chapters)) = download {
+            Self::queue_new_chapters(
+                &self.download_jobs,
+                &mut self.queue,
+                &series,
+                chapters.into_iter(),
+            );
         }
         if bookmark_changed {
             save_bookmarks(&self.bookmarks_path, &self.bookmarks);
@@ -1195,7 +1225,25 @@ impl App {
         }
     }
 
+    fn finish_series_scan(&mut self) {
+        self.scan_pending = self.scan_pending.saturating_sub(1);
+        if self.scan_pending == 0 {
+            self.scan_total = 0;
+            self.record_scan_finished();
+        }
+    }
+
     fn record_scan_finished(&mut self) {
+        if self.desktop_notifications && self.scan_found_new_count > 0 {
+            send_desktop_notification(
+                text("RustyNeko — Nouveaux chapitres", "RustyNeko — New chapters"),
+                &localized_format!(
+                    "{} manga(s) ont de nouveaux chapitres disponibles.",
+                    "New chapters are available for {} manga.",
+                    self.scan_found_new_count
+                ),
+            );
+        }
         if !scan_succeeded(self.scan_errors) {
             self.status = localized_format!(
                 "Vérification terminée avec {} échec(s) · dernière vérification réussie conservée",
@@ -1208,16 +1256,6 @@ impl App {
         self.next_scan =
             Instant::now() + Duration::from_secs(self.auto_scan_interval_minutes.max(1) * 60);
         self.verified_this_session = true;
-        if self.desktop_notifications && self.scan_found_new_count > 0 {
-            send_windows_notification(
-                text("RustyNeko — Nouveaux chapitres", "RustyNeko — New chapters"),
-                &localized_format!(
-                    "{} manga(s) ont de nouveaux chapitres disponibles.",
-                    "New chapters are available for {} manga.",
-                    self.scan_found_new_count
-                ),
-            );
-        }
         if let Err(error) = save_last_scan(&last_scan_path(), self.last_scan_at) {
             eprintln!(
                 "{}",
@@ -1387,6 +1425,7 @@ impl App {
         self.request_delays = delays;
         self.export_cbz = imported.export_cbz;
         self.auto_scan_enabled = imported.auto_scan_enabled;
+        self.auto_download = imported.auto_download;
         self.auto_scan_interval_minutes = imported.auto_scan_interval_minutes.clamp(1, 1440);
         self.desktop_notifications = imported.desktop_notifications;
         self.next_scan = Instant::now() + Duration::from_secs(self.auto_scan_interval_minutes * 60);
@@ -1433,6 +1472,7 @@ impl App {
             bookmarks_file: self.bookmarks_path.display().to_string(),
             series_directories: self.series_directories.lock().unwrap().clone(),
             auto_scan_enabled: self.auto_scan_enabled,
+            auto_download: self.auto_download,
             auto_scan_interval_minutes: self.auto_scan_interval_minutes,
             desktop_notifications: self.desktop_notifications,
         }
@@ -1798,14 +1838,10 @@ impl App {
                     mut chapters,
                 } => {
                     self.chapter_requests_in_flight.remove(&series_url);
-                    if scan {
-                        self.scan_pending = self.scan_pending.saturating_sub(1);
-                        if self.scan_pending == 0 {
-                            self.scan_total = 0;
-                            self.record_scan_finished();
-                        }
-                    }
                     if self.effective_output_directory(&series_url) != output_directory {
+                        if scan {
+                            self.finish_series_scan();
+                        }
                         continue;
                     }
                     for chapter in chapters.iter_mut().filter(|chapter| !chapter.downloaded) {
@@ -1845,15 +1881,14 @@ impl App {
                             chapters,
                         },
                     );
+                    if scan {
+                        self.finish_series_scan();
+                    }
                 }
                 Message::ScanFailed(series_url, error) => {
                     self.chapter_requests_in_flight.remove(&series_url);
-                    self.scan_pending = self.scan_pending.saturating_sub(1);
                     self.scan_errors += 1;
-                    if self.scan_pending == 0 {
-                        self.scan_total = 0;
-                        self.record_scan_finished();
-                    }
+                    self.finish_series_scan();
                     if self
                         .selected
                         .as_ref()
@@ -3756,8 +3791,19 @@ impl eframe::App for App {
                                     }
                                     if ui
                                         .checkbox(
+                                            &mut self.auto_download,
+                                            text("Télécharger automatiquement les nouveaux chapitres", "Automatically download new chapters"),
+                                        )
+                                        .changed()
+                                    {
+                                        if let Err(error) = self.persist_preferences() {
+                                            self.status = error;
+                                        }
+                                    }
+                                    if ui
+                                        .checkbox(
                                             &mut self.desktop_notifications,
-                                            text("Notifier sur Windows lors de nouveaux chapitres", "Send Windows notifications for new chapters"),
+                                            text("Notifier sur le bureau lors de nouveaux chapitres", "Send desktop notifications for new chapters"),
                                         )
                                         .changed()
                                     {
@@ -4103,7 +4149,7 @@ impl eframe::App for App {
                                     order.label(),
                                     next.label(),
                                 );
-                                let response = ui.small_button(order.icon()).on_hover_text(&label);
+                                let response = order.button(ui).on_hover_text(&label);
                                 response.widget_info(|| {
                                     egui::WidgetInfo::labeled(
                                         egui::WidgetType::Button,
@@ -4322,12 +4368,38 @@ impl ChapterOrder {
         }
     }
 
-    fn icon(self) -> &'static str {
+    fn button(self, ui: &mut egui::Ui) -> egui::Response {
+        let response = ui.add_sized([32.0, 24.0], egui::Button::new(""));
+        let center = response.rect.center() + Vec2::new(-5.0, 0.0);
+        let color = ui.style().interact(&response).fg_stroke.color;
+        let stroke = Stroke::new(1.5_f32, color);
+        let down = matches!(self, Self::Connector | Self::Alphabetical);
+        let direction = if down { 1.0 } else { -1.0 };
+        let tip = center + Vec2::new(0.0, direction * 5.0);
+        let base = center - Vec2::new(0.0, direction * 5.0);
+        let wings = center + Vec2::new(0.0, direction * 1.5);
+        let painter = ui.painter();
+        painter.line_segment([base, tip], stroke);
+        painter.line_segment([wings + Vec2::new(-3.0, 0.0), tip], stroke);
+        painter.line_segment([wings + Vec2::new(3.0, 0.0), tip], stroke);
         match self {
-            Self::Connector => "↓",
-            Self::ReverseConnector => "↑",
-            Self::Alphabetical | Self::ReverseAlphabetical => self.label(),
+            Self::Connector | Self::ReverseConnector => {
+                for (offset, width) in [(-4.0, 7.0), (0.0, 5.0), (4.0, 3.0)] {
+                    let start = center + Vec2::new(6.0, offset);
+                    painter.line_segment([start, start + Vec2::new(width, 0.0)], stroke);
+                }
+            }
+            Self::Alphabetical | Self::ReverseAlphabetical => {
+                painter.text(
+                    center + Vec2::new(9.0, 0.0),
+                    egui::Align2::CENTER_CENTER,
+                    if down { "A" } else { "Z" },
+                    egui::FontId::proportional(11.0),
+                    color,
+                );
+            }
         }
+        response
     }
 
     fn apply(self, chapters: &mut [&Chapter]) {
@@ -4832,7 +4904,7 @@ fn save_preferences_to(path: &Path, value: &Preferences) -> Result<(), String> {
     Ok(())
 }
 #[cfg(target_os = "windows")]
-fn send_windows_notification(title: &str, body: &str) {
+fn send_desktop_notification(title: &str, body: &str) {
     use std::os::windows::process::CommandExt as _;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let escape = |value: &str| value.replace('\'', "''");
@@ -4865,8 +4937,24 @@ fn send_windows_notification(title: &str, body: &str) {
     });
 }
 
-#[cfg(not(target_os = "windows"))]
-fn send_windows_notification(_title: &str, _body: &str) {}
+#[cfg(target_os = "linux")]
+fn send_desktop_notification(title: &str, body: &str) {
+    let title = title.to_owned();
+    let body = body.to_owned();
+    thread::spawn(move || {
+        match std::process::Command::new("notify-send")
+            .args(["--app-name=RustyNeko", "--", &title, &body])
+            .status()
+        {
+            Ok(status) if status.success() => {}
+            Ok(status) => eprintln!("notify-send exited with {status}"),
+            Err(error) => eprintln!("Could not send desktop notification: {error}"),
+        }
+    });
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn send_desktop_notification(_title: &str, _body: &str) {}
 
 fn format_request_error(error: reqwest::Error) -> String {
     if error.is_timeout() {
@@ -5920,14 +6008,14 @@ mod download_detection_tests {
     }
 
     #[test]
-    fn interface_language_is_persisted_and_legacy_settings_default_to_french() {
+    fn interface_language_is_persisted_and_legacy_settings_default_to_english() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = App::new();
         app.preferences_path = dir.path().join("preferences.json");
         std::fs::write(&app.preferences_path, "{}").unwrap();
         assert_eq!(
             load_preferences_from(&app.preferences_path).language,
-            Language::French
+            Language::English
         );
         app.select_language(Language::English);
         assert_eq!(app.status, "Language saved");
@@ -5941,6 +6029,10 @@ mod download_detection_tests {
         );
         app.select_language(Language::French);
         assert_eq!(app.status, "Langue enregistrée");
+        assert_eq!(
+            load_preferences_from(&app.preferences_path).language,
+            Language::French
+        );
     }
 
     #[test]
@@ -5960,7 +6052,7 @@ mod download_detection_tests {
     fn empty_search_query_returns_a_visible_validation_message() {
         assert!(matches!(
             search_job(0, Provider::WeebCentral, "  "),
-            Err(error) if error == "Saisis un titre à rechercher"
+            Err(error) if error == "Enter a title to search"
         ));
     }
 
@@ -6535,6 +6627,59 @@ mod download_detection_tests {
         let saved: Vec<Series> =
             serde_json::from_slice(&std::fs::read(&app.bookmarks_path).unwrap()).unwrap();
         assert_eq!(saved[0].latest_id, "35");
+    }
+
+    #[test]
+    fn auto_download_queues_only_new_missing_chapters_once_when_enabled() {
+        assert!(!Preferences::default().auto_download);
+        assert!(
+            !serde_json::from_str::<Preferences>("{}")
+                .unwrap()
+                .auto_download
+        );
+        let mut app = App::new();
+        let (jobs, queued) = mpsc::channel();
+        app.download_jobs = jobs;
+        app.queue.clear();
+        let series = Series {
+            title: "Test series".into(),
+            url: "https://weebcentral.com/series/01ABC".into(),
+            latest: "Chapter 1".into(),
+            provider: Provider::WeebCentral,
+            cover_url: None,
+            latest_id: "1".into(),
+        };
+        let chapters =
+            [("5", false), ("4", true), ("3", false), ("1", true)].map(|(id, downloaded)| {
+                Chapter {
+                    publication_date: None,
+                    title: format!("Chapter {id}"),
+                    url: format!("https://weebcentral.com/chapters/{id}"),
+                    downloaded,
+                    provider: Provider::WeebCentral,
+                    scanlation_group_id: None,
+                    scanlation_group_name: None,
+                }
+            });
+        app.bookmarks = vec![series.clone()];
+        app.new_chapters = vec![(series.clone(), "Chapter 3-Chapter 5".into())];
+        app.notifications_unread = true;
+        app.auto_download = false;
+        app.record_new_chapters(&series.url, &chapters);
+        assert!(queued.try_recv().is_err());
+        app.auto_download = true;
+        app.record_new_chapters(&series.url, &chapters);
+        app.record_new_chapters(&series.url, &chapters);
+        assert_eq!(
+            queued
+                .try_iter()
+                .map(|job| match job {
+                    Job::Download { chapter_title, .. } => chapter_title,
+                    _ => panic!("expected a download job"),
+                })
+                .collect::<Vec<_>>(),
+            ["Chapter 3", "Chapter 5"]
+        );
     }
 
     #[test]

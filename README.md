@@ -1,10 +1,13 @@
 # RustyNeko
 
+<img src="docs/rustyneko-logo.png" alt="RustyNeko logo" width="160">
+
 RustyNeko is a native Rust rewrite of the manga library manager and downloader
 inspired by **[HakuNeko](https://github.com/manga-download/hakuneko)**.
 WeebCentral is the default connector. MangaDex, MangaPill, Kagane, and MangaDot
-are also available in the desktop app, NAS server, and CLI. The project focuses
-on manga.
+are also available in the desktop app, headless server, and CLI. The project
+focuses on manga. **Agents can control RustyNeko** through the CLI or the
+headless HTTP API.
 
 ## Inspiration & Credits
 
@@ -29,9 +32,14 @@ cargo run -p rustyneko -- read "mangas/GALAXIAS/Chapter 1.cbz"
   WeebCentral and MangaDex and the date added on MangaDot when available.
   Desktop MangaDex chapters are filtered to English, with scanlation group
   names shown in the list and saved in CBZ metadata.
-- **Settings and reader** — Choose French or English in **Settings**, set a
-  download folder, and manage themes. The desktop reader opens both CBZ archives
-  and folders of downloaded pages.
+- **Settings and reader** — English is the default, with French available in
+  **Settings**. Choose a download folder and manage themes. The desktop reader
+  opens both CBZ archives and folders of downloaded pages.
+- **Update checks** — The desktop checks favorites every 60 minutes by default.
+  Windows and Linux can show desktop notifications. On Linux this requires
+  [`notify-send`](https://manpages.debian.org/trixie/libnotify-bin/notify-send.1.en.html)
+  and a desktop notification service. Enable **Automatically download new
+  chapters** in **Settings** to queue the chapters found during checks.
 
 On Windows, close RustyNeko before rebuilding the release executable after a
 source update. Run these commands to build and launch the new version.
@@ -41,7 +49,7 @@ cargo build --locked --release -p rustyneko
 .\target\release\rustyneko.exe ui
 ```
 
-Both desktop and NAS downloads organize files per series:
+Both desktop and headless downloads organize files per series:
 `mangas/GALAXIAS/Chapter 35.cbz`. When CBZ export is enabled, pages are staged
 outside the library before publishing the archive. When CBZ export is disabled,
 pages remain in the `Chapter 35/` folder. Existing HakuNeko archives in that
@@ -61,7 +69,19 @@ cargo run -p rustyneko -- mihon-repo --query MangaDex
 cargo run -p rustyneko -- import-tachibk path/to/backup.tachibk
 ```
 
-## NAS / Headless Server
+## Docker and Headless Server
+
+The Docker image runs the headless service on hosts that support Linux
+containers, including Linux servers and Docker Desktop on Windows or macOS.
+
+```sh
+docker compose up -d --build
+```
+
+Open the dashboard at `http://127.0.0.1:8765`. For persistent folders and
+deployment settings, see the [Docker guide](docs/DOCKER.md).
+
+To run the same headless server directly from source, use Cargo.
 
 ```powershell
 cargo run --no-default-features -p rustyneko -- headless --bind 127.0.0.1:8765
@@ -69,13 +89,32 @@ cargo run --no-default-features -p rustyneko -- headless --bind 127.0.0.1:8765
 
 The web dashboard lets you add or remove followed manga, trigger update checks,
 and inspect download activity. In **Admin**, view service health and the active
-configuration, choose French or English, import `hakuneko.bookmarks` and Mihon
+configuration, switch from English to French, import `hakuneko.bookmarks` and Mihon
 `.tachibk` backups, or check source compatibility against the Keiyoushi extension
-catalog (`index.pb`). For Synology and Docker setup, see
-[docs/SYNOLOGY_DOCKER.md](docs/SYNOLOGY_DOCKER.md).
+catalog (`index.pb`).
+
+Docker checks favorites every 15 minutes by default and shows updates in the
+dashboard and API. Automatic downloads are off by default in both desktop and
+headless mode. Set `HAKUNEKO_AUTO_DOWNLOAD=true` to enable them in Docker.
 
 The service binds to `127.0.0.1` by default. Inside a container, use
 `--bind 0.0.0.0:8765` behind an appropriate network and reverse proxy.
+
+## Agent control
+
+Agents with terminal access can use `search`, `chapters`, and `download`
+without opening the desktop app. Agents with HTTP access to a headless instance
+can search connectors, manage bookmarks, check for updates, and inspect
+download activity and the local library. For structured results, use the JSON
+API.
+
+```sh
+curl -fsS http://127.0.0.1:8765/api/health
+curl -fsS 'http://127.0.0.1:8765/api/search?q=One%20Piece&provider=weebcentral'
+```
+
+See the [agent guide](AGENT.md#3-operating-rustyneko-from-an-agent) for available
+operations and their effects.
 
 ## Package Name
 
