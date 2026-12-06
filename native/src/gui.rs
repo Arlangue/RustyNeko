@@ -2527,6 +2527,7 @@ impl eframe::App for App {
                     egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::same(16.0)),
                 )
                 .show(ctx, |ui| {
+                    let panel_width = (ui.available_width() - 16.0).max(200.0);
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
@@ -2590,15 +2591,18 @@ impl eframe::App for App {
                             ui.add_space(12.0);
 
                             let spacing = 12.0_f32;
-                            let available = ui.available_width();
+                            let available = panel_width;
                             let count = ThemeChoice::ALL.len().max(1);
-                            let cols = (((available + spacing) / 160.0).floor().max(1.0) as usize)
+                            let cols = (((available + spacing) / (180.0 + spacing))
+                                .floor()
+                                .max(1.0) as usize)
                                 .min(count);
                             let card_outer_width =
                                 ((available - spacing * (cols.saturating_sub(1) as f32))
                                     / cols as f32)
+                                    .floor()
                                     .max(130.0);
-                            let inner_width = (card_outer_width - 18.0).max(110.0);
+                            let inner_width = (card_outer_width - 20.0).max(110.0);
                             for (row_idx, row_choices) in ThemeChoice::ALL.chunks(cols).enumerate() {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = spacing;
@@ -2665,7 +2669,12 @@ impl eframe::App for App {
                                                     ThemeColors::color(palette.muted_text),
                                                 );
                                                 ui.add_space(5.0);
-                                                ui.label(RichText::new(choice.label()).strong());
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(choice.label()).strong(),
+                                                    )
+                                                    .truncate(),
+                                                );
                                                 ui.label(
                                                     RichText::new(if active { "Actif" } else { " " })
                                                         .small()
