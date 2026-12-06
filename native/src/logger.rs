@@ -13,6 +13,7 @@ use std::{
 pub const MAX_LOG_BYTES: usize = 512 * 1024;
 
 static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 static PANIC_HOOK_ONCE: Once = Once::new();
 static LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -23,10 +24,14 @@ fn log_lock() -> &'static Mutex<()> {
 /// Returns `%LOCALAPPDATA%\RustyNeko\rustyneko.log` on Windows (or the
 /// platform's local data directory equivalent).
 pub fn log_file_path() -> PathBuf {
-    dirs_next::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("RustyNeko")
-        .join("rustyneko.log")
+    LOG_PATH
+        .get_or_init(|| {
+            dirs_next::data_local_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join("RustyNeko")
+                .join("rustyneko.log")
+        })
+        .clone()
 }
 
 /// Enables or disables writing log records to `rustyneko.log`.

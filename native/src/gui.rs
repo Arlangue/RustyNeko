@@ -565,6 +565,7 @@ struct App {
     local_chapter_cache: Arc<Mutex<LocalChapterCache>>,
     local_scan_in_flight: Arc<AtomicBool>,
     cover_refresh_in_flight: bool,
+    missing_covers_cache: Option<(usize, Instant)>,
     has_event_wakeup: bool,
     reader_progress: ProgressStore,
     progress_path: PathBuf,
@@ -823,6 +824,7 @@ impl App {
             local_chapter_cache: Arc::new(Mutex::new(HashMap::new())),
             local_scan_in_flight: Arc::new(AtomicBool::new(false)),
             cover_refresh_in_flight: false,
+            missing_covers_cache: None,
             has_event_wakeup: egui_ctx.is_some(),
             progress_path: progress_path(),
             reader_progress: ProgressStore::load(&progress_path()),
@@ -1456,6 +1458,25 @@ impl App {
                 let _ = scan_tx.send(Message::LocalChapters(base, found));
             });
         }
+    }
+
+    fn cached_missing_covers_count(&mut self) -> usize {
+        const TTL: Duration = Duration::from_secs(3);
+        if let Some((count, updated_at)) = self.missing_covers_cache {
+            if updated_at.elapsed() < TTL {
+                return count;
+            }
+        }
+        let count = self
+            .bookmarks
+            .iter()
+            .filter(|series| {
+                let output_root = self.effective_output_directory(&series.url);
+                !has_local_cover(series) || !series_cover_file_path(&output_root, series).is_file()
+            })
+            .count();
+        self.missing_covers_cache = Some((count, Instant::now()));
+        count
     }
 
     fn refresh_missing_covers(&mut self) {
@@ -2151,6 +2172,7 @@ impl App {
                     paths,
                 } => {
                     self.cover_refresh_in_flight = false;
+                    self.missing_covers_cache = None;
                     if !paths.is_empty() {
                         for (series_url, cover_path) in paths {
                             if let Some(bookmark) =
@@ -3902,17 +3924,7 @@ impl eframe::App for App {
                                             .strong()
                                             .size(17.0),
                                     );
-                                    let missing_covers = self
-                                        .bookmarks
-                                        .iter()
-                                        .filter(|series| {
-                                            let output_root =
-                                                self.effective_output_directory(&series.url);
-                                            !has_local_cover(series)
-                                                || !series_cover_file_path(&output_root, series)
-                                                    .is_file()
-                                        })
-                                        .count();
+                                    let missing_covers = self.cached_missing_covers_count();
                                     ui.label(
                                         RichText::new(localized_format!(
                                             "{missing_covers} manga(s) sans cover locale · dossier : {}",
@@ -5314,7 +5326,10 @@ async fn read_text_with_gzip(response: reqwest::Response) -> Result<String, Stri
 }
 
 fn local_cover_directory() -> PathBuf {
-    data_path().with_file_name("cover")
+    static COVER_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    COVER_DIR
+        .get_or_init(|| data_path().with_file_name("cover"))
+        .clone()
 }
 
 fn local_cover_path(series: &Series) -> PathBuf {
