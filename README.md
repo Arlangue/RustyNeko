@@ -44,7 +44,8 @@ cargo run -p rustyneko -- read "mangas/GALAXIAS/Chapter 1.cbz"
   Windows and Linux can show desktop notifications. On Linux this requires
   [`notify-send`](https://manpages.debian.org/trixie/libnotify-bin/notify-send.1.en.html)
   and a desktop notification service. Enable **Automatically download new
-  chapters** in **Settings** to queue the chapters found during checks.
+  chapters** in **Settings** to queue pending chapters immediately and pick up
+  future updates during checks.
 
 On Windows, close RustyNeko before rebuilding the release executable after a
 source update. Run these commands to build and launch the new version.

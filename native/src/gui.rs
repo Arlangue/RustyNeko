@@ -709,7 +709,7 @@ impl App {
         let auto_scan_enabled = preferences.auto_scan_enabled;
         let auto_scan_interval_minutes = preferences.auto_scan_interval_minutes.clamp(1, 1440);
         let desktop_notifications = preferences.desktop_notifications;
-        Self {
+        let mut app = Self {
             rx,
             jobs: job_tx,
             download_jobs,
@@ -781,7 +781,11 @@ impl App {
             reader_progress: ProgressStore::load(&progress_path()),
             theme_config,
             theme_save_deadline: None,
+        };
+        if app.has_event_wakeup && app.auto_download {
+            app.resume_detected_downloads();
         }
+        app
     }
     fn search_controls(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
@@ -1006,25 +1010,56 @@ impl App {
         if updates.is_empty() {
             return;
         }
-        let mut queued_count = 0usize;
+        let (queued_count, _) = self.queue_cached_updates(updates, false);
+        self.show_queued_status(queued_count);
+    }
+
+    fn resume_detected_downloads(&mut self) {
+        let updates = self.new_chapters.clone();
+        let (queued_count, recheck) = self.queue_cached_updates(updates, true);
+        if !recheck.is_empty() {
+            self.queue_favorite_checks(recheck);
+        } else if queued_count > 0 {
+            self.show_queued_status(queued_count);
+        }
+    }
+
+    fn queue_cached_updates(
+        &mut self,
+        updates: Vec<(Series, String)>,
+        require_fresh: bool,
+    ) -> (usize, Vec<Series>) {
+        let mut queued_count = 0;
+        let mut recheck = Vec::new();
         for (series, _) in updates {
-            let Some(cached) = self.chapter_cache.get(&series.url) else {
-                continue;
-            };
-            let bookmark_marker = self
+            let Some(bookmark) = self
                 .bookmarks
                 .iter()
-                .find(|b| b.url == series.url)
-                .map(|b| b.latest_id.as_str())
-                .unwrap_or(series.latest_id.as_str());
-            let missing = missing_new_chapters(&cached.chapters, series.provider, bookmark_marker);
+                .find(|bookmark| bookmark.url == series.url)
+            else {
+                continue;
+            };
+            let Some(cached) = self
+                .chapter_cache
+                .get(&series.url)
+                .filter(|cached| !require_fresh || cached.is_fresh())
+            else {
+                recheck.push(bookmark.clone());
+                continue;
+            };
+            let missing =
+                missing_new_chapters(&cached.chapters, bookmark.provider, &bookmark.latest_id);
             queued_count += Self::queue_new_chapters(
                 &self.download_jobs,
                 &mut self.queue,
-                &series,
+                bookmark,
                 missing.into_iter(),
             );
         }
+        (queued_count, recheck)
+    }
+
+    fn show_queued_status(&mut self, queued_count: usize) {
         self.status = if queued_count > 0 {
             localized_format!(
                 "{queued_count} nouveau(x) chapitre(s) ajouté(s) aux téléchargements",
@@ -1085,16 +1120,50 @@ impl App {
     }
 
     fn check_favorites(&mut self) {
-        if self.scan_pending != 0 {
-            return;
+        if self.scan_pending == 0 {
+            self.queue_favorite_checks(self.bookmarks.clone());
         }
-        self.next_scan =
-            Instant::now() + Duration::from_secs(self.auto_scan_interval_minutes.max(1) * 60);
-        self.scan_errors = 0;
-        self.scan_pending = 0;
-        self.scan_total = 0;
-        self.scan_found_new_count = 0;
-        for series in self.bookmarks.clone() {
+    }
+
+    fn check_favorites_button(&mut self, ui: &mut egui::Ui, idle_label: &str) {
+        if self.scan_pending > 0 {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+            let dots = ui.input(|input| (input.time * 4.0) as usize % 3 + 1);
+            let checking = text("Vérification", "Checking");
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let width = ui
+                .painter()
+                .layout_no_wrap(format!("{checking}..."), font, Color32::WHITE)
+                .size()
+                .x
+                + ui.spacing().button_padding.x * 2.0;
+            ui.add_enabled(
+                false,
+                egui::Button::new(format!("{checking}{}", ".".repeat(dots)))
+                    .min_size(Vec2::new(width, 0.0)),
+            )
+            .on_disabled_hover_text(format!(
+                "{}/{}",
+                self.scan_total.saturating_sub(self.scan_pending),
+                self.scan_total
+            ));
+        } else if ui
+            .add_enabled(!self.bookmarks.is_empty(), egui::Button::new(idle_label))
+            .clicked()
+        {
+            self.check_favorites();
+        }
+    }
+
+    fn queue_favorite_checks(&mut self, series_to_check: Vec<Series>) {
+        if self.scan_pending == 0 {
+            self.next_scan =
+                Instant::now() + Duration::from_secs(self.auto_scan_interval_minutes.max(1) * 60);
+            self.scan_errors = 0;
+            self.scan_total = 0;
+            self.scan_found_new_count = 0;
+        }
+        for series in series_to_check {
             if self.chapter_requests_in_flight.contains(&series.url) {
                 continue;
             }
@@ -1850,7 +1919,13 @@ impl App {
                             .iter()
                             .any(|entry| entry.completed_in(&chapter.url, &output_directory));
                     }
-                    if scan {
+                    if scan
+                        || (self.auto_download
+                            && self
+                                .new_chapters
+                                .iter()
+                                .any(|(series, _)| series.url == series_url))
+                    {
                         self.record_new_chapters(&series_url, &chapters);
                     }
                     if self
@@ -2144,18 +2219,10 @@ impl App {
                                     {
                                         self.section = 1;
                                     }
-                                    if ui
-                                        .add_enabled(
-                                            self.scan_pending == 0 && !self.bookmarks.is_empty(),
-                                            egui::Button::new(text(
-                                                "Vérifier les nouveautés",
-                                                "Check for updates",
-                                            )),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.check_favorites();
-                                    }
+                                    self.check_favorites_button(
+                                        ui,
+                                        text("Vérifier les nouveautés", "Check for updates"),
+                                    );
                                 });
                             });
 
@@ -3046,25 +3113,7 @@ impl eframe::App for App {
                             "Date du dernier contrôle terminé",
                             "Date of the last completed check",
                         ));
-                        let check_label = if self.scan_pending == 0 {
-                            text("Vérifier", "Check").to_string()
-                        } else {
-                            let checked = self.scan_total.saturating_sub(self.scan_pending);
-                            localized_format!(
-                                "Vérification… {checked}/{}",
-                                "Checking… {checked}/{}",
-                                self.scan_total
-                            )
-                        };
-                        if ui
-                            .add_enabled(
-                                self.scan_pending == 0 && !self.bookmarks.is_empty(),
-                                egui::Button::new(check_label),
-                            )
-                            .clicked()
-                        {
-                            self.check_favorites();
-                        }
+                        self.check_favorites_button(ui, text("Vérifier", "Check"));
                         if ui
                             .add_enabled(
                                 self.verified_this_session
@@ -3789,6 +3838,7 @@ impl eframe::App for App {
                                             self.status = error;
                                         }
                                     }
+                                    let previous_auto_download = self.auto_download;
                                     if ui
                                         .checkbox(
                                             &mut self.auto_download,
@@ -3797,7 +3847,10 @@ impl eframe::App for App {
                                         .changed()
                                     {
                                         if let Err(error) = self.persist_preferences() {
+                                            self.auto_download = previous_auto_download;
                                             self.status = error;
+                                        } else if self.auto_download {
+                                            self.resume_detected_downloads();
                                         }
                                     }
                                     if ui
@@ -6680,6 +6733,66 @@ mod download_detection_tests {
                 .collect::<Vec<_>>(),
             ["Chapter 3", "Chapter 5"]
         );
+    }
+
+    #[test]
+    fn resuming_auto_download_queues_cached_updates_and_refreshes_uncached_notices() {
+        let mut app = App::new();
+        let (download_jobs, downloads) = mpsc::channel();
+        let (scan_jobs, scans) = mpsc::channel();
+        app.download_jobs = download_jobs;
+        app.scan_jobs = scan_jobs;
+        app.auto_download = true;
+        let series = |name: &str| Series {
+            title: name.into(),
+            url: format!("https://weebcentral.com/series/{name}"),
+            latest: "Chapter 1".into(),
+            provider: Provider::WeebCentral,
+            cover_url: None,
+            latest_id: "1".into(),
+        };
+        let cached = series("Cached");
+        let uncached = series("Uncached");
+        let unrelated = series("Unrelated");
+        app.bookmarks = vec![cached.clone(), uncached.clone(), unrelated];
+        app.new_chapters = vec![
+            (cached.clone(), "Chapter 2".into()),
+            (uncached.clone(), "Chapter 2".into()),
+        ];
+        let chapters = [("2", false), ("1", true)]
+            .map(|(id, downloaded)| Chapter {
+                publication_date: None,
+                title: format!("Chapter {id}"),
+                url: format!("https://weebcentral.com/chapters/{id}"),
+                downloaded,
+                provider: Provider::WeebCentral,
+                scanlation_group_id: None,
+                scanlation_group_name: None,
+            })
+            .to_vec();
+        app.chapter_cache.clear();
+        app.chapter_cache.insert(
+            cached.url.clone(),
+            CachedChapters {
+                loaded_at: Instant::now(),
+                chapters,
+            },
+        );
+
+        app.resume_detected_downloads();
+        app.resume_detected_downloads();
+        assert!(matches!(
+            downloads.try_recv(),
+            Ok(Job::Download { series_url, chapter_title, .. })
+                if series_url == cached.url && chapter_title == "Chapter 2"
+        ));
+        assert!(downloads.try_recv().is_err());
+        assert!(matches!(
+            scans.try_recv(),
+            Ok(Job::Check { series_url, .. }) if series_url == uncached.url
+        ));
+        assert!(scans.try_recv().is_err());
+        assert_eq!(app.scan_pending, 1);
     }
 
     #[test]
