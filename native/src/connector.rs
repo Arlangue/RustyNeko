@@ -29,6 +29,8 @@ pub struct Chapter {
     pub id: String,
     pub title: String,
     pub url: Url,
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub published_at: Option<String>,
 }
 
 /// Stop parsing when WeebCentral or its edge provider returns an interstitial.
@@ -238,6 +240,8 @@ pub fn parse_chapters(body: &str, list_url: &Url) -> Result<Vec<Chapter>> {
     static TITLES: OnceLock<Selector> = OnceLock::new();
     let anchors = cached_selector(&ANCHORS, "a[href*='/chapters/']");
     let titles = cached_selector(&TITLES, "span.grow span");
+    static TIMES: OnceLock<Selector> = OnceLock::new();
+    let times = cached_selector(&TIMES, "time[datetime]");
     let mut seen = HashSet::new();
     let mut chapters = Vec::new();
 
@@ -261,7 +265,17 @@ pub fn parse_chapters(body: &str, list_url: &Url) -> Result<Vec<Chapter>> {
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| anchor.text().collect::<String>().trim().to_owned());
         if !title.is_empty() {
-            chapters.push(Chapter { id, title, url });
+            let published_at = anchor
+                .select(times)
+                .next()
+                .and_then(|time| time.value().attr("datetime"))
+                .map(str::to_owned);
+            chapters.push(Chapter {
+                id,
+                title,
+                url,
+                published_at,
+            });
         }
     }
     Ok(chapters)
@@ -381,6 +395,23 @@ pub fn image_extension_from_content(
 #[cfg(test)]
 mod homepage_tests {
     use super::*;
+
+    #[test]
+    fn chapter_list_extracts_optional_dates_without_changing_titles() {
+        let url = Url::parse("https://weebcentral.com/").unwrap();
+        let body = r#"
+            <a href="/chapters/01ABC"><span class="grow"><span>Chapter 94.2</span></span>
+                <time datetime="2026-12-06T17:34:03.020Z">December 6</time></a>
+            <a href="/chapters/01DEF"><span class="grow"><span>Chapter 94.1</span></span></a>
+        "#;
+        let chapters = parse_chapters(body, &url).unwrap();
+        assert_eq!(chapters[0].title, "Chapter 94.2");
+        assert_eq!(
+            chapters[0].published_at.as_deref(),
+            Some("2026-12-06T17:34:03.020Z")
+        );
+        assert_eq!(chapters[1].published_at, None);
+    }
 
     #[test]
     fn homepage_javascript_detection_is_not_a_browser_challenge() {

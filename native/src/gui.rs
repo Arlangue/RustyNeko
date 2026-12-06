@@ -129,12 +129,22 @@ struct Series {
 }
 #[derive(Clone)]
 struct Chapter {
+    publication_date: Option<chrono::NaiveDate>,
     title: String,
     url: String,
     downloaded: bool,
     provider: Provider,
     scanlation_group_id: Option<String>,
     scanlation_group_name: Option<String>,
+}
+
+fn parse_chapter_date(value: &str) -> Option<chrono::NaiveDate> {
+    let value = value.trim();
+    chrono::DateTime::parse_from_rfc3339(value)
+        // MangaDot returns PostgreSQL timestamps with a short UTC offset.
+        .or_else(|_| chrono::DateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f%#z"))
+        .map(|timestamp| timestamp.date_naive())
+        .ok()
 }
 const CHAPTER_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const CHAPTER_CACHE_CAPACITY: usize = 64;
@@ -4376,13 +4386,34 @@ fn chapter_list(ui: &mut egui::Ui, chapters: &[Chapter], ctx: ChapterListContext
             let c = visible[row];
             ui.horizontal(|ui| {
                 ui.set_min_height(30.0);
-                let title_width =
-                    (ui.available_width() - CHAPTER_ACTION_BUTTON_SIZE[0] - 8.0).max(40.0);
+                let date_width = if c.publication_date.is_some() {
+                    72.0 + ui.spacing().item_spacing.x
+                } else {
+                    0.0
+                };
+                let title_width = (ui.available_width()
+                    - CHAPTER_ACTION_BUTTON_SIZE[0]
+                    - ui.spacing().item_spacing.x
+                    - date_width)
+                    .max(40.0);
                 ui.add_sized(
                     [title_width, 30.0],
                     egui::Label::new(RichText::new(&c.title).strong()).truncate(),
                 )
                 .on_hover_text(&c.title);
+                if let Some(date) = c.publication_date {
+                    let label = date.format(text("%d/%m/%Y", "%Y-%m-%d")).to_string();
+                    let description = if c.provider == Provider::MangaDot {
+                        text("Date d’ajout sur MangaDot", "Date added on MangaDot")
+                    } else {
+                        text("Date de publication", "Publication date")
+                    };
+                    ui.add_sized(
+                        [72.0, 30.0],
+                        egui::Label::new(RichText::new(label).small().weak()),
+                    )
+                    .on_hover_text(description);
+                }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if c.downloaded {
                         ui.label(
@@ -5086,6 +5117,10 @@ async fn run_job(
                             .map(|chapter| {
                                 (
                                     Chapter {
+                                        publication_date: chapter
+                                            .published_at
+                                            .as_deref()
+                                            .and_then(parse_chapter_date),
                                         title: chapter.title,
                                         url: chapter.url.to_string(),
                                         downloaded: false,
@@ -5108,6 +5143,16 @@ async fn run_job(
                             let chapter_title = chapter.display_title();
                             (
                                 Chapter {
+                                    publication_date: chapter
+                                        .published_at
+                                        .as_deref()
+                                        .and_then(parse_chapter_date)
+                                        .or_else(|| {
+                                            chapter
+                                                .readable_at
+                                                .as_deref()
+                                                .and_then(parse_chapter_date)
+                                        }),
                                     title: chapter_title,
                                     url: chapter_url,
                                     downloaded: false,
@@ -5126,6 +5171,7 @@ async fn run_job(
                         .map(|chapter| {
                             (
                                 Chapter {
+                                    publication_date: None,
                                     title: chapter.title,
                                     url: chapter.url.to_string(),
                                     downloaded: false,
@@ -5144,6 +5190,10 @@ async fn run_job(
                         .map(|chapter| {
                             (
                                 Chapter {
+                                    publication_date: chapter
+                                        .added_at
+                                        .as_deref()
+                                        .and_then(parse_chapter_date),
                                     title: chapter.title,
                                     url: chapter.url.to_string(),
                                     downloaded: false,
@@ -5166,6 +5216,7 @@ async fn run_job(
                     .map(|chapter| {
                         (
                             Chapter {
+                                publication_date: None,
                                 title: chapter.title,
                                 url: chapter.url.to_string(),
                                 downloaded: false,
@@ -5607,6 +5658,16 @@ async fn run_job(
 mod download_detection_tests {
     use super::*;
 
+    #[test]
+    fn chapter_date_accepts_source_timestamps_and_keeps_their_calendar_day() {
+        let expected = chrono::NaiveDate::from_ymd_opt(2026, 12, 6);
+        assert_eq!(parse_chapter_date("2026-12-06T17:34:03.020Z"), expected);
+        assert_eq!(parse_chapter_date("2026-12-06T00:01:00+09:00"), expected);
+        assert_eq!(parse_chapter_date("2026-12-06 17:34:03+00"), expected);
+        assert_eq!(parse_chapter_date("2026-02-31T17:34:03Z"), None);
+        assert_eq!(parse_chapter_date("unknown"), None);
+    }
+
     fn control_position(frame: &egui::FullOutput, label: &str) -> egui::Pos2 {
         frame
             .shapes
@@ -5835,6 +5896,7 @@ mod download_detection_tests {
     #[test]
     fn chapter_sort_cycles_and_preserves_connector_order() {
         let chapters = ["Chapter 10", "Epilogue", "Chapter 2"].map(|title| Chapter {
+            publication_date: None,
             title: title.into(),
             url: String::new(),
             downloaded: false,
@@ -6168,6 +6230,7 @@ mod download_detection_tests {
         let chapters = (11..=20)
             .rev()
             .map(|number| Chapter {
+                publication_date: None,
                 title: format!("Chapter {number}"),
                 url: format!("https://weebcentral.com/chapters/{number}"),
                 downloaded: false,
@@ -6198,6 +6261,7 @@ mod download_detection_tests {
     #[test]
     fn marking_remote_chapter_read_updates_the_matching_local_resume_entry() {
         let chapter = Chapter {
+            publication_date: None,
             title: "Chapter 11".into(),
             url: "https://weebcentral.com/chapters/01ABC".into(),
             downloaded: true,
@@ -6404,6 +6468,7 @@ mod download_detection_tests {
     #[test]
     fn bell_reports_only_new_missing_chapters_for_both_marker_formats() {
         let chapter = |id: &str, downloaded| Chapter {
+            publication_date: None,
             title: id.into(),
             url: format!("https://weebcentral.com/chapters/{id}"),
             downloaded,
@@ -6453,6 +6518,7 @@ mod download_detection_tests {
             latest_id: String::new(),
         }];
         let chapters = ["35", "34"].map(|id| Chapter {
+            publication_date: None,
             title: format!("Chapter {id}"),
             url: format!("https://weebcentral.com/chapters/{id}"),
             downloaded: false,
@@ -6597,6 +6663,7 @@ mod download_detection_tests {
                 output_directory,
                 scan: false,
                 chapters: vec![Chapter {
+                    publication_date: None,
                     title: "Chapter 1".into(),
                     url: "chapter-1".into(),
                     downloaded: false,
@@ -6797,6 +6864,7 @@ mod download_detection_tests {
         });
         app.chapters = vec![
             Chapter {
+                publication_date: None,
                 title: "Chapter 1".into(),
                 url: "https://weebcentral.com/chapters/1".into(),
                 downloaded: false,
@@ -6805,6 +6873,7 @@ mod download_detection_tests {
                 scanlation_group_name: None,
             },
             Chapter {
+                publication_date: None,
                 title: "Chapter 57".into(),
                 url: "https://weebcentral.com/chapters/57".into(),
                 downloaded: false,
@@ -6813,6 +6882,7 @@ mod download_detection_tests {
                 scanlation_group_name: None,
             },
             Chapter {
+                publication_date: None,
                 title: "Chapter 99".into(),
                 url: "https://weebcentral.com/chapters/99".into(),
                 downloaded: false,

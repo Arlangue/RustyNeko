@@ -35,6 +35,7 @@ pub struct Chapter {
     pub url: Url,
     pub scanlation_group_id: Option<String>,
     pub scanlation_group_name: Option<String>,
+    pub added_at: Option<String>,
 }
 
 /// Search MangaDot's `/api/search` endpoint. The web extension uses the
@@ -327,6 +328,10 @@ fn parse_chapters(body: &Value, page_url: &Url) -> Result<Vec<Chapter>> {
             url,
             scanlation_group_id,
             scanlation_group_name,
+            added_at: record
+                .get("date_added")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
         });
     }
     ensure!(
@@ -427,7 +432,8 @@ mod tests {
                 "language": "en",
                 "source": "user",
                 "group_id": 17423,
-                "groups": [{"name": "Official"}]
+                "groups": [{"name": "Official"}],
+                "date_added": "2026-03-17 02:12:20+00"
             },
             {
                 "id": 31797,
@@ -442,6 +448,10 @@ mod tests {
         let chapters = parse_chapters(&body, &page_url).unwrap();
         assert_eq!(chapters.len(), 2);
         assert_eq!(chapters[0].title, "Chapter 1: The Brand");
+        assert_eq!(
+            chapters[0].added_at.as_deref(),
+            Some("2026-03-17 02:12:20+00")
+        );
         assert_eq!(
             chapters[0].url.as_str(),
             "https://mangadot.net/chapter/31798"

@@ -39,6 +39,7 @@ pub struct Chapter {
     pub scanlation_group_name: Option<String>,
     pub volume: Option<String>,
     pub translated_language: String,
+    pub published_at: Option<String>,
     pub readable_at: Option<String>,
 }
 
@@ -366,6 +367,10 @@ fn parse_chapter(entry: &Value, requested_language: Option<&str>) -> Option<Chap
             .and_then(Value::as_str)
             .map(str::to_owned),
         translated_language,
+        published_at: attributes
+            .get("publishAt")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         readable_at: attributes
             .get("readableAt")
             .and_then(Value::as_str)
@@ -529,12 +534,18 @@ mod tests {
             "attributes": {
                 "chapter": "1",
                 "title": "Start",
-                "translatedLanguage": "EN"
+                "translatedLanguage": "EN",
+                "publishAt": "2026-12-05T12:00:00+00:00",
+                "readableAt": "2026-12-06T12:00:00+00:00"
             },
             "relationships": []
         });
         let chapter = parse_chapter(&entry, Some("en")).expect("EN should match en");
         assert_eq!(chapter.translated_language, "EN");
+        assert_eq!(
+            chapter.published_at.as_deref(),
+            Some("2026-12-05T12:00:00+00:00")
+        );
         assert!(parse_chapter(&entry, Some("ja")).is_none());
     }
 }

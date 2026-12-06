@@ -2,9 +2,9 @@
 
 RustyNeko is a native Rust rewrite of the manga library manager and downloader
 inspired by **[HakuNeko](https://github.com/manga-download/hakuneko)**.
-WeebCentral remains the primary connector; MangaDex, MangaPill, Kagane, and
-MangaDot are supported across the native interfaces, NAS server, and CLI. The
-project focuses strictly on manga; no anime connectors are planned.
+WeebCentral is the default connector. MangaDex, MangaPill, Kagane, and MangaDot
+are also available in the desktop app, NAS server, and CLI. The project focuses
+on manga.
 
 ## Inspiration & Credits
 
@@ -19,18 +19,27 @@ cargo run -p rustyneko -- ui
 cargo run -p rustyneko -- read "mangas/GALAXIAS/Chapter 1.cbz"
 ```
 
-The desktop app includes a bookmarks library, manga search, chapter inspection,
-CBZ downloads, a dashboard, a lightweight CBZ/folder reader, and theme
-management.
+- **Library** — Switch the search field between **Favorites** and
+  **Connectors**. Favorites filter as you type. In **Connectors**, select a
+  source and press Enter or click **Search**.
+- **Dashboard** — Browse popular titles in the WeebCentral and MangaDex
+  carousels. Each carousel has its own refresh button and cached results.
+- **Chapters** — The sort button cycles through connector order, reverse
+  connector order, A–Z, and Z–A. The list shows publication dates from
+  WeebCentral and MangaDex and the date added on MangaDot when available.
+  Desktop MangaDex chapters are filtered to English, with scanlation group
+  names shown in the list and saved in CBZ metadata.
+- **Settings and reader** — Choose French or English in **Settings**, set a
+  download folder, and manage themes. The desktop reader opens both CBZ archives
+  and folders of downloaded pages.
 
-Search uses WeebCentral by default and supports MangaDex, MangaPill, Kagane,
-and MangaDot as alternative sources. MangaDex chapters are filtered to English
-for now, and scanlation group names remain visible in the chapter list and CBZ
-metadata.
+On Windows, close RustyNeko before rebuilding the release executable after a
+source update. Run these commands to build and launch the new version.
 
-Bookmarks use compact fixed-height rows, with a right-click menu to remove a
-series. Settings provide a text field and **Browse…** button to choose the
-download directory.
+```powershell
+cargo build --locked --release -p rustyneko
+.\target\release\rustyneko.exe ui
+```
 
 Both desktop and NAS downloads organize files per series:
 `mangas/GALAXIAS/Chapter 35.cbz`. When CBZ export is enabled, pages are staged
@@ -58,13 +67,11 @@ cargo run -p rustyneko -- import-tachibk path/to/backup.tachibk
 cargo run --no-default-features -p rustyneko -- headless --bind 127.0.0.1:8765
 ```
 
-The lightweight web dashboard lets you add or remove followed manga, trigger
-update checks, inspect download activity, read downloaded `.cbz` archives in
-the **Reader** tab, and open the Admin page to view service health and active
-configuration. The Admin page also supports importing `hakuneko.bookmarks` and
-Mihon `.tachibk` backups from the browser, as well as browsing the Mihon
-extension catalog (`index.pb` from Keiyoushi) to see which sources are natively
-supported. For Synology and Docker setup, see
+The web dashboard lets you add or remove followed manga, trigger update checks,
+and inspect download activity. In **Admin**, view service health and the active
+configuration, choose French or English, import `hakuneko.bookmarks` and Mihon
+`.tachibk` backups, or check source compatibility against the Keiyoushi extension
+catalog (`index.pb`). For Synology and Docker setup, see
 [docs/SYNOLOGY_DOCKER.md](docs/SYNOLOGY_DOCKER.md).
 
 The service binds to `127.0.0.1` by default. Inside a container, use
