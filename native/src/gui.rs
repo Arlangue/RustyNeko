@@ -1475,8 +1475,8 @@ impl App {
         if self.scan_jobs.send(Job::RefreshCovers { targets }).is_ok() {
             self.cover_refresh_in_flight = true;
             self.status = localized_format!(
-                "Recherche des covers WeebCentral (0/{total})…",
-                "Searching WeebCentral covers (0/{total})…"
+                "Recherche des covers AniList (0/{total})…",
+                "Searching AniList covers (0/{total})…"
             );
         } else {
             self.status = text(
@@ -2128,8 +2128,8 @@ impl App {
                 }
                 Message::CoverProgress(done, total) => {
                     self.status = localized_format!(
-                        "Recherche des covers WeebCentral ({done}/{total})…",
-                        "Searching WeebCentral covers ({done}/{total})…"
+                        "Recherche des covers AniList ({done}/{total})…",
+                        "Searching AniList covers ({done}/{total})…"
                     );
                 }
                 Message::CoversRefreshed {
@@ -5346,7 +5346,76 @@ fn encode_cover_webp(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out.into_inner())
 }
 
-async fn find_weebcentral_cover_url(
+fn parse_anilist_cover_url(bytes: &[u8], wanted_title: &str) -> Result<Option<String>, String> {
+    #[derive(Deserialize)]
+    struct Response {
+        data: Option<Data>,
+    }
+    #[derive(Deserialize)]
+    struct Data {
+        #[serde(rename = "Page")]
+        page: Option<Page>,
+    }
+    #[derive(Deserialize)]
+    struct Page {
+        media: Vec<Media>,
+    }
+    #[derive(Deserialize)]
+    struct Media {
+        title: Option<Title>,
+        #[serde(rename = "coverImage")]
+        cover_image: Option<CoverImage>,
+    }
+    #[derive(Deserialize)]
+    struct Title {
+        romaji: Option<String>,
+        english: Option<String>,
+        native: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct CoverImage {
+        #[serde(rename = "extraLarge")]
+        extra_large: Option<String>,
+        large: Option<String>,
+    }
+
+    let parsed: Response = serde_json::from_slice(bytes)
+        .map_err(|error| format!("Réponse AniList invalide : {error}"))?;
+    let media = parsed
+        .data
+        .and_then(|d| d.page)
+        .map(|p| p.media)
+        .unwrap_or_default();
+    let pick_url = |m: &Media| -> Option<String> {
+        let cover = m.cover_image.as_ref()?;
+        cover
+            .extra_large
+            .as_deref()
+            .or(cover.large.as_deref())
+            .filter(|url| url.starts_with("https://"))
+            .map(str::to_owned)
+    };
+    let wanted = normalized_title(wanted_title);
+    let exact = media
+        .iter()
+        .find(|m| {
+            let matches_title = m.title.as_ref().is_some_and(|t| {
+                [
+                    t.romaji.as_deref(),
+                    t.english.as_deref(),
+                    t.native.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|candidate| normalized_title(candidate) == wanted)
+            });
+            matches_title && pick_url(m).is_some()
+        })
+        .and_then(pick_url);
+    Ok(exact.or_else(|| media.iter().find_map(pick_url)))
+}
+
+async fn find_anilist_cover_url(
     client: &Client,
     series: &Series,
 ) -> Result<Option<String>, String> {
@@ -5357,35 +5426,20 @@ async fn find_weebcentral_cover_url(
     {
         return Ok(Some(url.to_owned()));
     }
-    let mut url = Url::parse(&format!("{BASE}/search/data")).map_err(|e| e.to_string())?;
-    url.query_pairs_mut()
-        .append_pair("limit", "8")
-        .append_pair("offset", "0")
-        .append_pair("text", series.title.trim())
-        .append_pair("sort", "Best Match")
-        .append_pair("order", "Descending")
-        .append_pair("official", "Any")
-        .append_pair("anime", "Any")
-        .append_pair("adult", "Any")
-        .append_pair("display_mode", "Full Display");
+    let payload = serde_json::json!({
+        "query": "query ($search: String) { Page(perPage: 5) { media(search: $search, type: MANGA) { title { romaji english native } coverImage { extraLarge large } } } }",
+        "variables": { "search": series.title.trim() }
+    });
     let response = client
-        .get(url.clone())
-        .header(header::REFERER, format!("{BASE}/search"))
-        .header("hx-request", "true")
-        .header("hx-current-url", format!("{BASE}/search"))
+        .post("https://graphql.anilist.co")
+        .header(header::ACCEPT, "application/json")
+        .json(&payload)
         .send()
         .await
         .map_err(format_request_error)?;
     let response = check_http_response(response)?;
-    let body = response.text().await.map_err(format_request_error)?;
-    let results =
-        connector::parse_search_results(&body, &url).map_err(|error| error.to_string())?;
-    let wanted = normalized_title(&series.title);
-    let exact = results
-        .iter()
-        .find(|item| normalized_title(&item.title) == wanted && item.cover_url.is_some())
-        .and_then(|item| item.cover_url.clone());
-    Ok(exact.or_else(|| results.into_iter().find_map(|item| item.cover_url)))
+    let bytes = response.bytes().await.map_err(format_request_error)?;
+    parse_anilist_cover_url(&bytes, &series.title)
 }
 
 async fn download_and_save_cover_webp(
@@ -5397,7 +5451,6 @@ async fn download_and_save_cover_webp(
     let dest = local_cover_path(series);
     let resp = client
         .get(cover_url)
-        .header(header::REFERER, BASE)
         .send()
         .await
         .map_err(format_request_error)?;
@@ -5426,7 +5479,7 @@ async fn cache_discovery_covers(client: &Client, series_list: &mut [Series], del
         if fetched_any {
             tokio::time::sleep(Duration::from_millis(delay_ms.max(400))).await;
         }
-        match find_weebcentral_cover_url(client, series).await {
+        match find_anilist_cover_url(client, series).await {
             Ok(Some(cover_url)) => {
                 fetched_any = true;
                 match download_and_save_cover_webp(client, &cover_dir, series, &cover_url).await {
@@ -5790,7 +5843,7 @@ async fn run_job(
                     if fetched_any {
                         tokio::time::sleep(Duration::from_millis(request_delay_ms.max(400))).await;
                     }
-                    match find_weebcentral_cover_url(client, &series).await {
+                    match find_anilist_cover_url(client, &series).await {
                         Ok(Some(cover_url)) => {
                             fetched_any = true;
                             match download_and_save_cover_webp(
@@ -7989,5 +8042,26 @@ mod download_detection_tests {
             Some(std::ffi::OsStr::new("cover"))
         );
         assert_eq!(path.extension(), Some(std::ffi::OsStr::new("webp")));
+
+        let anilist_json = br#"{
+            "data": {
+                "Page": {
+                    "media": [
+                        {
+                            "title": { "romaji": "Other Manga", "english": null, "native": null },
+                            "coverImage": { "extraLarge": "https://s4.anilist.co/other.jpg", "large": null }
+                        },
+                        {
+                            "title": { "romaji": "One Piece", "english": "One Piece: Red", "native": null },
+                            "coverImage": { "extraLarge": null, "large": "https://s4.anilist.co/op-red.jpg" }
+                        }
+                    ]
+                }
+            }
+        }"#;
+        assert_eq!(
+            parse_anilist_cover_url(anilist_json, "One Piece: Red").unwrap(),
+            Some("https://s4.anilist.co/op-red.jpg".to_string())
+        );
     }
 }
