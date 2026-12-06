@@ -175,6 +175,7 @@ impl ProgressStore {
         self.chapters.get(chapter_id).copied()
     }
 
+    #[cfg(test)]
     pub fn is_read(&self, chapter_id: &str) -> bool {
         self.read_overrides
             .get(chapter_id)
@@ -187,6 +188,7 @@ impl ProgressStore {
             })
     }
 
+    #[cfg(test)]
     pub fn set_read(&mut self, chapter_id: impl Into<String>, read: bool) {
         self.read_overrides.insert(chapter_id.into(), read);
     }

@@ -448,6 +448,7 @@ struct App {
     downloads: Vec<String>,
     only_missing: bool,
     new_chapters: Vec<(Series, String)>,
+    dashboard_new_chapters: Vec<(Series, String)>,
     reader: Option<ReaderState>,
     reader_image_uri: Option<String>,
     local_chapters: Vec<LocalChapter>,
@@ -595,6 +596,7 @@ impl App {
         let bookmarks = load_bookmarks(&bookmarks_path);
         let mut new_chapters = load_notifications();
         retain_followed_notifications(&mut new_chapters, &bookmarks);
+        let dashboard_new_chapters = new_chapters.clone();
         let notifications_state_path = notifications_state_path();
         let notifications_unread =
             load_notifications_unread(&notifications_state_path, !new_chapters.is_empty())
@@ -653,6 +655,7 @@ impl App {
             downloads: vec![],
             only_missing: false,
             new_chapters,
+            dashboard_new_chapters,
             reader: None,
             reader_image_uri: None,
             local_chapters: Vec::new(),
@@ -882,7 +885,10 @@ impl App {
             let detail = (!missing.is_empty()).then(|| missing_chapter_summary(&missing));
             let has_missing_chapters = detail.is_some();
             notification_changed =
-                update_series_notification(&mut self.new_chapters, bookmark, detail);
+                update_series_notification(&mut self.new_chapters, bookmark, detail.clone());
+            if has_missing_chapters {
+                update_series_notification(&mut self.dashboard_new_chapters, bookmark, detail);
+            }
             notification_added = notification_changed && has_missing_chapters;
             if notification_changed {
                 if let Err(error) = save_notifications(&self.new_chapters) {
@@ -1493,6 +1499,25 @@ impl App {
                         }
                     }
                     self.downloads.insert(0, path);
+                    let to_dismiss: Vec<String> = self
+                        .new_chapters
+                        .iter()
+                        .filter_map(|(series, _)| {
+                            let cached = self.chapter_cache.get(&series.url)?;
+                            let marker = self
+                                .bookmarks
+                                .iter()
+                                .find(|b| b.url == series.url)
+                                .map(|b| b.latest_id.as_str())
+                                .unwrap_or(series.latest_id.as_str());
+                            missing_new_chapters(&cached.chapters, series.provider, marker)
+                                .is_empty()
+                                .then(|| series.url.clone())
+                        })
+                        .collect();
+                    for url in to_dismiss {
+                        self.dismiss_notification(&url);
+                    }
                 }
                 Message::LocalChapters(scanned_base, chapters) => {
                     if *self.output_dir.lock().unwrap() == scanned_base {
@@ -1659,14 +1684,14 @@ impl App {
 
                         ui.add_space(12.0);
                         ui.heading("Nouveaux chapitres");
-                        if self.new_chapters.is_empty() {
+                        if self.dashboard_new_chapters.is_empty() {
                             dashboard_placeholder(
                                 ui,
                                 "Aucune nouveauté affichée",
                                 "Vérifie les mangas suivis pour actualiser cette rangée.",
                             );
                         } else {
-                            let updates = self.new_chapters.clone();
+                            let updates = self.dashboard_new_chapters.clone();
                             egui::ScrollArea::horizontal()
                                 .id_salt("updates_row")
                                 .show(ui, |ui| {
@@ -1736,7 +1761,6 @@ impl App {
                                     });
                                 });
                         }
-                        ui.label(RichText::new(&self.status).color(ui.visuals().weak_text_color()));
                     });
             });
     }
@@ -1909,6 +1933,7 @@ fn update_series_notification(
 
 type LocalChapter = (String, String, String, PathBuf, usize);
 
+#[cfg(test)]
 fn chapter_read_key(chapter: &Chapter) -> String {
     format!(
         "{}:{}",
@@ -1925,6 +1950,7 @@ fn normalized_title(title: &str) -> String {
         .collect()
 }
 
+#[cfg(test)]
 fn set_chapter_read(
     progress: &mut ProgressStore,
     chapter: &Chapter,
@@ -2462,22 +2488,23 @@ impl eframe::App for App {
         let pane_progress = ctx.animate_bool(egui::Id::new("download_drawer"), self.queue_open);
         if pane_progress > 0.0 {
             let screen = ctx.screen_rect();
-            let top = header.response.rect.bottom();
+            let top = header.response.rect.bottom() + 8.0;
             let mut close_queue = false;
-            egui::Area::new(egui::Id::new("download_queue"))
+            let drawer_area = egui::Area::new(egui::Id::new("download_queue"))
                 .order(egui::Order::Foreground)
                 .constrain(false)
                 .fixed_pos(egui::pos2(screen.right() - 296.0 * pane_progress, top))
                 .show(ctx, |ui| {
                     egui::Frame::window(ui.style()).show(ui, |ui| {
-                        let drawer_height = ((screen.bottom() - top) * 0.65).clamp(220.0, 440.0);
+                        let drawer_height =
+                            ((screen.bottom() - top - 36.0) * 0.78).clamp(320.0, 520.0);
                         ui.set_width(272.0);
                         ui.set_min_height(drawer_height);
                         ui.set_max_height(drawer_height);
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Téléchargements").size(16.0).strong());
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                close_queue = ui.button("✕").clicked();
+                                close_queue = ui.button("X").clicked();
                             });
                         });
                         ui.separator();
@@ -2528,7 +2555,14 @@ impl eframe::App for App {
                         });
                     });
                 });
-            if close_queue {
+            let clicked_outside = ctx.input(|input| {
+                input.pointer.any_pressed()
+                    && input
+                        .pointer
+                        .interact_pos()
+                        .is_some_and(|pos| !drawer_area.response.rect.contains(pos))
+            });
+            if close_queue || (pane_progress >= 0.99 && clicked_outside) {
                 self.queue_open = false;
             }
         }
@@ -3449,9 +3483,6 @@ impl eframe::App for App {
                                 series_title: &title,
                                 only_missing: &mut self.only_missing,
                                 reset_scroll: &mut self.reset_chapter_scroll,
-                                reader_progress: &mut self.reader_progress,
-                                progress_path: &self.progress_path,
-                                local_chapters: &self.local_chapters,
                             },
                         );
                     }
@@ -3563,9 +3594,6 @@ struct ChapterListContext<'a> {
     series_title: &'a str,
     only_missing: &'a mut bool,
     reset_scroll: &'a mut bool,
-    reader_progress: &'a mut ProgressStore,
-    progress_path: &'a Path,
-    local_chapters: &'a [LocalChapter],
 }
 
 fn chapter_list(ui: &mut egui::Ui, chapters: &[Chapter], ctx: ChapterListContext<'_>) {
@@ -3576,9 +3604,6 @@ fn chapter_list(ui: &mut egui::Ui, chapters: &[Chapter], ctx: ChapterListContext
         series_title,
         only_missing,
         reset_scroll,
-        reader_progress,
-        progress_path,
-        local_chapters,
     } = ctx;
     let visible: Vec<_> = chapters
         .iter()
@@ -3606,33 +3631,13 @@ fn chapter_list(ui: &mut egui::Ui, chapters: &[Chapter], ctx: ChapterListContext
             ui.horizontal(|ui| {
                 ui.set_min_height(30.0);
                 let title_width =
-                    (ui.available_width() - CHAPTER_ACTION_BUTTON_SIZE[0] * 2.0 - 12.0).max(40.0);
+                    (ui.available_width() - CHAPTER_ACTION_BUTTON_SIZE[0] - 8.0).max(40.0);
                 ui.add_sized(
                     [title_width, 30.0],
                     egui::Label::new(RichText::new(&c.title).strong()).truncate(),
                 )
                 .on_hover_text(&c.title);
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    let chapter_key = chapter_read_key(c);
-                    let is_read = reader_progress.is_read(&chapter_key);
-                    if ui
-                        .add_sized(
-                            CHAPTER_ACTION_BUTTON_SIZE,
-                            egui::Button::new(if is_read { "Lu" } else { "Marquer lu" }),
-                        )
-                        .on_hover_text(if is_read {
-                            "Marquer comme non lu"
-                        } else {
-                            "Marquer ce chapitre comme lu"
-                        })
-                        .clicked()
-                    {
-                        let read = !is_read;
-                        set_chapter_read(reader_progress, c, series_title, local_chapters, read);
-                        if let Err(error) = reader_progress.save(progress_path) {
-                            eprintln!("Impossible d’enregistrer l’état de lecture : {error}");
-                        }
-                    }
                     if c.downloaded {
                         ui.label(
                             RichText::new("Téléchargé")
