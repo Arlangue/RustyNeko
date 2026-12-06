@@ -73,6 +73,7 @@ pub fn chapter_archive_path(chapter_directory: &Path) -> PathBuf {
 
 /// Pre-scanned index of downloaded chapters for one series inside `output_root`,
 /// avoiding repeated directory listings and ZIP opens over SMB/UNC shares.
+#[cfg(any(feature = "gui", test))]
 pub struct SeriesDownloadIndex {
     output_root: PathBuf,
     provider_id: String,
@@ -88,6 +89,7 @@ pub struct SeriesDownloadIndex {
     cbz_by_bucket: std::collections::HashMap<String, Vec<usize>>,
 }
 
+#[cfg(any(feature = "gui", test))]
 struct IndexedCbz {
     path: PathBuf,
     normalized_stem: String,
@@ -97,6 +99,7 @@ struct IndexedCbz {
     comic_title: Option<Option<String>>,
 }
 
+#[cfg(any(feature = "gui", test))]
 fn title_bucket_key(normalized: &str) -> String {
     let mut digits = String::new();
     for ch in normalized.chars() {
@@ -113,6 +116,7 @@ fn title_bucket_key(normalized: &str) -> String {
     }
 }
 
+#[cfg(any(feature = "gui", test))]
 impl SeriesDownloadIndex {
     pub fn new(output_root: &Path, provider_id: &str, series_id: &str, series_title: &str) -> Self {
         let mut root_entries = std::collections::HashSet::new();
@@ -560,6 +564,7 @@ fn validate_generated_pages(directory: &Path, archive: &Path) -> Result<Vec<Path
     Ok(pages)
 }
 
+#[cfg(any(feature = "gui", test))]
 fn fast_cbz_has_pages(path: &Path) -> bool {
     // Real CBZ archives (>= 1 KiB) are accepted without opening the ZIP over SMB;
     // smaller files (including unit-test fixtures) still verify image entries.

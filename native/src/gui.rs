@@ -1607,7 +1607,7 @@ impl App {
                                 .id_salt("updates_row")
                                 .show(ui, |ui| {
                                     dashboard_card_row(ui, |ui| {
-                                        for (series, chapter) in updates.iter().rev().take(8) {
+                                        for (series, chapter) in updates.iter().rev() {
                                             if dashboard_card(
                                                 ui,
                                                 &series.title,
