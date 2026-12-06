@@ -2981,6 +2981,7 @@ impl eframe::App for App {
                                                 success: values[8],
                                             };
                                             self.theme_config.apply(ctx);
+                                            self.theme_json_input = serde_json::to_string_pretty(&self.theme_config.colors()).unwrap_or_default();
                                             self.theme_save_deadline =
                                                 Some(Instant::now() + Duration::from_millis(350));
                                         }
