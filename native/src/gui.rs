@@ -5433,16 +5433,30 @@ async fn find_anilist_cover_url(
         "query": "query ($search: String) { Page(perPage: 5) { media(search: $search, type: MANGA) { title { romaji english native } coverImage { extraLarge large } } } }",
         "variables": { "search": series.title.trim() }
     });
-    let response = client
-        .post("https://graphql.anilist.co")
-        .header(header::ACCEPT, "application/json")
-        .json(&payload)
-        .send()
-        .await
-        .map_err(format_request_error)?;
-    let response = check_http_response(response)?;
-    let bytes = response.bytes().await.map_err(format_request_error)?;
-    parse_anilist_cover_url(&bytes, &series.title)
+    for attempt in 0..2 {
+        let response = client
+            .post("https://graphql.anilist.co")
+            .header(header::ACCEPT, "application/json")
+            .json(&payload)
+            .send()
+            .await
+            .map_err(format_request_error)?;
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt == 0 {
+            let wait_secs = response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(60)
+                .clamp(1, 90);
+            tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+            continue;
+        }
+        let response = check_http_response(response)?;
+        let bytes = response.bytes().await.map_err(format_request_error)?;
+        return parse_anilist_cover_url(&bytes, &series.title);
+    }
+    Err("Rate limit AniList (HTTP 429)".into())
 }
 
 async fn download_and_save_cover_webp(
@@ -5844,7 +5858,7 @@ async fn run_job(
                         continue;
                     }
                     if fetched_any {
-                        tokio::time::sleep(Duration::from_millis(request_delay_ms.max(400))).await;
+                        tokio::time::sleep(Duration::from_millis(request_delay_ms.max(2100))).await;
                     }
                     match find_anilist_cover_url(client, &series).await {
                         Ok(Some(cover_url)) => {
