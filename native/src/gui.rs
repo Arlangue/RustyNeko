@@ -2190,6 +2190,10 @@ impl App {
                 }
                 Message::Error(series_url, error) => {
                     self.cover_refresh_in_flight = false;
+                    crate::logger::error(format!(
+                        "Erreur job ({}): {error}",
+                        series_url.as_deref().unwrap_or("global")
+                    ));
                     if let Some(series_url) = series_url {
                         self.chapter_requests_in_flight.remove(&series_url);
                         if self
@@ -5511,6 +5515,10 @@ async fn find_anilist_cover_url(
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .unwrap_or(60)
                 .clamp(1, 90);
+            crate::logger::error(format!(
+                "Rate limit AniList (HTTP 429) sur '{}', attente de {wait_secs}s avant nouvel essai",
+                series.title
+            ));
             tokio::time::sleep(Duration::from_secs(wait_secs)).await;
             continue;
         }
@@ -5574,7 +5582,12 @@ async fn cache_discovery_covers(client: &Client, series_list: &mut [Series], del
                     }
                 }
             }
-            Ok(None) => {}
+            Ok(None) => {
+                crate::logger::info(format!(
+                    "Cover découverte introuvable sur AniList pour '{}'",
+                    series.title
+                ));
+            }
             Err(error) => {
                 let msg = format!("Recherche cover {} : {error}", series.title);
                 eprintln!("{msg}");
@@ -5900,6 +5913,9 @@ async fn run_job(
                 std::fs::create_dir_all(&cover_dir)
                     .map_err(|error| format!("Impossible de créer le dossier cover : {error}"))?;
                 let total = targets.len();
+                crate::logger::info(format!(
+                    "RefreshCovers démarré : {total} manga(s) à traiter"
+                ));
                 let mut updated = 0usize;
                 let mut skipped = 0usize;
                 let mut errors = 0usize;
@@ -5915,6 +5931,11 @@ async fn run_job(
                         ) {
                             Ok(()) => {
                                 updated += 1;
+                                crate::logger::info(format!(
+                                    "Cover copiée depuis le cache pour '{}' -> {}",
+                                    series.title,
+                                    series_output_root.display()
+                                ));
                                 paths.push((series.url, cached_dest.display().to_string()));
                             }
                             Err(error) => {
@@ -5949,6 +5970,11 @@ async fn run_job(
                                         crate::logger::error(&msg);
                                     }
                                     updated += 1;
+                                    crate::logger::info(format!(
+                                        "Cover téléchargée pour '{}' ({cover_url}) -> {}",
+                                        series.title,
+                                        dest.display()
+                                    ));
                                     paths.push((series.url, dest.display().to_string()));
                                 }
                                 Err(error) => {
@@ -5961,6 +5987,12 @@ async fn run_job(
                         }
                         Ok(None) => {
                             skipped += 1;
+                            crate::logger::info(format!(
+                                "Cover introuvable sur AniList pour '{}' (provider={}, url={})",
+                                series.title,
+                                series.provider.label(),
+                                series.url
+                            ));
                         }
                         Err(error) => {
                             errors += 1;
