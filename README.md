@@ -26,7 +26,7 @@ and choose an archive under **Artifacts**.
 
 ```powershell
 cargo run -p rustyneko -- ui
-cargo run -p rustyneko -- read "mangas/GALAXIAS/Chapter 1.cbz"
+cargo run -p rustyneko -- read "mangas/20th Century Boys/Chapter 1.cbz"
 ```
 
 - **Library** — Switch the search field between **Favorites** and
@@ -58,7 +58,7 @@ cargo build --locked --release -p rustyneko
 ```
 
 Both desktop and headless downloads organize files per series:
-`mangas/GALAXIAS/Chapter 35.cbz`. When CBZ export is enabled, pages are staged
+`mangas/Made in Abyss/Chapter 35.cbz`. When CBZ export is enabled, pages are staged
 outside the library before publishing the archive. When CBZ export is disabled,
 pages remain in the `Chapter 35/` folder. Existing HakuNeko archives in that
 layout are recognized automatically, as well as older RustyNeko downloads
@@ -70,8 +70,9 @@ The MangaPill connector uses selectors from the
 published under the Unlicense. Search queries the first catalog page.
 
 ```powershell
-cargo run -p rustyneko -- search "One Piece"
-cargo run -p rustyneko -- search "Fullmetal Alchemist" --provider mangadex
+cargo run -p rustyneko -- search "20th Century Boys"
+cargo run -p rustyneko -- search "Made in Abyss" --provider mangadex
+cargo run -p rustyneko -- search "JoJo's Bizarre Adventure Part 7: Steel Ball Run"
 cargo run -p rustyneko -- chapters https://mangadex.org/title/<uuid> --provider mangadex
 cargo run -p rustyneko -- mihon-repo --query MangaDex
 cargo run -p rustyneko -- import-tachibk path/to/backup.tachibk
