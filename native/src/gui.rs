@@ -23,7 +23,7 @@ use std::{
 
 const BASE: &str = "https://weebcentral.com";
 const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-const DISCOVERY_CARD_LIMIT: usize = 10;
+const DISCOVERY_CARD_LIMIT: usize = 20;
 const SEARCH_PROVIDERS: [Provider; 5] = [
     Provider::WeebCentral,
     Provider::MangaDex,
@@ -207,6 +207,13 @@ enum Message {
         chapter_url: String,
     },
     LocalChapters(PathBuf, Vec<LocalChapter>),
+    CoverProgress(usize, usize),
+    CoversRefreshed {
+        updated: usize,
+        skipped: usize,
+        errors: usize,
+        paths: Vec<(String, String)>,
+    },
     Error(Option<String>, String),
 }
 
@@ -251,6 +258,9 @@ enum Job {
         scanlation_group_id: Option<String>,
         scanlation_group_name: Option<String>,
     },
+    RefreshCovers {
+        targets: Vec<(Series, PathBuf)>,
+    },
 }
 
 impl Job {
@@ -261,6 +271,7 @@ impl Job {
             | Self::Check { provider, .. }
             | Self::Download { provider, .. } => *provider,
             Self::Discover(source) => source.provider(),
+            Self::RefreshCovers { .. } => Provider::WeebCentral,
         }
     }
 }
@@ -550,6 +561,7 @@ struct App {
     local_tx: NotifySender,
     local_chapter_cache: Arc<Mutex<LocalChapterCache>>,
     local_scan_in_flight: Arc<AtomicBool>,
+    cover_refresh_in_flight: bool,
     has_event_wakeup: bool,
     reader_progress: ProgressStore,
     progress_path: PathBuf,
@@ -797,6 +809,7 @@ impl App {
             local_tx: notify_tx,
             local_chapter_cache: Arc::new(Mutex::new(HashMap::new())),
             local_scan_in_flight: Arc::new(AtomicBool::new(false)),
+            cover_refresh_in_flight: false,
             has_event_wakeup: egui_ctx.is_some(),
             progress_path: progress_path(),
             reader_progress: ProgressStore::load(&progress_path()),
@@ -1433,6 +1446,44 @@ impl App {
                 scan_flag.store(false, Ordering::SeqCst);
                 let _ = scan_tx.send(Message::LocalChapters(base, found));
             });
+        }
+    }
+
+    fn refresh_missing_covers(&mut self) {
+        if self.cover_refresh_in_flight {
+            return;
+        }
+        let targets: Vec<(Series, PathBuf)> = self
+            .bookmarks
+            .iter()
+            .filter_map(|series| {
+                let output_root = self.effective_output_directory(&series.url);
+                let needs_cache = !has_local_cover(series);
+                let needs_series_copy = !series_cover_file_path(&output_root, series).is_file();
+                (needs_cache || needs_series_copy).then(|| (series.clone(), output_root))
+            })
+            .collect();
+        if targets.is_empty() {
+            self.status = text(
+                "Toutes les séries ont déjà une cover locale",
+                "All bookmarked series already have a local cover",
+            )
+            .into();
+            return;
+        }
+        let total = targets.len();
+        if self.scan_jobs.send(Job::RefreshCovers { targets }).is_ok() {
+            self.cover_refresh_in_flight = true;
+            self.status = localized_format!(
+                "Recherche des covers WeebCentral (0/{total})…",
+                "Searching WeebCentral covers (0/{total})…"
+            );
+        } else {
+            self.status = text(
+                "Impossible de démarrer la recherche de covers",
+                "Could not start cover refresh",
+            )
+            .into();
         }
     }
 
@@ -2075,7 +2126,36 @@ impl App {
                         self.trigger_local_library_scan();
                     }
                 }
+                Message::CoverProgress(done, total) => {
+                    self.status = localized_format!(
+                        "Recherche des covers WeebCentral ({done}/{total})…",
+                        "Searching WeebCentral covers ({done}/{total})…"
+                    );
+                }
+                Message::CoversRefreshed {
+                    updated,
+                    skipped,
+                    errors,
+                    paths,
+                } => {
+                    self.cover_refresh_in_flight = false;
+                    if !paths.is_empty() {
+                        for (series_url, cover_path) in paths {
+                            if let Some(bookmark) =
+                                self.bookmarks.iter_mut().find(|b| b.url == series_url)
+                            {
+                                bookmark.cover_url = Some(cover_path);
+                            }
+                        }
+                        save_bookmarks(&self.bookmarks_path, &self.bookmarks);
+                    }
+                    self.status = localized_format!(
+                        "Covers mises à jour : {updated} téléchargée(s), {skipped} introuvable(s), {errors} erreur(s)",
+                        "Covers updated: {updated} downloaded, {skipped} not found, {errors} error(s)"
+                    );
+                }
                 Message::Error(series_url, error) => {
+                    self.cover_refresh_in_flight = false;
                     if let Some(series_url) = series_url {
                         self.chapter_requests_in_flight.remove(&series_url);
                         if self
@@ -2265,8 +2345,9 @@ impl App {
                                 .show(ui, |ui| {
                                     dashboard_card_row(ui, |ui| {
                                         for (series, chapter) in updates.iter().rev().take(20) {
-                                            if dashboard_card(
+                                            if dashboard_card_with_cover(
                                                 ui,
+                                                series_cover_uri(series).as_deref(),
                                                 &series.title,
                                                 chapter,
                                                 text("Voir les chapitres", "View chapters"),
@@ -2313,8 +2394,9 @@ impl App {
                 .show(ui, |ui| {
                     dashboard_card_row(ui, |ui| {
                         for series in cache.series.iter().take(DISCOVERY_CARD_LIMIT) {
-                            if dashboard_card(
+                            if dashboard_card_with_cover(
                                 ui,
+                                series_cover_uri(series).as_deref(),
                                 &series.title,
                                 provider.label(),
                                 text("Ouvrir", "Open"),
@@ -2789,7 +2871,18 @@ fn search_submitted_by_keyboard(input: &egui::Response) -> bool {
     input.lost_focus() && input.ctx.input(|keys| keys.key_pressed(egui::Key::Enter))
 }
 
+#[cfg(test)]
 fn dashboard_card(ui: &mut egui::Ui, title: &str, subtitle: &str, action: &str) -> egui::Response {
+    dashboard_card_with_cover(ui, None, title, subtitle, action)
+}
+
+fn dashboard_card_with_cover(
+    ui: &mut egui::Ui,
+    cover_uri: Option<&str>,
+    title: &str,
+    subtitle: &str,
+    action: &str,
+) -> egui::Response {
     let accent_colors = [
         Color32::from_rgb(112, 137, 255),
         Color32::from_rgb(181, 120, 239),
@@ -2812,24 +2905,37 @@ fn dashboard_card(ui: &mut egui::Ui, title: &str, subtitle: &str, action: &str) 
         .rounding(13.0)
         .inner_margin(10.0)
         .show(ui, |ui| {
-            ui.set_width(205.0);
-            ui.set_min_height(64.0);
+            ui.set_width(232.0);
+            ui.set_min_height(82.0);
             ui.horizontal(|ui| {
-                let (badge, _) = ui.allocate_exact_size(Vec2::splat(42.0), egui::Sense::hover());
-                ui.painter()
-                    .circle_filled(badge.center(), 19.0, accent.gamma_multiply(0.22));
-                ui.painter().circle_stroke(
-                    badge.center(),
-                    19.0,
-                    Stroke::new(1.0_f32, accent.gamma_multiply(0.55)),
-                );
-                ui.painter().text(
-                    badge.center(),
-                    egui::Align2::CENTER_CENTER,
-                    monogram,
-                    egui::FontId::proportional(18.0),
-                    accent,
-                );
+                let (cover_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(54.0, 76.0), egui::Sense::hover());
+                if let Some(uri) = cover_uri {
+                    ui.painter()
+                        .rect_filled(cover_rect, 7.0, ui.visuals().extreme_bg_color);
+                    ui.put(
+                        cover_rect,
+                        egui::Image::new(uri.to_owned())
+                            .fit_to_exact_size(Vec2::new(54.0, 76.0))
+                            .rounding(7.0)
+                            .sense(egui::Sense::hover()),
+                    );
+                } else {
+                    ui.painter()
+                        .rect_filled(cover_rect, 7.0, accent.gamma_multiply(0.22));
+                    ui.painter().rect_stroke(
+                        cover_rect,
+                        7.0,
+                        Stroke::new(1.0_f32, accent.gamma_multiply(0.55)),
+                    );
+                    ui.painter().text(
+                        cover_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        monogram,
+                        egui::FontId::proportional(20.0),
+                        accent,
+                    );
+                }
                 ui.vertical(|ui| {
                     ui.add(
                         egui::Label::new(
@@ -2837,7 +2943,8 @@ fn dashboard_card(ui: &mut egui::Ui, title: &str, subtitle: &str, action: &str) 
                                 .strong()
                                 .color(ui.visuals().text_color()),
                         )
-                        .truncate(),
+                        .truncate()
+                        .selectable(false),
                     )
                     .on_hover_text(title);
                     ui.add(
@@ -2846,14 +2953,18 @@ fn dashboard_card(ui: &mut egui::Ui, title: &str, subtitle: &str, action: &str) 
                                 .small()
                                 .color(ui.visuals().weak_text_color()),
                         )
-                        .truncate(),
+                        .truncate()
+                        .selectable(false),
                     )
                     .on_hover_text(subtitle);
                     ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(action)
-                            .small()
-                            .color(ui.visuals().hyperlink_color),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(action)
+                                .small()
+                                .color(ui.visuals().hyperlink_color),
+                        )
+                        .selectable(false),
                     );
                 });
             });
@@ -3772,6 +3883,49 @@ impl eframe::App for App {
                                             .small()
                                             .color(ui.visuals().weak_text_color()),
                                     );
+                                    ui.add_space(12.0);
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new(text("Covers locales", "Local covers"))
+                                            .strong()
+                                            .size(17.0),
+                                    );
+                                    let missing_covers = self
+                                        .bookmarks
+                                        .iter()
+                                        .filter(|series| {
+                                            let output_root =
+                                                self.effective_output_directory(&series.url);
+                                            !has_local_cover(series)
+                                                || !series_cover_file_path(&output_root, series)
+                                                    .is_file()
+                                        })
+                                        .count();
+                                    ui.label(
+                                        RichText::new(localized_format!(
+                                            "{missing_covers} manga(s) sans cover locale · dossier : {}",
+                                            "{missing_covers} series missing a local cover · folder: {}",
+                                            local_cover_directory().display()
+                                        ))
+                                        .small()
+                                        .color(ui.visuals().weak_text_color()),
+                                    );
+                                    if ui
+                                        .add_enabled(
+                                            !self.cover_refresh_in_flight && !self.bookmarks.is_empty(),
+                                            egui::Button::new(if self.cover_refresh_in_flight {
+                                                text("Recherche des covers…", "Refreshing covers…")
+                                            } else {
+                                                text(
+                                                    "Rechercher les covers manquantes",
+                                                    "Fetch missing covers",
+                                                )
+                                            }),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.refresh_missing_covers();
+                                    }
                                     ui.add_space(12.0);
                                     ui.separator();
                                     ui.label(
@@ -5112,6 +5266,186 @@ async fn read_text_with_gzip(response: reqwest::Response) -> Result<String, Stri
     }
 }
 
+fn local_cover_directory() -> PathBuf {
+    data_path().with_file_name("cover")
+}
+
+fn local_cover_path(series: &Series) -> PathBuf {
+    let filename = format!(
+        "{}.webp",
+        crate::archive::safe_path_component(&series.title, series.provider.id())
+    );
+    local_cover_directory().join(filename)
+}
+
+fn series_cover_file_path(output_root: &Path, series: &Series) -> PathBuf {
+    output_root
+        .join(crate::archive::safe_path_component(&series.title, "Manga"))
+        .join("cover.webp")
+}
+
+fn copy_cover_to_series_folder(
+    src: &Path,
+    output_root: &Path,
+    series: &Series,
+) -> Result<(), String> {
+    let dest = series_cover_file_path(output_root, series);
+    if dest.is_file() {
+        return Ok(());
+    }
+    let parent = dest.parent().expect("series cover path has parent");
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let bytes = std::fs::read(src).map_err(|error| error.to_string())?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    use std::io::Write as _;
+    tmp.write_all(&bytes).map_err(|error| error.to_string())?;
+    tmp.persist(&dest)
+        .map_err(|error| error.error.to_string())?;
+    Ok(())
+}
+
+fn series_cover_uri(series: &Series) -> Option<String> {
+    let local = local_cover_path(series);
+    if local.is_file() {
+        return Some(format!(
+            "file://{}",
+            local.to_string_lossy().replace('\\', "/")
+        ));
+    }
+    series.cover_url.as_deref().and_then(|raw| {
+        if raw.starts_with("https://") {
+            Some(raw.to_owned())
+        } else if Path::new(raw).is_file() {
+            Some(format!("file://{}", raw.replace('\\', "/")))
+        } else {
+            None
+        }
+    })
+}
+
+fn has_local_cover(series: &Series) -> bool {
+    series
+        .cover_url
+        .as_deref()
+        .is_some_and(|raw| !raw.starts_with("https://") && Path::new(raw).is_file())
+        || local_cover_path(series).is_file()
+}
+
+fn encode_cover_webp(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let decoded = image::load_from_memory(bytes)
+        .map_err(|error| format!("Image de cover invalide : {error}"))?;
+    let resized = if decoded.width() > 480 {
+        decoded.resize(480, 720, image::imageops::FilterType::Triangle)
+    } else {
+        decoded
+    };
+    let mut out = std::io::Cursor::new(Vec::new());
+    resized
+        .write_to(&mut out, image::ImageFormat::WebP)
+        .map_err(|error| format!("Encodage WebP impossible : {error}"))?;
+    Ok(out.into_inner())
+}
+
+async fn find_weebcentral_cover_url(
+    client: &Client,
+    series: &Series,
+) -> Result<Option<String>, String> {
+    if let Some(url) = series
+        .cover_url
+        .as_deref()
+        .filter(|url| url.starts_with("https://"))
+    {
+        return Ok(Some(url.to_owned()));
+    }
+    let mut url = Url::parse(&format!("{BASE}/search/data")).map_err(|e| e.to_string())?;
+    url.query_pairs_mut()
+        .append_pair("limit", "8")
+        .append_pair("offset", "0")
+        .append_pair("text", series.title.trim())
+        .append_pair("sort", "Best Match")
+        .append_pair("order", "Descending")
+        .append_pair("official", "Any")
+        .append_pair("anime", "Any")
+        .append_pair("adult", "Any")
+        .append_pair("display_mode", "Full Display");
+    let response = client
+        .get(url.clone())
+        .header(header::REFERER, format!("{BASE}/search"))
+        .header("hx-request", "true")
+        .header("hx-current-url", format!("{BASE}/search"))
+        .send()
+        .await
+        .map_err(format_request_error)?;
+    let response = check_http_response(response)?;
+    let body = response.text().await.map_err(format_request_error)?;
+    let results =
+        connector::parse_search_results(&body, &url).map_err(|error| error.to_string())?;
+    let wanted = normalized_title(&series.title);
+    let exact = results
+        .iter()
+        .find(|item| normalized_title(&item.title) == wanted && item.cover_url.is_some())
+        .and_then(|item| item.cover_url.clone());
+    Ok(exact.or_else(|| results.into_iter().find_map(|item| item.cover_url)))
+}
+
+async fn download_and_save_cover_webp(
+    client: &Client,
+    cover_dir: &Path,
+    series: &Series,
+    cover_url: &str,
+) -> Result<PathBuf, String> {
+    let dest = local_cover_path(series);
+    let resp = client
+        .get(cover_url)
+        .header(header::REFERER, BASE)
+        .send()
+        .await
+        .map_err(format_request_error)?;
+    let resp = check_http_response(resp)?;
+    let bytes = resp.bytes().await.map_err(format_request_error)?;
+    let webp = encode_cover_webp(&bytes)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(cover_dir).map_err(|e| e.to_string())?;
+    use std::io::Write as _;
+    tmp.write_all(&webp).map_err(|e| e.to_string())?;
+    tmp.persist(&dest).map_err(|e| e.error.to_string())?;
+    Ok(dest)
+}
+
+async fn cache_discovery_covers(client: &Client, series_list: &mut [Series], delay_ms: u64) {
+    let cover_dir = local_cover_directory();
+    if let Err(error) = std::fs::create_dir_all(&cover_dir) {
+        eprintln!("Impossible de créer le dossier cover : {error}");
+        return;
+    }
+    let mut fetched_any = false;
+    for series in series_list.iter_mut() {
+        if has_local_cover(series) {
+            series.cover_url = Some(local_cover_path(series).display().to_string());
+            continue;
+        }
+        if fetched_any {
+            tokio::time::sleep(Duration::from_millis(delay_ms.max(400))).await;
+        }
+        match find_weebcentral_cover_url(client, series).await {
+            Ok(Some(cover_url)) => {
+                fetched_any = true;
+                match download_and_save_cover_webp(client, &cover_dir, series, &cover_url).await {
+                    Ok(dest) => {
+                        series.cover_url = Some(dest.display().to_string());
+                    }
+                    Err(error) => {
+                        eprintln!("Cover {} ({cover_url}) : {error}", series.title);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("Recherche cover {} : {error}", series.title);
+            }
+        }
+    }
+}
+
 async fn run_job(
     client: &Client,
     job: Job,
@@ -5135,11 +5469,13 @@ async fn run_job(
                     .error_for_status()
                     .map_err(|error| error.to_string())?;
                 let body = response.text().await.map_err(|error| error.to_string())?;
-                let out = parse_discovery_response(&body, &url)?;
+                let mut out = parse_discovery_response(&body, &url)?;
+                out.truncate(DISCOVERY_CARD_LIMIT);
+                cache_discovery_covers(client, &mut out, request_delay_ms).await;
                 Ok(Message::Discovery(source, Ok(out)))
             }
             Job::Discover(source @ DiscoverySource::MangaDex) => {
-                let series = mangadex::popular(
+                let mut series: Vec<Series> = mangadex::popular(
                     client,
                     DISCOVERY_CARD_LIMIT,
                     Duration::from_millis(request_delay_ms),
@@ -5149,6 +5485,7 @@ async fn run_job(
                 .into_iter()
                 .map(mangadex_series)
                 .collect();
+                cache_discovery_covers(client, &mut series, request_delay_ms).await;
                 Ok(Message::Discovery(source, Ok(series)))
             }
             Job::Search {
@@ -5418,6 +5755,81 @@ async fn run_job(
                     output_directory,
                     scan,
                     chapters: out,
+                })
+            }
+            Job::RefreshCovers { targets } => {
+                let cover_dir = local_cover_directory();
+                std::fs::create_dir_all(&cover_dir)
+                    .map_err(|error| format!("Impossible de créer le dossier cover : {error}"))?;
+                let total = targets.len();
+                let mut updated = 0usize;
+                let mut skipped = 0usize;
+                let mut errors = 0usize;
+                let mut paths = Vec::new();
+                let mut fetched_any = false;
+                for (index, (series, series_output_root)) in targets.into_iter().enumerate() {
+                    let cached_dest = local_cover_path(&series);
+                    if cached_dest.is_file() {
+                        match copy_cover_to_series_folder(
+                            &cached_dest,
+                            &series_output_root,
+                            &series,
+                        ) {
+                            Ok(()) => {
+                                updated += 1;
+                                paths.push((series.url, cached_dest.display().to_string()));
+                            }
+                            Err(error) => {
+                                errors += 1;
+                                eprintln!("Copie cover {} : {error}", series.title);
+                            }
+                        }
+                        let _ = tx.send(Message::CoverProgress(index + 1, total));
+                        continue;
+                    }
+                    if fetched_any {
+                        tokio::time::sleep(Duration::from_millis(request_delay_ms.max(400))).await;
+                    }
+                    match find_weebcentral_cover_url(client, &series).await {
+                        Ok(Some(cover_url)) => {
+                            fetched_any = true;
+                            match download_and_save_cover_webp(
+                                client, &cover_dir, &series, &cover_url,
+                            )
+                            .await
+                            {
+                                Ok(dest) => {
+                                    if let Err(error) = copy_cover_to_series_folder(
+                                        &dest,
+                                        &series_output_root,
+                                        &series,
+                                    ) {
+                                        eprintln!("Copie cover {} : {error}", series.title);
+                                    }
+                                    updated += 1;
+                                    paths.push((series.url, dest.display().to_string()));
+                                }
+                                Err(error) => {
+                                    errors += 1;
+                                    eprintln!("Cover {} ({cover_url}) : {error}", series.title);
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            skipped += 1;
+                        }
+                        Err(error) => {
+                            errors += 1;
+                            eprintln!("Recherche cover {} : {error}", series.title);
+                        }
+                    }
+                    let _ = tx.send(Message::CoverProgress(index + 1, total));
+                }
+                Ok(Message::CoversRefreshed {
+                    updated,
+                    skipped,
+                    errors,
+                    paths,
                 })
             }
             Job::Download {
@@ -7547,5 +7959,35 @@ mod download_detection_tests {
         assert!(!app.export_cbz);
         assert_eq!(app.request_delays.weebcentral_ms, 450);
         assert_eq!(app.effective_output_directory(&manga_b.url), extra_dir);
+    }
+
+    #[test]
+    fn encode_cover_webp_converts_png_and_local_cover_path_uses_cover_dir() {
+        let mut png_bytes = Vec::new();
+        let img = image::RgbaImage::from_pixel(600, 900, image::Rgba([20, 40, 80, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let webp = encode_cover_webp(&png_bytes).unwrap();
+        assert!(webp.starts_with(b"RIFF"));
+        assert_eq!(&webp[8..12], b"WEBP");
+
+        let series = Series {
+            provider: Provider::WeebCentral,
+            title: "One Piece: Red".into(),
+            url: "https://weebcentral.com/series/01/One-Piece".into(),
+            cover_url: None,
+            latest: String::new(),
+            latest_id: String::new(),
+        };
+        let path = local_cover_path(&series);
+        assert_eq!(
+            path.parent().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new("cover"))
+        );
+        assert_eq!(path.extension(), Some(std::ffi::OsStr::new("webp")));
     }
 }
