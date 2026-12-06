@@ -82,7 +82,7 @@ pub fn error(message: impl AsRef<str>) {
 }
 
 fn write_record(level: &str, message: &str) {
-    if !is_enabled() {
+    if cfg!(test) || !is_enabled() {
         return;
     }
     let timestamp = format_utc_timestamp(SystemTime::now());
