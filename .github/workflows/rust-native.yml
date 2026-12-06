@@ -29,7 +29,7 @@ jobs:
     name: Windows desktop app and unit checks
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -45,7 +45,7 @@ jobs:
         run: cargo build --locked --release -p rustyneko
       - name: Upload Windows desktop executable
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rustyneko-windows-x86_64
           path: target/release/rustyneko.exe
@@ -55,7 +55,7 @@ jobs:
     name: Linux builds and container smoke check
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -99,7 +99,7 @@ jobs:
           docker save rustyneko:local | gzip > rustyneko-docker-linux-amd64.tar.gz
       - name: Upload Linux desktop executable
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rustyneko-linux-x86_64
           path: rustyneko-linux-x86_64.tar.gz
@@ -107,7 +107,7 @@ jobs:
           if-no-files-found: error
       - name: Upload Linux headless executable
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rustyneko-headless-linux-x86_64
           path: rustyneko-headless-linux-x86_64.tar.gz
@@ -115,7 +115,7 @@ jobs:
           if-no-files-found: error
       - name: Upload Docker image
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rustyneko-docker-linux-amd64
           path: rustyneko-docker-linux-amd64.tar.gz
@@ -130,8 +130,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
       - name: Update rolling latest release
