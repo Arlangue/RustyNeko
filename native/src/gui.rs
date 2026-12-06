@@ -824,7 +824,9 @@ impl App {
                     return;
                 }
             }
-            if bookmark.latest_id != latest_id || bookmark.latest != latest.title {
+            if (bookmark.latest_id.is_empty() || missing.is_empty())
+                && (bookmark.latest_id != latest_id || bookmark.latest != latest.title)
+            {
                 bookmark.latest_id = latest_id;
                 bookmark.latest = latest.title.clone();
                 bookmark_changed = true;
@@ -1844,8 +1846,12 @@ fn missing_new_chapters<'a>(
     marker: &str,
 ) -> Vec<&'a Chapter> {
     if marker.trim().is_empty() {
-        // The first successful scan establishes a baseline. It must not turn
-        // the latest chapter in every newly added bookmark into a notification.
+        // If this bookmark already has locally downloaded chapters (e.g. imported
+        // from HakuNeko), any newer undownloaded chapters above the latest local
+        // one are missing. Otherwise establish a baseline without false alerts.
+        if let Some(first_downloaded) = chapters.iter().position(|chapter| chapter.downloaded) {
+            return chapters[..first_downloaded].iter().collect();
+        }
         return Vec::new();
     }
     let marker = provider.chapter_marker(marker);
@@ -2378,7 +2384,7 @@ impl eframe::App for App {
                             "Vérifier".to_string()
                         } else {
                             let checked = self.scan_total.saturating_sub(self.scan_pending);
-                            format!("Contrôle… {checked}/{}", self.scan_total)
+                            format!("Vérification… {checked}/{}", self.scan_total)
                         };
                         if ui
                             .add_enabled(
@@ -2527,10 +2533,11 @@ impl eframe::App for App {
                     egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::same(16.0)),
                 )
                 .show(ctx, |ui| {
-                    let panel_width = (ui.available_width() - 16.0).max(200.0);
+                    let panel_width = (ctx.screen_rect().width() - 48.0).max(200.0);
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
+                            ui.set_max_width(panel_width);
                             ui.label(RichText::new("Thèmes").size(24.0).strong());
                             ui.label(
                                 RichText::new("Choisis une palette. Elle s’applique et s’enregistre immédiatement.")
@@ -2674,11 +2681,6 @@ impl eframe::App for App {
                                                         RichText::new(choice.label()).strong(),
                                                     )
                                                     .truncate(),
-                                                );
-                                                ui.label(
-                                                    RichText::new(if active { "Actif" } else { " " })
-                                                        .small()
-                                                        .color(accent),
                                                 );
                                             });
                                         if ui
@@ -3873,6 +3875,26 @@ fn check_http_response(response: reqwest::Response) -> Result<reqwest::Response,
     ))
 }
 
+async fn read_text_with_gzip(response: reqwest::Response) -> Result<String, String> {
+    let is_gzip = response
+        .headers()
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
+    let bytes = response.bytes().await.map_err(format_request_error)?;
+    if is_gzip {
+        use std::io::Read as _;
+        let mut decoder = flate2::read::GzDecoder::new(&bytes[..]);
+        let mut out = String::new();
+        decoder
+            .read_to_string(&mut out)
+            .map_err(|e| format!("Décompression gzip impossible : {e}"))?;
+        Ok(out)
+    } else {
+        String::from_utf8(bytes.to_vec()).map_err(|e| format!("Encodage UTF-8 invalide : {e}"))
+    }
+}
+
 async fn run_job(
     client: &Client,
     job: Job,
@@ -4019,13 +4041,14 @@ async fn run_job(
                         let response = client
                             .get(list.clone())
                             .header(header::REFERER, u.as_str())
+                            .header(header::ACCEPT_ENCODING, "gzip")
                             .header("hx-request", "true")
                             .header("hx-current-url", u.as_str())
                             .send()
                             .await
                             .map_err(format_request_error)?;
                         let response = check_http_response(response)?;
-                        let body = response.text().await.map_err(|e| e.to_string())?;
+                        let body = read_text_with_gzip(response).await?;
                         connector::parse_chapters(&body, &list)
                             .map_err(|error| error.to_string())?
                             .into_iter()

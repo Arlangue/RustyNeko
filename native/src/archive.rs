@@ -82,17 +82,35 @@ pub struct SeriesDownloadIndex {
     mangadex_entries: std::collections::HashSet<std::ffi::OsString>,
     subdir_names: std::collections::HashSet<std::ffi::OsString>,
     subdirs: Vec<(String, PathBuf)>,
+    subdirs_by_bucket: std::collections::HashMap<String, Vec<usize>>,
     cbzs: Vec<IndexedCbz>,
+    cbz_by_name: std::collections::HashMap<std::ffi::OsString, usize>,
+    cbz_by_bucket: std::collections::HashMap<String, Vec<usize>>,
 }
 
 struct IndexedCbz {
     path: PathBuf,
-    file_name: std::ffi::OsString,
     normalized_stem: String,
     in_progress: bool,
     matched_by_stem: bool,
     has_pages: Option<bool>,
     comic_title: Option<Option<String>>,
+}
+
+fn title_bucket_key(normalized: &str) -> String {
+    let mut digits = String::new();
+    for ch in normalized.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if !digits.is_empty() {
+            break;
+        }
+    }
+    if digits.is_empty() {
+        normalized.to_owned()
+    } else {
+        digits
+    }
 }
 
 impl SeriesDownloadIndex {
@@ -129,7 +147,12 @@ impl SeriesDownloadIndex {
 
         let mut subdir_names = std::collections::HashSet::new();
         let mut subdirs = Vec::new();
+        let mut subdirs_by_bucket: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::new();
         let mut cbzs = Vec::new();
+        let mut cbz_by_name = std::collections::HashMap::new();
+        let mut cbz_by_bucket: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::new();
         if let Some(dir) = series_directory.as_deref() {
             if let Ok(entries) = fs::read_dir(dir) {
                 for entry in entries.filter_map(Result::ok) {
@@ -138,7 +161,11 @@ impl SeriesDownloadIndex {
                         if let Some(os_name) = path.file_name() {
                             subdir_names.insert(os_name.to_os_string());
                             if let Some(name) = os_name.to_str() {
-                                subdirs.push((normalized_title(name), path));
+                                let norm = normalized_title(name);
+                                let bucket = title_bucket_key(&norm);
+                                let idx = subdirs.len();
+                                subdirs.push((norm, path));
+                                subdirs_by_bucket.entry(bucket).or_default().push(idx);
                             }
                         }
                     } else if is_cbz_file(&path) {
@@ -148,9 +175,12 @@ impl SeriesDownloadIndex {
                             .and_then(|s| s.to_str())
                             .map(normalized_title)
                             .unwrap_or_default();
+                        let bucket = title_bucket_key(&normalized_stem);
+                        let idx = cbzs.len();
+                        cbz_by_name.insert(file_name, idx);
+                        cbz_by_bucket.entry(bucket).or_default().push(idx);
                         cbzs.push(IndexedCbz {
                             path,
-                            file_name,
                             normalized_stem,
                             in_progress: false,
                             matched_by_stem: false,
@@ -177,7 +207,10 @@ impl SeriesDownloadIndex {
             mangadex_entries,
             subdir_names,
             subdirs,
+            subdirs_by_bucket,
             cbzs,
+            cbz_by_name,
+            cbz_by_bucket,
         }
     }
 
@@ -196,17 +229,16 @@ impl SeriesDownloadIndex {
                 return true;
             }
         }
-        if let Some(cbz) = self
-            .cbzs
-            .iter_mut()
-            .find(|cbz| !cbz.in_progress && cbz.file_name == safe_cbz_os)
-        {
-            cbz.matched_by_stem = true;
-            if *cbz
-                .has_pages
-                .get_or_insert_with(|| fast_cbz_has_pages(&cbz.path))
-            {
-                return true;
+        if let Some(&idx) = self.cbz_by_name.get(&safe_cbz_os) {
+            let cbz = &mut self.cbzs[idx];
+            if !cbz.in_progress {
+                cbz.matched_by_stem = true;
+                if *cbz
+                    .has_pages
+                    .get_or_insert_with(|| fast_cbz_has_pages(&cbz.path))
+                {
+                    return true;
+                }
             }
         }
         let old_flat_os = std::ffi::OsString::from(chapter_id);
@@ -230,21 +262,29 @@ impl SeriesDownloadIndex {
         if wanted.is_empty() {
             return false;
         }
-        if self.subdirs.iter().any(|(name, path)| {
-            normalized_titles_match(name, &wanted) && directory_has_pages_or_completion(path)
-        }) {
-            return true;
-        }
-        for cbz in &mut self.cbzs {
-            if cbz.in_progress || !normalized_titles_match(&cbz.normalized_stem, &wanted) {
-                continue;
+        let bucket = title_bucket_key(&wanted);
+        if let Some(indices) = self.subdirs_by_bucket.get(&bucket) {
+            for &idx in indices {
+                let (name, path) = &self.subdirs[idx];
+                if normalized_titles_match(name, &wanted) && directory_has_pages_or_completion(path)
+                {
+                    return true;
+                }
             }
-            cbz.matched_by_stem = true;
-            if *cbz
-                .has_pages
-                .get_or_insert_with(|| fast_cbz_has_pages(&cbz.path))
-            {
-                return true;
+        }
+        if let Some(indices) = self.cbz_by_bucket.get(&bucket) {
+            for &idx in indices {
+                let cbz = &mut self.cbzs[idx];
+                if cbz.in_progress || !normalized_titles_match(&cbz.normalized_stem, &wanted) {
+                    continue;
+                }
+                cbz.matched_by_stem = true;
+                if *cbz
+                    .has_pages
+                    .get_or_insert_with(|| fast_cbz_has_pages(&cbz.path))
+                {
+                    return true;
+                }
             }
         }
         if self.cbzs.len() <= 20 {
