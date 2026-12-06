@@ -2,7 +2,7 @@
 
 <img src="docs/rustyneko-logo.png" alt="RustyNeko logo" width="160">
 
-[![Download Latest Build (Artifacts)](https://img.shields.io/badge/Download_Latest_Build-GitHub_Artifacts-EA580C?style=for-the-badge&logo=githubactions&logoColor=white)](https://github.com/Arlangue/RustyNeko/actions/workflows/rust-native.yml?query=branch%3Amain+is%3Asuccess)
+[![Download Latest Build](https://img.shields.io/badge/Download_Latest_Build-Latest_Release-EA580C?style=for-the-badge&logo=github&logoColor=white)](https://github.com/Arlangue/RustyNeko/releases/latest)
 
 RustyNeko is a native Rust rewrite of the manga library manager and downloader
 inspired by **[HakuNeko](https://github.com/manga-download/hakuneko)**.

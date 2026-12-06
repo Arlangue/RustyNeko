@@ -121,3 +121,37 @@ jobs:
           path: rustyneko-docker-linux-amd64.tar.gz
           compression-level: 0
           if-no-files-found: error
+
+  publish-latest-release:
+    name: Publish latest release assets
+    needs: [desktop-windows, headless-linux]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Update rolling latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          NOTES="Automated build from commit ${{ github.sha }} ([workflow run](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}))."
+          FILES=(
+            "artifacts/rustyneko-windows-x86_64/rustyneko.exe"
+            "artifacts/rustyneko-linux-x86_64/rustyneko-linux-x86_64.tar.gz"
+            "artifacts/rustyneko-headless-linux-x86_64/rustyneko-headless-linux-x86_64.tar.gz"
+            "artifacts/rustyneko-docker-linux-amd64/rustyneko-docker-linux-amd64.tar.gz"
+          )
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest "${FILES[@]}" --clobber
+            gh release edit latest --notes "$NOTES"
+          else
+            gh release create latest "${FILES[@]}" \
+              --target "${{ github.sha }}" \
+              --title "Latest Build" \
+              --notes "$NOTES"
+          fi
