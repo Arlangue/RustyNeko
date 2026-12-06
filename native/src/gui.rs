@@ -22,9 +22,12 @@ use std::{
 
 const BASE: &str = "https://weebcentral.com";
 const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+#[cfg(test)]
 const FAVORITE_SCAN_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+#[cfg(test)]
 const INITIAL_FAVORITE_SCAN_DELAY: Duration = Duration::from_secs(30);
 
+#[cfg(test)]
 fn remaining_favorite_scan_delay(last_scan_at: Option<SystemTime>, now: SystemTime) -> Duration {
     let Some(last_scan_at) = last_scan_at else {
         return INITIAL_FAVORITE_SCAN_DELAY;
@@ -245,6 +248,9 @@ struct Preferences {
     bookmarks_file: String,
     #[serde(default)]
     series_directories: HashMap<String, String>,
+    auto_scan_enabled: bool,
+    auto_scan_interval_minutes: u64,
+    desktop_notifications: bool,
 }
 
 impl Default for Preferences {
@@ -256,6 +262,9 @@ impl Default for Preferences {
             connector_delays: None,
             bookmarks_file: String::new(),
             series_directories: HashMap::new(),
+            auto_scan_enabled: true,
+            auto_scan_interval_minutes: 60,
+            desktop_notifications: true,
         }
     }
 }
@@ -407,7 +416,11 @@ struct App {
     scan_total: usize,
     scan_errors: usize,
     verified_this_session: bool,
+    scan_found_new_count: usize,
     next_scan: Instant,
+    auto_scan_enabled: bool,
+    auto_scan_interval_minutes: u64,
+    desktop_notifications: bool,
     notifications_open: bool,
     notifications_unread: bool,
     notifications_state_path: PathBuf,
@@ -605,6 +618,9 @@ impl App {
         let theme_config = ThemeConfig::load();
         let theme_json_input =
             serde_json::to_string_pretty(&theme_config.colors()).unwrap_or_default();
+        let auto_scan_enabled = preferences.auto_scan_enabled;
+        let auto_scan_interval_minutes = preferences.auto_scan_interval_minutes.clamp(1, 1440);
+        let desktop_notifications = preferences.desktop_notifications;
         Self {
             rx,
             jobs: job_tx,
@@ -614,8 +630,11 @@ impl App {
             scan_total: 0,
             scan_errors: 0,
             verified_this_session: false,
-            next_scan: Instant::now()
-                + remaining_favorite_scan_delay(last_scan_at, SystemTime::now()),
+            scan_found_new_count: 0,
+            next_scan: Instant::now() + Duration::from_secs(auto_scan_interval_minutes * 60),
+            auto_scan_enabled,
+            auto_scan_interval_minutes,
+            desktop_notifications,
             notifications_open: false,
             notifications_unread,
             notifications_state_path,
@@ -845,10 +864,12 @@ impl App {
         if self.scan_pending != 0 {
             return;
         }
-        self.next_scan = Instant::now() + FAVORITE_SCAN_INTERVAL;
+        self.next_scan =
+            Instant::now() + Duration::from_secs(self.auto_scan_interval_minutes.max(1) * 60);
         self.scan_errors = 0;
         self.scan_pending = 0;
         self.scan_total = 0;
+        self.scan_found_new_count = 0;
         for series in self.bookmarks.clone() {
             if self.chapter_requests_in_flight.contains(&series.url) {
                 continue;
@@ -911,6 +932,7 @@ impl App {
             save_bookmarks(&self.bookmarks_path, &self.bookmarks);
         }
         if notification_added {
+            self.scan_found_new_count += 1;
             self.set_notifications_unread(true);
         } else if self.new_chapters.is_empty() {
             self.set_notifications_unread(false);
@@ -946,8 +968,18 @@ impl App {
             return;
         }
         self.last_scan_at = Some(SystemTime::now());
-        self.next_scan = Instant::now() + FAVORITE_SCAN_INTERVAL;
+        self.next_scan =
+            Instant::now() + Duration::from_secs(self.auto_scan_interval_minutes.max(1) * 60);
         self.verified_this_session = true;
+        if self.desktop_notifications && self.scan_found_new_count > 0 {
+            send_windows_notification(
+                "RustyNeko — Nouveaux chapitres",
+                &format!(
+                    "{} manga(s) ont de nouveaux chapitres disponibles.",
+                    self.scan_found_new_count
+                ),
+            );
+        }
         if let Err(error) = save_last_scan(&last_scan_path(), self.last_scan_at) {
             eprintln!("Impossible d’enregistrer la date du dernier contrôle : {error}");
         }
@@ -1078,6 +1110,10 @@ impl App {
             .unwrap_or_else(|| ConnectorDelays::from_legacy(imported.request_delay_ms));
         self.request_delays = delays;
         self.export_cbz = imported.export_cbz;
+        self.auto_scan_enabled = imported.auto_scan_enabled;
+        self.auto_scan_interval_minutes = imported.auto_scan_interval_minutes.clamp(1, 1440);
+        self.desktop_notifications = imported.desktop_notifications;
+        self.next_scan = Instant::now() + Duration::from_secs(self.auto_scan_interval_minutes * 60);
         *self.delay.lock().unwrap() = delays;
         self.cbz.store(imported.export_cbz, Ordering::Relaxed);
         if !imported.series_directories.is_empty() {
@@ -1115,6 +1151,9 @@ impl App {
             connector_delays: Some(self.request_delays),
             bookmarks_file: self.bookmarks_path.display().to_string(),
             series_directories: self.series_directories.lock().unwrap().clone(),
+            auto_scan_enabled: self.auto_scan_enabled,
+            auto_scan_interval_minutes: self.auto_scan_interval_minutes,
+            desktop_notifications: self.desktop_notifications,
         }
     }
 
@@ -2369,11 +2408,13 @@ impl eframe::App for App {
                 ctx.request_repaint_after(deadline.saturating_duration_since(now));
             }
         }
-        if Instant::now() >= self.next_scan {
+        if self.auto_scan_enabled && Instant::now() >= self.next_scan {
             self.check_favorites();
         }
         if ctx.input(|input| input.viewport().minimized == Some(true)) {
-            ctx.request_repaint_after(self.next_scan.saturating_duration_since(Instant::now()));
+            if self.auto_scan_enabled {
+                ctx.request_repaint_after(self.next_scan.saturating_duration_since(Instant::now()));
+            }
             return;
         }
         let previous_section = self.section;
@@ -3069,6 +3110,62 @@ impl eframe::App for App {
                                         }
                                     });
                                     ui.add_space(12.0);
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new("Vérification automatique et notifications")
+                                            .strong()
+                                            .size(17.0),
+                                    );
+                                    let mut auto_scan_changed = false;
+                                    if ui
+                                        .checkbox(
+                                            &mut self.auto_scan_enabled,
+                                            "Activer la vérification automatique au démarrage",
+                                        )
+                                        .changed()
+                                    {
+                                        auto_scan_changed = true;
+                                    }
+                                    ui.add_enabled_ui(self.auto_scan_enabled, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label("Intervalle (minutes)");
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(
+                                                        &mut self.auto_scan_interval_minutes,
+                                                    )
+                                                    .range(1..=1440)
+                                                    .suffix(" min"),
+                                                )
+                                                .changed()
+                                            {
+                                                auto_scan_changed = true;
+                                            }
+                                        });
+                                    });
+                                    if auto_scan_changed {
+                                        self.auto_scan_interval_minutes =
+                                            self.auto_scan_interval_minutes.clamp(1, 1440);
+                                        self.next_scan = Instant::now()
+                                            + Duration::from_secs(
+                                                self.auto_scan_interval_minutes * 60,
+                                            );
+                                        if let Err(error) = self.persist_preferences() {
+                                            self.status = error;
+                                        }
+                                    }
+                                    if ui
+                                        .checkbox(
+                                            &mut self.desktop_notifications,
+                                            "Notifier sur Windows lors de nouveaux chapitres",
+                                        )
+                                        .changed()
+                                    {
+                                        if let Err(error) = self.persist_preferences() {
+                                            self.status = error;
+                                        }
+                                    }
+                                    ui.add_space(12.0);
                                     ui.label(RichText::new("Apparence").strong().size(17.0));
                                     ui.horizontal_wrapped(|ui| {
                                         egui::ComboBox::from_label("Thème")
@@ -3515,7 +3612,14 @@ impl eframe::App for App {
                 self.scan_pending,
                 download_active,
             );
-        ctx.request_repaint_after(next_ui_repaint_delay(now, self.next_scan, needs_poll));
+        let delay = if self.auto_scan_enabled {
+            next_ui_repaint_delay(now, self.next_scan, needs_poll)
+        } else if needs_poll {
+            Duration::from_millis(120)
+        } else {
+            Duration::from_secs(3600)
+        };
+        ctx.request_repaint_after(delay);
     }
 }
 
@@ -4001,6 +4105,43 @@ fn save_preferences_to(path: &Path, value: &Preferences) -> Result<(), String> {
         .map_err(|error| format!("Impossible d’enregistrer les préférences : {}", error.error))?;
     Ok(())
 }
+#[cfg(target_os = "windows")]
+fn send_windows_notification(title: &str, body: &str) {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let escape = |value: &str| value.replace('\'', "''");
+    let script = format!(
+        "Add-Type -AssemblyName System.Windows.Forms; \
+         $n = New-Object System.Windows.Forms.NotifyIcon; \
+         $n.Icon = [System.Drawing.SystemIcons]::Information; \
+         $n.BalloonTipIcon = [System.Windows.Forms.ToolTipIcon]::Info; \
+         $n.BalloonTipTitle = '{}'; \
+         $n.BalloonTipText = '{}'; \
+         $n.Visible = $true; \
+         $n.ShowBalloonTip(6000); \
+         Start-Sleep -Seconds 7; \
+         $n.Dispose()",
+        escape(title),
+        escape(body)
+    );
+    thread::spawn(move || {
+        let _ = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &script,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn send_windows_notification(_title: &str, _body: &str) {}
+
 fn format_request_error(error: reqwest::Error) -> String {
     if error.is_timeout() {
         "Délai d’attente dépassé (timeout réseau)".into()
@@ -5987,6 +6128,7 @@ mod download_detection_tests {
                 manga_b.url.clone(),
                 extra_dir.display().to_string(),
             )]),
+            ..Preferences::default()
         };
         save_preferences_to(&import_path, &rules).unwrap();
         app.import_preferences_file(&import_path).unwrap();
