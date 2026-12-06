@@ -406,6 +406,7 @@ struct App {
     scan_pending: usize,
     scan_total: usize,
     scan_errors: usize,
+    verified_this_session: bool,
     next_scan: Instant,
     notifications_open: bool,
     notifications_unread: bool,
@@ -607,6 +608,7 @@ impl App {
             scan_pending: 0,
             scan_total: 0,
             scan_errors: 0,
+            verified_this_session: false,
             next_scan: Instant::now()
                 + remaining_favorite_scan_delay(last_scan_at, SystemTime::now()),
             notifications_open: false,
@@ -936,6 +938,7 @@ impl App {
         }
         self.last_scan_at = Some(SystemTime::now());
         self.next_scan = Instant::now() + FAVORITE_SCAN_INTERVAL;
+        self.verified_this_session = true;
         if let Err(error) = save_last_scan(&last_scan_path(), self.last_scan_at) {
             eprintln!("Impossible d’enregistrer la date du dernier contrôle : {error}");
         }
@@ -1873,10 +1876,9 @@ fn missing_new_chapters<'a>(
 fn missing_chapter_summary(missing: &[&Chapter]) -> String {
     match missing {
         [] => "Aucun nouveau chapitre".into(),
-        [chapter] => format!("1 nouveau · {}", chapter.title),
+        [chapter] => chapter.title.clone(),
         _ => format!(
-            "{} nouveaux · {}–{}",
-            missing.len(),
+            "{}-{}",
             missing.last().unwrap().title,
             missing.first().unwrap().title
         ),
@@ -2403,7 +2405,9 @@ impl eframe::App for App {
                         }
                         if ui
                             .add_enabled(
-                                !self.new_chapters.is_empty(),
+                                self.verified_this_session
+                                    && self.scan_pending == 0
+                                    && !self.new_chapters.is_empty(),
                                 egui::Button::new("Tout télécharger"),
                             )
                             .on_hover_text("Télécharger tous les nouveaux chapitres détectés")
@@ -2443,7 +2447,7 @@ impl eframe::App for App {
                         .max_height(280.0)
                         .show(ui, |ui| {
                             for (series, detail) in self.new_chapters.clone().into_iter().rev() {
-                                if ui.button(format!("{} · {detail}", series.title)).clicked() {
+                                if ui.button(format!("{} - {detail}", series.title)).clicked() {
                                     self.section = 1;
                                     self.select_series(series.clone());
                                     self.only_missing = true;
@@ -2466,12 +2470,15 @@ impl eframe::App for App {
                 .fixed_pos(egui::pos2(screen.right() - 296.0 * pane_progress, top))
                 .show(ctx, |ui| {
                     egui::Frame::window(ui.style()).show(ui, |ui| {
+                        let drawer_height = ((screen.bottom() - top) * 0.65).clamp(220.0, 440.0);
                         ui.set_width(272.0);
-                        ui.set_min_height((screen.bottom() - top - 24.0).max(0.0));
-                        ui.set_max_height((screen.bottom() - top - 24.0).max(0.0));
+                        ui.set_min_height(drawer_height);
+                        ui.set_max_height(drawer_height);
                         ui.horizontal(|ui| {
-                            ui.heading("Téléchargements");
-                            close_queue = ui.button("Fermer").clicked();
+                            ui.label(RichText::new("Téléchargements").size(16.0).strong());
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                close_queue = ui.button("✕").clicked();
+                            });
                         });
                         ui.separator();
                         if self.queue.is_empty() {
@@ -4982,10 +4989,7 @@ mod download_detection_tests {
             })
             .collect::<Vec<_>>();
         let missing = chapters.iter().collect::<Vec<_>>();
-        assert_eq!(
-            missing_chapter_summary(&missing),
-            "10 nouveaux · Chapter 11–Chapter 20"
-        );
+        assert_eq!(missing_chapter_summary(&missing), "Chapter 11-Chapter 20");
     }
 
     #[test]
@@ -5191,12 +5195,12 @@ mod download_detection_tests {
             cover_url: None,
             latest_id: "CH20".into(),
         };
-        let mut notices = vec![(series.clone(), "10 nouveaux · Chapter 11–Chapter 20".into())];
+        let mut notices = vec![(series.clone(), "Chapter 11-Chapter 20".into())];
 
         assert!(!update_series_notification(
             &mut notices,
             &series,
-            Some("10 nouveaux · Chapter 11–Chapter 20".into())
+            Some("Chapter 11-Chapter 20".into())
         ));
         assert_eq!(notices.len(), 1);
         assert!(update_series_notification(&mut notices, &series, None));
@@ -5204,9 +5208,9 @@ mod download_detection_tests {
         assert!(update_series_notification(
             &mut notices,
             &series,
-            Some("2 nouveaux · Chapter 21–Chapter 22".into())
+            Some("Chapter 21-Chapter 22".into())
         ));
-        assert_eq!(notices[0].1, "2 nouveaux · Chapter 21–Chapter 22");
+        assert_eq!(notices[0].1, "Chapter 21-Chapter 22");
     }
 
     #[test]

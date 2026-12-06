@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(not(debug_assertions), feature = "gui", target_os = "windows"),
+    windows_subsystem = "windows"
+)]
+
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use reqwest::{header, Client, Url};
