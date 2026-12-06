@@ -98,13 +98,13 @@ See the [Docker guide](docs/DOCKER.md) for deployment and API access.
   - English is used until a language is selected. Automatic checks run every 60 minutes by default. Automatic downloads are opt-in. The Linux desktop uses `notify-send` to deliver notifications.
   - Downloads are organized per series: `<download_dir>/<Series>/<Chapter>.cbz` (or `<Chapter>/` folder when CBZ export is disabled).
 - **Headless service and Docker**:
-  - `HAKUNEKO_*` environment variables:
-    - `HAKUNEKO_DATA_DIR` (container default `/config`)
-    - `HAKUNEKO_DOWNLOAD_DIR` (container default `/downloads`)
-    - `HAKUNEKO_POLL_SECONDS` (`900` in `Dockerfile`/`docker-compose.yml`, `21600` in `HeadlessConfig::from_env`, `0` disables the scheduler)
-    - `HAKUNEKO_AUTO_DOWNLOAD` (defaults to `false`)
-    - `HAKUNEKO_EXPORT_CBZ` (`true`/`false`)
-    - `HAKUNEKO_REQUEST_DELAY_MS` (enforced floor: `900` ms)
+  - `RUSTYNEKO_*` environment variables:
+    - `RUSTYNEKO_DATA_DIR` (container default `/config`)
+    - `RUSTYNEKO_DOWNLOAD_DIR` (container default `/downloads`)
+    - `RUSTYNEKO_POLL_SECONDS` (`900` in `Dockerfile`/`docker-compose.yml`, `21600` in `HeadlessConfig::from_env`, `0` disables the scheduler)
+    - `RUSTYNEKO_AUTO_DOWNLOAD` (defaults to `false`)
+    - `RUSTYNEKO_EXPORT_CBZ` (`true`/`false`)
+    - `RUSTYNEKO_REQUEST_DELAY_MS` (enforced floor: `900` ms)
   - Containerization: `Dockerfile` (multi-stage `rust:1-bookworm` → `debian:bookworm-slim`, non-root user `10001:10001`), `docker-compose.yml`, guide in `docs/DOCKER.md`.
 
 ---

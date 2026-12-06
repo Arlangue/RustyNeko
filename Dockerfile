@@ -14,12 +14,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && mkdir -p /config /downloads \
     && chown -R rustyneko:rustyneko /config /downloads
 COPY --from=builder /src/target/release/rustyneko /usr/local/bin/rustyneko
-ENV HAKUNEKO_DATA_DIR=/config \
-    HAKUNEKO_DOWNLOAD_DIR=/downloads \
-    HAKUNEKO_POLL_SECONDS=900 \
-    HAKUNEKO_AUTO_DOWNLOAD=false \
-    HAKUNEKO_EXPORT_CBZ=true \
-    HAKUNEKO_REQUEST_DELAY_MS=1200 \
+ENV RUSTYNEKO_DATA_DIR=/config \
+    RUSTYNEKO_DOWNLOAD_DIR=/downloads \
+    RUSTYNEKO_POLL_SECONDS=900 \
+    RUSTYNEKO_AUTO_DOWNLOAD=false \
+    RUSTYNEKO_EXPORT_CBZ=true \
+    RUSTYNEKO_REQUEST_DELAY_MS=1200 \
     RUST_LOG=info
 VOLUME ["/config", "/downloads"]
 USER 10001:10001

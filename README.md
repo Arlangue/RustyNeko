@@ -101,7 +101,7 @@ catalog (`index.pb`).
 
 Docker checks favorites every 15 minutes by default and shows updates in the
 dashboard and API. Automatic downloads are off by default in both desktop and
-headless mode. Set `HAKUNEKO_AUTO_DOWNLOAD=true` to enable them in Docker.
+headless mode. Set `RUSTYNEKO_AUTO_DOWNLOAD=true` to enable them in Docker.
 
 The service binds to `127.0.0.1` by default. Inside a container, use
 `--bind 0.0.0.0:8765` behind an appropriate network and reverse proxy.

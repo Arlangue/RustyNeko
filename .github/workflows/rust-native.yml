@@ -76,7 +76,7 @@ jobs:
           docker run --detach --rm \
             --name rustyneko-ci-smoke \
             --publish 127.0.0.1:18765:8765 \
-            --env HAKUNEKO_POLL_SECONDS=0 \
+            --env RUSTYNEKO_POLL_SECONDS=0 \
             rustyneko:local
           cleanup() { docker stop rustyneko-ci-smoke >/dev/null 2>&1 || true; }
           trap cleanup EXIT

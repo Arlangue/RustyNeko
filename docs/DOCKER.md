@@ -41,13 +41,13 @@ cached data, and downloads.
 | Compose setting | Default | Effect |
 | --- | --- | --- |
 | `HOST_BIND_ADDRESS` | `127.0.0.1` | Host address that publishes the web port |
-| `HAKUNEKO_POLL_SECONDS` | `900` | Seconds between update checks. Use `0` for manual checks only |
-| `HAKUNEKO_AUTO_DOWNLOAD` | `false` | Set to `true` to download new chapters found during checks |
-| `HAKUNEKO_EXPORT_CBZ` | `true` | Package downloaded chapters as CBZ archives |
-| `HAKUNEKO_REQUEST_DELAY_MS` | `1200` | Delay between requests, subject to connector minimums |
+| `RUSTYNEKO_POLL_SECONDS` | `900` | Seconds between update checks. Use `0` for manual checks only |
+| `RUSTYNEKO_AUTO_DOWNLOAD` | `false` | Set to `true` to download new chapters found during checks |
+| `RUSTYNEKO_EXPORT_CBZ` | `true` | Package downloaded chapters as CBZ archives |
+| `RUSTYNEKO_REQUEST_DELAY_MS` | `1200` | Delay between requests, subject to connector minimums |
 
-The headless server uses the same `HAKUNEKO_*` environment settings when run
-directly. Set `HAKUNEKO_DATA_DIR` and `HAKUNEKO_DOWNLOAD_DIR` to the desired
+The headless server uses the same `RUSTYNEKO_*` environment settings when run
+directly. Set `RUSTYNEKO_DATA_DIR` and `RUSTYNEKO_DOWNLOAD_DIR` to the desired
 directories in that mode. Checks report updates in the web dashboard and
 `GET /api/activity`.
 

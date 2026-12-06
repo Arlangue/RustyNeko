@@ -67,11 +67,11 @@ pub struct HeadlessConfig {
 }
 
 impl HeadlessConfig {
-    /// Read container-friendly settings from `HAKUNEKO_*` environment values.
+    /// Read container-friendly settings from `RUSTYNEKO_*` environment values.
     pub fn from_env() -> Self {
-        let seconds = env_u64("HAKUNEKO_POLL_SECONDS", 6 * 60 * 60);
-        let delay_ms = env_u64("HAKUNEKO_REQUEST_DELAY_MS", 1200).max(900);
-        let mangadex_language = match std::env::var("HAKUNEKO_MANGADEX_LANG") {
+        let seconds = env_u64("RUSTYNEKO_POLL_SECONDS", 6 * 60 * 60);
+        let delay_ms = env_u64("RUSTYNEKO_REQUEST_DELAY_MS", 1200).max(900);
+        let mangadex_language = match std::env::var("RUSTYNEKO_MANGADEX_LANG") {
             Ok(value) => {
                 let trimmed = value.trim();
                 if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
@@ -84,11 +84,11 @@ impl HeadlessConfig {
         };
         Self {
             poll_interval: Duration::from_secs(seconds),
-            auto_download: env_bool("HAKUNEKO_AUTO_DOWNLOAD", false),
-            download_dir: std::env::var_os("HAKUNEKO_DOWNLOAD_DIR")
+            auto_download: env_bool("RUSTYNEKO_AUTO_DOWNLOAD", false),
+            download_dir: std::env::var_os("RUSTYNEKO_DOWNLOAD_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("/downloads")),
-            export_cbz: env_bool("HAKUNEKO_EXPORT_CBZ", true),
+            export_cbz: env_bool("RUSTYNEKO_EXPORT_CBZ", true),
             request_delay: Duration::from_millis(delay_ms),
             mangadex_language,
         }
@@ -1766,7 +1766,7 @@ fn env_bool(name: &str, default: bool) -> bool {
 }
 
 fn bookmarks_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("HAKUNEKO_DATA_DIR") {
+    if let Some(path) = std::env::var_os("RUSTYNEKO_DATA_DIR") {
         return PathBuf::from(path).join("bookmarks.json");
     }
     dirs_next::data_local_dir()
