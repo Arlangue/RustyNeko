@@ -16,7 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 COPY --from=builder /src/target/release/rustyneko /usr/local/bin/rustyneko
 ENV RUSTYNEKO_DATA_DIR=/config \
     RUSTYNEKO_DOWNLOAD_DIR=/downloads \
-    RUSTYNEKO_POLL_SECONDS=900 \
+    RUSTYNEKO_POLL_SECONDS=21600 \
     RUSTYNEKO_AUTO_DOWNLOAD=false \
     RUSTYNEKO_EXPORT_CBZ=true \
     RUSTYNEKO_REQUEST_DELAY_MS=1200 \

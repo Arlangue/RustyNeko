@@ -26,9 +26,18 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{net::TcpListener, sync::Mutex};
+use tokio::{
+    net::TcpListener,
+    sync::{watch, Mutex},
+};
 
 const HTML: &str = include_str!("headless.html");
+const MAX_POLL_INTERVAL_SECONDS: u64 = 365 * 24 * 60 * 60;
+
+#[derive(Deserialize, Serialize)]
+struct SchedulerSettings {
+    poll_interval_seconds: u64,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Bookmark {
@@ -56,6 +65,7 @@ struct AppState {
     cover_client: Client,
     bookmarks: Arc<Mutex<Vec<Bookmark>>>,
     storage_path: PathBuf,
+    poll_interval: Arc<Mutex<watch::Sender<u64>>>,
     destination_roots: Arc<Vec<PathBuf>>,
     extra_destinations: Arc<Mutex<Vec<PathBuf>>>,
     config: HeadlessConfig,
@@ -399,6 +409,14 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
     let address = address.unwrap_or(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8765));
     let storage_path = bookmarks_path();
     let bookmarks = read_bookmarks(&storage_path)?;
+    let saved_schedule: Option<SchedulerSettings> =
+        read_json(&storage_path.with_file_name("scheduler.json"))?;
+    let initial_interval = saved_schedule
+        .map_or(config.poll_interval.as_secs(), |settings| {
+            settings.poll_interval_seconds
+        })
+        .min(MAX_POLL_INTERVAL_SECONDS);
+    let (poll_interval, schedule) = watch::channel(initial_interval);
     let extra_destinations = read_list(&storage_path.with_file_name("destinations.json"))?;
     let destination_roots = std::env::var_os("RUSTYNEKO_DESTINATION_ROOTS")
         .map(|value| {
@@ -425,6 +443,7 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
         cover_client,
         bookmarks: Arc::new(Mutex::new(bookmarks)),
         storage_path,
+        poll_interval: Arc::new(Mutex::new(poll_interval)),
         destination_roots: Arc::new(destination_roots),
         extra_destinations: Arc::new(Mutex::new(extra_destinations)),
         config,
@@ -453,34 +472,50 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
         .with_context(|| format!("bind local web dashboard at {address}"))?;
     println!("RustyNeko web dashboard: http://{address}/");
     crate::logger::info(format!("RustyNeko web dashboard: http://{address}/"));
-    if !state.config.poll_interval.is_zero() {
-        let scheduler_state = state.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(scheduler_state.config.poll_interval).await;
-                let report = perform_check(&scheduler_state, None).await;
-                let summary = format!(
-                    "Scheduled manga check: {} updated, {} unchanged, {} downloaded, {} errors",
-                    report.updated,
-                    report.unchanged,
-                    report.downloaded,
-                    report.errors.len()
-                );
-                println!("{summary}");
-                crate::logger::info(&summary);
-            }
-        });
-    }
+    tokio::spawn(run_scheduler(state.clone(), schedule));
     axum::serve(listener, app)
         .await
         .context("serve local dashboard")?;
     Ok(())
 }
 
+async fn run_scheduler(state: AppState, mut schedule: watch::Receiver<u64>) {
+    loop {
+        let seconds = *schedule.borrow_and_update();
+        if seconds == 0 {
+            if schedule.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
+        tokio::select! {
+            biased;
+            changed = schedule.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                continue;
+            }
+            _ = tokio::time::sleep(Duration::from_secs(seconds)) => {}
+        }
+        let report = perform_check(&state, None).await;
+        let summary = format!(
+            "Scheduled manga check: {} updated, {} unchanged, {} downloaded, {} errors",
+            report.updated,
+            report.unchanged,
+            report.downloaded,
+            report.errors.len()
+        );
+        println!("{summary}");
+        crate::logger::info(&summary);
+    }
+}
+
 fn build_router(state: AppState, auth: ApiAuth) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/api/health", get(health))
+        .route("/api/settings/scheduler", put(update_scheduler))
         .route("/api/bookmarks", get(get_bookmarks))
         .route("/api/covers/:provider/:id", get(get_cover))
         .route("/api/bookmarks", post(add_bookmark))
@@ -617,12 +652,13 @@ async fn index() -> Html<&'static str> {
 
 async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     let (cached_covers, cover_bytes) = cover_cache_stats(&state.storage_path);
+    let poll_interval = *state.poll_interval.lock().await.borrow();
     Json(serde_json::json!({
         "ok": true,
         "product": "RustyNeko",
         "connector": "weebcentral, mangadex, mangapill, kagane, mangadot",
         "scope": "manga",
-        "poll_interval_seconds": state.config.poll_interval.as_secs(),
+        "poll_interval_seconds": poll_interval,
         "auto_download": state.config.auto_download,
         "export_cbz": state.config.export_cbz,
         "download_directory": state.config.download_dir,
@@ -643,6 +679,34 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
             .as_deref()
             .is_some_and(|token| !token.trim().is_empty()),
     }))
+}
+
+async fn update_scheduler(
+    State(state): State<AppState>,
+    Json(settings): Json<SchedulerSettings>,
+) -> axum::response::Response {
+    let seconds = settings.poll_interval_seconds;
+    if seconds != 0 && !(60..=MAX_POLL_INTERVAL_SECONDS).contains(&seconds) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Indiquez zéro ou un intervalle entre une minute et un an.",
+        );
+    }
+    let schedule = state.poll_interval.lock().await;
+    if let Err(error) = write_json(
+        &state.storage_path.with_file_name("scheduler.json"),
+        &settings,
+    ) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+    }
+    schedule.send_if_modified(|current| {
+        if *current == seconds {
+            return false;
+        }
+        *current = seconds;
+        true
+    });
+    Json(settings).into_response()
 }
 
 async fn get_bookmarks(State(state): State<AppState>) -> Json<Vec<Bookmark>> {
@@ -2407,12 +2471,18 @@ fn read_bookmarks(path: &Path) -> Result<Vec<Bookmark>> {
 }
 
 fn read_list<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
+    Ok(read_json(path)?.unwrap_or_default())
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
-    serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .with_context(|| format!("parse {}", path.display()))
 }
 
 fn write_bookmarks(path: &Path, bookmarks: &[Bookmark]) -> Result<()> {
@@ -2420,12 +2490,16 @@ fn write_bookmarks(path: &Path, bookmarks: &[Bookmark]) -> Result<()> {
 }
 
 fn write_list<T: Serialize>(path: &Path, items: &[T]) -> Result<()> {
+    write_json(path, items)
+}
+
+fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
     fs::create_dir_all(parent)?;
-    let bytes = serde_json::to_vec_pretty(items)?;
+    let bytes = serde_json::to_vec_pretty(value)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)
         .with_context(|| format!("create temporary file in {}", parent.display()))?;
     temporary
@@ -3036,6 +3110,7 @@ mod auth_tests {
             cover_client: Client::new(),
             bookmarks: Arc::new(Mutex::new(Vec::new())),
             storage_path: PathBuf::from("bookmarks.json"),
+            poll_interval: Arc::new(Mutex::new(watch::channel(0).0)),
             destination_roots: Arc::new(Vec::new()),
             extra_destinations: Arc::new(Mutex::new(Vec::new())),
             config: HeadlessConfig {
@@ -3064,6 +3139,38 @@ mod auth_tests {
 
     async fn status(app: Router, request: Request<Body>) -> StatusCode {
         app.oneshot(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn updates_to_the_check_interval_are_persisted_and_sent_to_the_scheduler() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = test_state(None);
+        state.storage_path = directory.path().join("bookmarks.json");
+        let mut schedule = state.poll_interval.lock().await.subscribe();
+        let app = build_router(state.clone(), ApiAuth::default());
+        let update = |seconds: u64| {
+            Request::put("/api/settings/scheduler")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"poll_interval_seconds": seconds}).to_string(),
+                ))
+                .unwrap()
+        };
+        assert_eq!(status(app.clone(), update(21_600)).await, StatusCode::OK);
+        assert!(schedule.has_changed().unwrap());
+        assert_eq!(*schedule.borrow_and_update(), 21_600);
+        assert_eq!(
+            status(app.clone(), update(1)).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(!schedule.has_changed().unwrap());
+        assert_eq!(status(app, update(0)).await, StatusCode::OK);
+        assert_eq!(*schedule.borrow_and_update(), 0);
+
+        let saved: SchedulerSettings = read_json(&directory.path().join("scheduler.json"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.poll_interval_seconds, 0);
     }
 
     #[tokio::test]

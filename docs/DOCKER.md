@@ -41,7 +41,7 @@ cached data, and downloads.
 | Compose setting | Default | Effect |
 | --- | --- | --- |
 | `HOST_BIND_ADDRESS` | `127.0.0.1` | Host address that publishes the web port |
-| `RUSTYNEKO_POLL_SECONDS` | `900` | Seconds between update checks. Use `0` for manual checks only |
+| `RUSTYNEKO_POLL_SECONDS` | `21600` | Initial interval, in seconds. Use `0` for manual checks only. The interval saved under Admin takes precedence. |
 | `RUSTYNEKO_AUTO_DOWNLOAD` | `false` | Set to `true` to download new chapters found during checks |
 | `RUSTYNEKO_EXPORT_CBZ` | `true` | Package downloaded chapters as CBZ archives |
 | `RUSTYNEKO_REQUEST_DELAY_MS` | `1200` | Legacy base delay; per-connector variables take precedence |
