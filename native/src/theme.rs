@@ -204,6 +204,22 @@ impl ThemeColors {
         )
     }
 
+    pub fn to_hex_array_json(&self) -> String {
+        let hex = |c: u32| format!("\"#{:06X}\"", c & 0x00FF_FFFF);
+        format!(
+            "[{}, {}, {}, {}, {}, {}, {}, {}, {}]",
+            hex(self.background),
+            hex(self.surface),
+            hex(self.surface_alt),
+            hex(self.border),
+            hex(self.text),
+            hex(self.muted_text),
+            hex(self.accent),
+            hex(self.accent_hover),
+            hex(self.success),
+        )
+    }
+
     pub fn to_egui(&self) -> Visuals {
         let background = Self::color(self.background);
         let surface = Self::color(self.surface);
@@ -419,8 +435,34 @@ pub fn config_path() -> PathBuf {
         .join(CONFIG_FILE)
 }
 
-/// Parse a custom theme JSON file, accepting either `ThemeColors` or `ThemeConfig`
-/// and allowing colors as `0xRRGGBB` integers or `"#RRGGBB"` / `"0xRRGGBB"` strings.
+fn parse_color_value(raw: &serde_json::Value, key: &str) -> Result<u32, String> {
+    if let Some(number) = raw.as_u64() {
+        return u32::try_from(number)
+            .map(|val| val & 0x00FF_FFFF)
+            .map_err(|_| localized_format!("Couleur `{key}` invalide", "Invalid `{key}` color"));
+    }
+    if let Some(text) = raw.as_str() {
+        let trimmed = text.trim();
+        let hex = trimmed
+            .strip_prefix('#')
+            .or_else(|| trimmed.strip_prefix("0x"))
+            .or_else(|| trimmed.strip_prefix("0X"))
+            .unwrap_or(trimmed);
+        if hex.len() == 6 && hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return u32::from_str_radix(hex, 16).map_err(|_| {
+                localized_format!("Couleur `{key}` invalide", "Invalid `{key}` color")
+            });
+        }
+    }
+    Err(localized_format!(
+        "Couleur `{key}` invalide (attendu #RRGGBB ou entier)",
+        "Invalid `{key}` color (expected #RRGGBB or an integer)"
+    ))
+}
+
+/// Parse a custom theme JSON payload, accepting a human-readable hex array
+/// `[background, surface, surface_alt, border, text, muted_text, accent, accent_hover, success]`
+/// as well as `ThemeColors` or `ThemeConfig` objects.
 pub fn parse_theme_json(bytes: &[u8]) -> Result<ThemeColors, String> {
     let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|error| {
         localized_format!(
@@ -428,6 +470,54 @@ pub fn parse_theme_json(bytes: &[u8]) -> Result<ThemeColors, String> {
             "Invalid theme JSON: {error}"
         )
     })?;
+    let defaults = ThemeColors::midnight();
+
+    if let Some(items) = value.as_array() {
+        if items.is_empty() || items.len() > 9 {
+            return Err(text(
+                "Le tableau de thème doit contenir entre 1 et 9 couleurs",
+                "Theme array must contain between 1 and 9 colors",
+            )
+            .to_owned());
+        }
+        const KEYS: [&str; 9] = [
+            "background",
+            "surface",
+            "surface_alt",
+            "border",
+            "text",
+            "muted_text",
+            "accent",
+            "accent_hover",
+            "success",
+        ];
+        let mut values = [
+            defaults.background,
+            defaults.surface,
+            defaults.surface_alt,
+            defaults.border,
+            defaults.text,
+            defaults.muted_text,
+            defaults.accent,
+            defaults.accent_hover,
+            defaults.success,
+        ];
+        for (idx, item) in items.iter().enumerate() {
+            values[idx] = parse_color_value(item, KEYS[idx])?;
+        }
+        return Ok(ThemeColors {
+            background: values[0],
+            surface: values[1],
+            surface_alt: values[2],
+            border: values[3],
+            text: values[4],
+            muted_text: values[5],
+            accent: values[6],
+            accent_hover: values[7],
+            success: values[8],
+        });
+    }
+
     let object = value
         .get("custom")
         .and_then(serde_json::Value::as_object)
@@ -436,35 +526,11 @@ pub fn parse_theme_json(bytes: &[u8]) -> Result<ThemeColors, String> {
             text("Format de thème JSON invalide", "Invalid theme JSON format").to_owned()
         })?;
 
-    let defaults = ThemeColors::midnight();
     let read_color = |key: &str, fallback: u32| -> Result<u32, String> {
         let Some(raw) = object.get(key) else {
             return Ok(fallback);
         };
-        if let Some(number) = raw.as_u64() {
-            return u32::try_from(number)
-                .map(|val| val & 0x00FF_FFFF)
-                .map_err(|_| {
-                    localized_format!("Couleur `{key}` invalide", "Invalid `{key}` color")
-                });
-        }
-        if let Some(text) = raw.as_str() {
-            let trimmed = text.trim();
-            let hex = trimmed
-                .strip_prefix('#')
-                .or_else(|| trimmed.strip_prefix("0x"))
-                .or_else(|| trimmed.strip_prefix("0X"))
-                .unwrap_or(trimmed);
-            if hex.len() == 6 && hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
-                return u32::from_str_radix(hex, 16).map_err(|_| {
-                    localized_format!("Couleur `{key}` invalide", "Invalid `{key}` color")
-                });
-            }
-        }
-        Err(localized_format!(
-            "Couleur `{key}` invalide (attendu #RRGGBB ou entier)",
-            "Invalid `{key}` color (expected #RRGGBB or an integer)"
-        ))
+        parse_color_value(raw, key)
     };
 
     Ok(ThemeColors {
@@ -524,5 +590,20 @@ mod tests {
         let parsed_wrapped = parse_theme_json(wrapped).unwrap();
         assert_eq!(parsed_wrapped.background, 0x010203);
         assert_eq!(parsed_wrapped.text, 0xFAFAFA);
+    }
+
+    #[test]
+    fn parse_theme_json_supports_hex_array_roundtrip() {
+        let sakura = ThemeColors::sakura();
+        let code = sakura.to_hex_array_json();
+        assert!(code.starts_with("[\"#"));
+        let parsed = parse_theme_json(code.as_bytes()).unwrap();
+        assert_eq!(parsed, sakura);
+
+        let partial = br##"["#101214", "#1B2230"]"##;
+        let parsed_partial = parse_theme_json(partial).unwrap();
+        assert_eq!(parsed_partial.background, 0x101214);
+        assert_eq!(parsed_partial.surface, 0x1B2230);
+        assert_eq!(parsed_partial.accent, ThemeColors::midnight().accent);
     }
 }

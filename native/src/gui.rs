@@ -919,8 +919,7 @@ impl App {
                 && !new_chapters.is_empty();
         let last_scan_at = load_last_scan(&last_scan_path());
         let theme_config = ThemeConfig::load();
-        let theme_json_input =
-            serde_json::to_string_pretty(&theme_config.colors()).unwrap_or_default();
+        let theme_json_input = theme_config.colors().to_hex_array_json();
         let auto_scan_enabled = preferences.auto_scan_enabled;
         let auto_scan_interval_minutes = preferences.auto_scan_interval_minutes.clamp(1, 1440);
         let desktop_notifications = preferences.desktop_notifications;
@@ -4508,7 +4507,7 @@ impl eframe::App for App {
                                                 self.theme_config.custom = colors;
                                                 self.theme_config.choice = ThemeChoice::Custom;
                                                 self.theme_config.apply(ctx);
-                                                self.theme_json_input = serde_json::to_string_pretty(&self.theme_config.colors()).unwrap_or_default();
+                                                self.theme_json_input = self.theme_config.colors().to_hex_array_json();
                                                 match self.theme_config.save() {
                                                     Ok(()) => {
                                                         self.status = text("Thème personnalisé importé et appliqué", "Custom theme imported and applied").into();
@@ -4663,7 +4662,7 @@ impl eframe::App for App {
                                         {
                                             self.theme_config.choice = choice;
                                             self.theme_config.apply(ctx);
-                                            self.theme_json_input = serde_json::to_string_pretty(&self.theme_config.colors()).unwrap_or_default();
+                                            self.theme_json_input = self.theme_config.colors().to_hex_array_json();
                                             if let Err(error) = self.theme_config.save() {
                                                 self.status = localized_format!("Impossible d’enregistrer le thème : {error}", "Could not save the theme: {error}"
                                                 );
@@ -4681,11 +4680,14 @@ impl eframe::App for App {
                                 .inner_margin(12.0)
                                 .show(ui, |ui| {
                                     ui.set_min_width((available - 26.0).max(160.0));
-                                    ui.label(RichText::new(text("Code thème personnalisé (JSON)", "Custom theme code (JSON)")).strong());
+                                    ui.label(RichText::new(text("Code thème personnalisé (tableau hex)", "Custom theme code (hex array)")).strong());
                                     ui.label(
-                                        RichText::new(text("Colle ici du JSON de thème puis clique sur Appliquer le code.", "Paste your theme JSON here and click Apply code."))
-                                            .small()
-                                            .color(ui.visuals().weak_text_color()),
+                                        RichText::new(text(
+                                            "Ordre : [background, surface, surface_alt, border, text, muted_text, accent, accent_hover, success]",
+                                            "Order: [background, surface, surface_alt, border, text, muted_text, accent, accent_hover, success]",
+                                        ))
+                                        .small()
+                                        .color(ui.visuals().weak_text_color()),
                                     );
                                     ui.add_space(6.0);
                                     ui.add(
@@ -4703,7 +4705,7 @@ impl eframe::App for App {
                                                 self.theme_config.custom = colors;
                                                 self.theme_config.choice = ThemeChoice::Custom;
                                                 self.theme_config.apply(ctx);
-                                                self.theme_json_input = serde_json::to_string_pretty(&self.theme_config.colors()).unwrap_or_default();
+                                                self.theme_json_input = self.theme_config.colors().to_hex_array_json();
                                                 match self.theme_config.save() {
                                                     Ok(()) => {
                                                         self.status = text("Code thème personnalisé appliqué et enregistré", "Custom theme code applied and saved").into();
@@ -4778,7 +4780,7 @@ impl eframe::App for App {
                                         if ui.button(text("Réinitialiser la palette", "Reset palette")).clicked() {
                                             self.theme_config.custom = ThemeColors::midnight();
                                             self.theme_config.apply(ctx);
-                                            self.theme_json_input = serde_json::to_string_pretty(&self.theme_config.colors()).unwrap_or_default();
+                                            self.theme_json_input = self.theme_config.colors().to_hex_array_json();
                                             self.theme_save_deadline = None;
                                             if let Err(error) = self.theme_config.save() {
                                                 self.status = localized_format!("Impossible d’enregistrer le thème : {error}", "Could not save the theme: {error}"
@@ -4809,7 +4811,7 @@ impl eframe::App for App {
                                                 success: values[8],
                                             };
                                             self.theme_config.apply(ctx);
-                                            self.theme_json_input = serde_json::to_string_pretty(&self.theme_config.colors()).unwrap_or_default();
+                                            self.theme_json_input = self.theme_config.colors().to_hex_array_json();
                                             self.theme_save_deadline =
                                                 Some(Instant::now() + Duration::from_millis(350));
                                         }
