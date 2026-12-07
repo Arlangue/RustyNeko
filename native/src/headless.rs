@@ -494,6 +494,10 @@ fn build_router(state: AppState, auth: ApiAuth) -> Router {
         )
         .route("/api/bookmarks/import", post(import_hakuneko_bookmarks))
         .route(
+            "/api/bookmarks/import-rustyneko",
+            post(import_rustyneko_bookmarks),
+        )
+        .route(
             "/api/bookmarks/import-tachibk",
             post(import_mihon_tachibk_bookmarks).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
@@ -1129,7 +1133,7 @@ async fn get_destinations(State(state): State<AppState>) -> Json<serde_json::Val
     Json(serde_json::json!({"default": state.config.download_dir, "paths": paths}))
 }
 
-fn destination_error(status: StatusCode, error: &str) -> axum::response::Response {
+fn json_error(status: StatusCode, error: &str) -> axum::response::Response {
     (status, Json(serde_json::json!({"error": error}))).into_response()
 }
 
@@ -1138,7 +1142,7 @@ async fn add_destination(
     Json(input): Json<DestinationInput>,
 ) -> axum::response::Response {
     if resolve_destination(&state, &input.path).is_none() {
-        return destination_error(
+        return json_error(
             StatusCode::BAD_REQUEST,
             "Choisissez un dossier existant dans les emplacements de téléchargement autorisés.",
         );
@@ -1156,7 +1160,7 @@ async fn add_destination(
         &extras,
     ) {
         extras.pop();
-        return destination_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
     }
     StatusCode::CREATED.into_response()
 }
@@ -1180,19 +1184,19 @@ async fn update_bookmark_destination(
     Json(input): Json<BookmarkDestination>,
 ) -> axum::response::Response {
     if !is_selectable_destination(&state, input.destination.as_deref()).await {
-        return destination_error(StatusCode::BAD_REQUEST, "Destination indisponible.");
+        return json_error(StatusCode::BAD_REQUEST, "Destination indisponible.");
     }
     let mut bookmarks = state.bookmarks.lock().await;
     let Some(index) = bookmarks.iter().position(|bookmark| {
         bookmark.provider == provider
             && provider_series_id(provider, &bookmark.url).is_ok_and(|value| value == id)
     }) else {
-        return destination_error(StatusCode::NOT_FOUND, "Manga introuvable.");
+        return json_error(StatusCode::NOT_FOUND, "Manga introuvable.");
     };
     let previous = std::mem::replace(&mut bookmarks[index].destination, input.destination);
     if let Err(error) = write_bookmarks(&state.storage_path, &bookmarks) {
         bookmarks[index].destination = previous;
-        return destination_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -1227,7 +1231,7 @@ async fn add_bookmark(
         .cover_url
         .filter(|raw| validated_cover_url(input.provider, raw).is_some());
     if !is_selectable_destination(&state, input.destination.as_deref()).await {
-        return destination_error(StatusCode::BAD_REQUEST, "Destination indisponible.");
+        return json_error(StatusCode::BAD_REQUEST, "Destination indisponible.");
     }
     let mut bookmarks = state.bookmarks.lock().await;
     if bookmarks.iter().any(|bookmark| {
@@ -1265,6 +1269,94 @@ async fn add_bookmark(
     (StatusCode::CREATED, Json(bookmark)).into_response()
 }
 
+#[derive(Default)]
+struct BookmarkMerge {
+    imported: usize,
+    duplicates: usize,
+    invalid: usize,
+    total: usize,
+}
+
+async fn merge_bookmarks(
+    state: &AppState,
+    entries: impl IntoIterator<Item = Bookmark>,
+) -> Result<BookmarkMerge> {
+    let mut bookmarks = state.bookmarks.lock().await;
+    let previous_len = bookmarks.len();
+    let mut known = bookmarks
+        .iter()
+        .filter_map(|bookmark| {
+            let id = provider_series_id(bookmark.provider, &bookmark.url).ok()?;
+            Some((bookmark.provider, id))
+        })
+        .collect::<std::collections::HashSet<_>>();
+    let mut report = BookmarkMerge::default();
+    for mut bookmark in entries {
+        let Ok(id) = provider_series_id(bookmark.provider, &bookmark.url) else {
+            report.invalid += 1;
+            continue;
+        };
+        let title = bookmark.title.trim();
+        if title.is_empty() || title.len() > 500 {
+            report.invalid += 1;
+            continue;
+        }
+        if !known.insert((bookmark.provider, id)) {
+            report.duplicates += 1;
+            continue;
+        }
+        bookmark.title = title.to_owned();
+        bookmarks.push(bookmark);
+        report.imported += 1;
+    }
+    if report.imported > 0 {
+        if let Err(error) = write_bookmarks(&state.storage_path, &bookmarks) {
+            bookmarks.truncate(previous_len);
+            return Err(error);
+        }
+    }
+    report.total = bookmarks.len();
+    Ok(report)
+}
+
+async fn import_rustyneko_bookmarks(
+    State(state): State<AppState>,
+    bytes: Bytes,
+) -> axum::response::Response {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    let mut entries: Vec<Bookmark> = match serde_json::from_slice(bytes) {
+        Ok(entries) => entries,
+        Err(_) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "Le fichier ne contient pas une liste de favoris RustyNeko valide.",
+            );
+        }
+    };
+    if entries.len() > 10_000 {
+        return json_error(StatusCode::BAD_REQUEST, "La liste dépasse 10 000 favoris.");
+    }
+    for bookmark in &mut entries {
+        bookmark.cover_url = bookmark
+            .cover_url
+            .take()
+            .filter(|url| validated_cover_url(bookmark.provider, url).is_some());
+        if !is_selectable_destination(&state, bookmark.destination.as_deref()).await {
+            bookmark.destination = None;
+        }
+    }
+    match merge_bookmarks(&state, entries).await {
+        Ok(report) => Json(serde_json::json!({
+            "imported": report.imported,
+            "duplicates": report.duplicates,
+            "unsupported": report.invalid,
+            "total": report.total,
+        }))
+        .into_response(),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
+}
+
 async fn import_hakuneko_bookmarks(
     State(state): State<AppState>,
     bytes: Bytes,
@@ -1280,56 +1372,23 @@ async fn import_hakuneko_bookmarks(
         }
     };
 
-    let mut bookmarks = state.bookmarks.lock().await;
-    let previous = bookmarks.clone();
-    let mut known = bookmarks
-        .iter()
-        .filter_map(|bookmark| {
-            let id = provider_series_id(bookmark.provider, &bookmark.url).ok()?;
-            Some((bookmark.provider, id))
-        })
-        .collect::<std::collections::HashSet<_>>();
-    let mut imported = 0usize;
-    let mut duplicates = report.duplicates;
-    for item in report.bookmarks {
-        let Ok(id) = provider_series_id(item.provider, &item.url) else {
-            continue;
-        };
-        if !known.insert((item.provider, id)) {
-            duplicates += 1;
-            continue;
-        }
-        bookmarks.push(Bookmark {
-            title: item.title,
-            url: item.url,
-            provider: item.provider,
-            latest: String::new(),
-            latest_id: String::new(),
-            latest_date: String::new(),
-            cover_url: None,
-            destination: None,
-        });
-        imported += 1;
-    }
-    if let Err(error) = write_bookmarks(&state.storage_path, &bookmarks) {
-        *bookmarks = previous;
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": error.to_string()})),
-        )
-            .into_response();
-    }
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "imported": imported,
-            "duplicates": duplicates,
-            "unsupported": report.unsupported,
+    let entries = report.bookmarks.into_iter().map(|item| Bookmark {
+        title: item.title,
+        url: item.url,
+        provider: item.provider,
+        ..Bookmark::default()
+    });
+    match merge_bookmarks(&state, entries).await {
+        Ok(result) => Json(serde_json::json!({
+            "imported": result.imported,
+            "duplicates": report.duplicates + result.duplicates,
+            "unsupported": report.unsupported + result.invalid,
             "unsupported_connectors": report.unsupported_connectors,
-            "total": bookmarks.len(),
-        })),
-    )
-        .into_response()
+            "total": result.total,
+        }))
+        .into_response(),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1385,56 +1444,24 @@ async fn import_mihon_tachibk_bookmarks(
         }
     };
 
-    let mut bookmarks = state.bookmarks.lock().await;
-    let previous = bookmarks.clone();
-    let mut known = bookmarks
-        .iter()
-        .filter_map(|bookmark| {
-            let id = provider_series_id(bookmark.provider, &bookmark.url).ok()?;
-            Some((bookmark.provider, id))
-        })
-        .collect::<std::collections::HashSet<_>>();
-    let mut imported = 0usize;
-    let mut duplicates = report.duplicates;
-    for item in report.bookmarks {
-        let Ok(id) = provider_series_id(item.provider, &item.url) else {
-            continue;
-        };
-        if !known.insert((item.provider, id)) {
-            duplicates += 1;
-            continue;
-        }
-        bookmarks.push(Bookmark {
-            title: item.title,
-            url: item.url,
-            provider: item.provider,
-            latest: String::new(),
-            latest_id: String::new(),
-            latest_date: String::new(),
-            cover_url: item.cover_url,
-            destination: None,
-        });
-        imported += 1;
-    }
-    if let Err(error) = write_bookmarks(&state.storage_path, &bookmarks) {
-        *bookmarks = previous;
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": error.to_string()})),
-        )
-            .into_response();
-    }
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "imported": imported,
-            "duplicates": duplicates,
-            "unsupported": report.unsupported,
+    let entries = report.bookmarks.into_iter().map(|item| Bookmark {
+        title: item.title,
+        url: item.url,
+        provider: item.provider,
+        cover_url: item.cover_url,
+        ..Bookmark::default()
+    });
+    match merge_bookmarks(&state, entries).await {
+        Ok(result) => Json(serde_json::json!({
+            "imported": result.imported,
+            "duplicates": report.duplicates + result.duplicates,
+            "unsupported": report.unsupported + result.invalid,
             "unsupported_sources": report.unsupported_sources,
-            "total": bookmarks.len(),
-        })),
-    )
-        .into_response()
+            "total": result.total,
+        }))
+        .into_response(),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
 }
 
 async fn remove_bookmark(
@@ -3028,6 +3055,82 @@ mod auth_tests {
 
     async fn status(app: Router, request: Request<Body>) -> StatusCode {
         app.oneshot(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn native_bookmark_import_preserves_markers_and_keeps_existing_entries() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut state = test_state(None);
+        state.storage_path = temporary.path().join("bookmarks.json");
+        let library = temporary.path().join("library");
+        fs::create_dir(&library).unwrap();
+        state.config.download_dir = library.clone();
+        state.destination_roots = Arc::new(vec![library.clone()]);
+        let router = build_router(state.clone(), ApiAuth::default());
+        let entries = serde_json::json!([
+            {
+                "title": "Berserk",
+                "url": "https://mangadex.org/title/801513ba-a712-498c-8f57-cae55b38cc92",
+                "provider": "mangadex",
+                "latest": "Chapter 100",
+                "latest_id": "chapter-marker",
+                "destination": library
+            },
+            {
+                "title": "Local cover",
+                "url": "https://weebcentral.com/series/01TEST/Local-Cover",
+                "cover_url": "C:/users/cover.webp",
+                "destination": temporary.path()
+            },
+            {
+                "title": "Invalid",
+                "url": "https://example.com/series/123"
+            },
+            {
+                "title": "From a retired connector",
+                "url": "https://example.org/series/456",
+                "provider": "retired"
+            }
+        ]);
+        fs::write(&state.storage_path, entries.to_string()).unwrap();
+        let saved = read_bookmarks(&state.storage_path).unwrap();
+        assert_eq!(saved.len(), 3);
+        assert_eq!(saved[0].latest_id, "chapter-marker");
+        fs::remove_file(&state.storage_path).unwrap();
+
+        let request = |body: String| {
+            Request::post("/api/bookmarks/import-rustyneko")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let response = router
+            .clone()
+            .oneshot(request(entries.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(report["unsupported"], 2);
+        let saved = read_bookmarks(&state.storage_path).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].latest_id, "chapter-marker");
+        assert_eq!(saved[0].destination.as_ref(), Some(&library));
+        assert!(saved[1].cover_url.is_none());
+        assert!(saved[1].destination.is_none());
+
+        let mut duplicate = entries[0].clone();
+        duplicate["latest_id"] = serde_json::json!("different-marker");
+        assert_eq!(
+            status(router, request(serde_json::json!([duplicate]).to_string())).await,
+            StatusCode::OK
+        );
+        let saved = read_bookmarks(&state.storage_path).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].latest_id, "chapter-marker");
     }
 
     #[tokio::test]

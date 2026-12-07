@@ -1,0 +1,26 @@
+name: NAS Docker image
+on:
+  push:
+    branches: [codex/nas-native-import]
+permissions:
+  contents: read
+jobs:
+  image:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build Docker image
+        run: docker build --tag rustyneko:local .
+      - name: Export image and checksum
+        run: |
+          set -o pipefail
+          docker save rustyneko:local | gzip > rustyneko-docker-linux-amd64.tar.gz
+          sha256sum rustyneko-docker-linux-amd64.tar.gz > rustyneko-docker-linux-amd64.sha256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rustyneko-nas-docker-image
+          path: |
+            rustyneko-docker-linux-amd64.tar.gz
+            rustyneko-docker-linux-amd64.sha256
+          compression-level: 0
+          if-no-files-found: error
