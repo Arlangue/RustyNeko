@@ -7753,7 +7753,9 @@ fn send_desktop_notification(title: &str, body: &str) {
                 crate::logger::write_stderr(format!("notify-send exited with {status}"));
             }
             Err(error) => {
-                crate::logger::write_stderr(format!("Could not send desktop notification: {error}"));
+                crate::logger::write_stderr(format!(
+                    "Could not send desktop notification: {error}"
+                ));
             }
         }
     });
