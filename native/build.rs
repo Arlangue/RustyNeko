@@ -12,6 +12,8 @@ fn main() {
         let mut resource = winres::WindowsResource::new();
         resource.set_icon("assets/rustyneko.ico");
         resource.set("ProductName", "RustyNeko");
+        resource.set("CompanyName", "Arlangue");
+        resource.set("OriginalFilename", "RustyNeko-windows-x86_64.exe");
         resource.set(
             "FileDescription",
             "RustyNeko - native manga library and downloader",
