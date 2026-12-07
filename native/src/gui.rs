@@ -680,6 +680,8 @@ struct App {
     reader_webtoon_gap: f32,
     reader_fullscreen: bool,
     reader_hide_toolbar: bool,
+    reader_toolbar_deadline: Option<Instant>,
+    reader_fullscreen_hint_until: Option<Instant>,
     local_chapters: Vec<LocalChapter>,
     local_refresh: Option<std::time::Instant>,
     local_tx: NotifySender,
@@ -697,6 +699,7 @@ struct App {
     anilist_auth: Option<crate::anilist::AuthSession>,
     anilist_pending: bool,
     anilist_waiting_for_browser: bool,
+    anilist_pending_url: Option<String>,
     anilist_viewer: Option<crate::anilist::Viewer>,
     anilist_manual: String,
     anilist_show_token: bool,
@@ -1030,6 +1033,8 @@ impl App {
             reader_webtoon_gap: preferences.reader_webtoon_gap.clamp(0.0, 64.0),
             reader_fullscreen: false,
             reader_hide_toolbar: false,
+            reader_toolbar_deadline: None,
+            reader_fullscreen_hint_until: None,
             local_chapters: Vec::new(),
             local_refresh: None,
             local_tx: notify_tx,
@@ -1047,6 +1052,7 @@ impl App {
             anilist_auth: None,
             anilist_pending: false,
             anilist_waiting_for_browser: false,
+            anilist_pending_url: None,
             anilist_viewer: None,
             anilist_manual: String::new(),
             anilist_show_token: false,
@@ -2681,6 +2687,7 @@ impl App {
                 self.anilist_viewer = Some(auth.viewer.clone());
                 self.anilist_pending = false;
                 self.anilist_waiting_for_browser = false;
+                self.anilist_pending_url = None;
                 self.anilist_auth = None;
                 self.anilist_manual.clear();
                 self.anilist_message = Some((
@@ -2695,12 +2702,14 @@ impl App {
             Some(Ok(Err(error))) => {
                 self.anilist_pending = false;
                 self.anilist_waiting_for_browser = false;
+                self.anilist_pending_url = None;
                 self.anilist_auth = None;
                 self.anilist_message = Some((false, error));
             }
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
                 self.anilist_pending = false;
                 self.anilist_waiting_for_browser = false;
+                self.anilist_pending_url = None;
                 self.anilist_auth = None;
                 self.anilist_message = Some((
                     false,
@@ -2729,6 +2738,7 @@ impl App {
             }
             Err(error) => {
                 self.anilist_waiting_for_browser = false;
+                self.anilist_pending_url = None;
                 self.anilist_message = Some((false, error));
             }
         }
@@ -2740,7 +2750,30 @@ impl App {
             self.anilist_message = Some((false, error));
             return;
         }
+        self.anilist_pending_url = crate::anilist::authorize_url(&config).ok();
         let receiver = crate::anilist::spawn_oauth(config);
+        if receiver.is_ok() {
+            self.anilist_waiting_for_browser = true;
+        }
+        self.start_anilist_auth(ctx, receiver);
+    }
+
+    fn fetch_anilist_token(&mut self, ctx: &egui::Context) {
+        let config = self.anilist.normalized();
+        if let Err(error) = config.save() {
+            self.anilist_message = Some((false, error));
+            return;
+        }
+        match crate::anilist::implicit_authorize_url(&config) {
+            Ok(url) => {
+                self.anilist_pending_url = Some(url);
+            }
+            Err(error) => {
+                self.anilist_message = Some((false, error));
+                return;
+            }
+        }
+        let receiver = crate::anilist::spawn_implicit(config);
         if receiver.is_ok() {
             self.anilist_waiting_for_browser = true;
         }
@@ -2769,6 +2802,7 @@ impl App {
         }
         self.anilist_pending = false;
         self.anilist_waiting_for_browser = false;
+        self.anilist_pending_url = None;
         self.anilist_message = Some((
             true,
             text("Connexion AniList annulée", "AniList sign-in cancelled").to_owned(),
@@ -2779,6 +2813,7 @@ impl App {
         self.anilist.access_token.clear();
         self.anilist_viewer = None;
         self.anilist_waiting_for_browser = false;
+        self.anilist_pending_url = None;
         match self.anilist.save() {
             Ok(()) => {
                 self.anilist_message = Some((
@@ -2787,6 +2822,23 @@ impl App {
                 ));
             }
             Err(error) => self.anilist_message = Some((false, error)),
+        }
+    }
+
+    fn set_reader_fullscreen(&mut self, ctx: &egui::Context, enabled: bool) {
+        self.reader_fullscreen = enabled;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(enabled));
+        if enabled {
+            self.reader_hide_toolbar = true;
+            self.reader_toolbar_deadline = None;
+            self.reader_fullscreen_hint_until = Some(Instant::now() + Duration::from_secs(3));
+            self.queue_open = false;
+            self.notifications_open = false;
+            ctx.request_repaint_after(Duration::from_secs(3));
+        } else {
+            self.reader_hide_toolbar = false;
+            self.reader_toolbar_deadline = None;
+            self.reader_fullscreen_hint_until = None;
         }
     }
 
@@ -2957,13 +3009,50 @@ impl App {
     }
 
     fn reader_view(&mut self, ctx: &egui::Context) {
+        if self.reader_fullscreen {
+            let now = Instant::now();
+            let activity = ctx.input(|input| {
+                input.pointer.delta() != Vec2::ZERO
+                    || input.pointer.any_click()
+                    || input.raw_scroll_delta != Vec2::ZERO
+                    || input
+                        .events
+                        .iter()
+                        .any(|event| matches!(event, egui::Event::Key { pressed: true, .. }))
+            });
+            if activity {
+                if self.reader_hide_toolbar {
+                    self.reader_hide_toolbar = false;
+                    self.reader_toolbar_deadline = Some(now + Duration::from_millis(2500));
+                } else if self.reader_toolbar_deadline.is_some() {
+                    self.reader_toolbar_deadline = Some(now + Duration::from_millis(2500));
+                }
+                ctx.request_repaint_after(Duration::from_millis(2500));
+            } else if self
+                .reader_toolbar_deadline
+                .is_some_and(|deadline| now >= deadline)
+            {
+                self.reader_hide_toolbar = true;
+                self.reader_toolbar_deadline = None;
+            }
+        }
         let mut pending_chapter_open: Option<(String, PathBuf)> = None;
+        let mut fullscreen_request: Option<bool> = None;
         let mut prefs_changed = false;
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::central_panel(&ctx.style())
-                    .inner_margin(if self.reader_hide_toolbar { 4.0 } else { 14.0 }),
-            )
+            .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(
+                if self.reader_fullscreen {
+                    if self.reader_hide_toolbar {
+                        0.0
+                    } else {
+                        8.0
+                    }
+                } else if self.reader_hide_toolbar {
+                    4.0
+                } else {
+                    14.0
+                },
+            ))
             .show(ctx, |ui| {
                 let current_id = match self.reader.as_ref() {
                     Some(reader) => reader.chapter_id.clone(),
@@ -3033,13 +3122,11 @@ impl App {
                         reader.step_backward();
                     }
                     if key_f || key_f11 {
-                        self.reader_fullscreen = !self.reader_fullscreen;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
-                            self.reader_fullscreen,
-                        ));
+                        fullscreen_request = Some(!self.reader_fullscreen);
                     }
                     if key_h {
                         self.reader_hide_toolbar = !self.reader_hide_toolbar;
+                        self.reader_toolbar_deadline = None;
                     }
                     if key_plus || ctrl_scroll > 0.0 {
                         reader.zoom = (reader.zoom + 0.1).clamp(0.25, 4.0);
@@ -3057,23 +3144,25 @@ impl App {
                 }
 
                 if self.reader_hide_toolbar {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .small_button(text("Afficher barre (H)", "Show bar (H)"))
-                            .clicked()
-                        {
-                            self.reader_hide_toolbar = false;
-                        }
-                        ui.label(
-                            RichText::new(format!(
-                                "{} · {} / {}",
-                                reader.display_name(),
-                                reader.current_page + 1,
-                                reader.page_count()
-                            ))
-                            .small(),
-                        );
-                    });
+                    if !self.reader_fullscreen {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .small_button(text("Afficher barre (H)", "Show bar (H)"))
+                                .clicked()
+                            {
+                                self.reader_hide_toolbar = false;
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · {} / {}",
+                                    reader.display_name(),
+                                    reader.current_page + 1,
+                                    reader.page_count()
+                                ))
+                                .small(),
+                            );
+                        });
+                    }
                 } else {
                     ui.horizontal_wrapped(|ui| {
                         if ui
@@ -3081,8 +3170,7 @@ impl App {
                             .clicked()
                         {
                             if self.reader_fullscreen {
-                                self.reader_fullscreen = false;
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                                fullscreen_request = Some(false);
                             }
                             self.section = 1;
                         }
@@ -3142,9 +3230,9 @@ impl App {
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                             if ui
                                 .button(if self.reader_fullscreen {
-                                    "🗗"
+                                    text("Réduire", "Exit fullscreen")
                                 } else {
-                                    "⛶"
+                                    text("Plein écran", "Fullscreen")
                                 })
                                 .on_hover_text(text(
                                     "Plein écran (F / F11)",
@@ -3152,17 +3240,15 @@ impl App {
                                 ))
                                 .clicked()
                             {
-                                self.reader_fullscreen = !self.reader_fullscreen;
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
-                                    self.reader_fullscreen,
-                                ));
+                                fullscreen_request = Some(!self.reader_fullscreen);
                             }
                             if ui
-                                .button("👁")
+                                .button(text("Masquer", "Hide"))
                                 .on_hover_text(text("Masquer la barre (H)", "Hide toolbar (H)"))
                                 .clicked()
                             {
                                 self.reader_hide_toolbar = true;
+                                self.reader_toolbar_deadline = None;
                             }
                             if ui.button(text("Suivante", "Next")).clicked() {
                                 reader.step_forward();
@@ -3407,6 +3493,30 @@ impl App {
                     ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
                 }
             });
+        if let Some(enabled) = fullscreen_request {
+            self.set_reader_fullscreen(ctx, enabled);
+        }
+        if let Some(until) = self.reader_fullscreen_hint_until {
+            let now = Instant::now();
+            if now < until {
+                egui::Area::new(egui::Id::new("reader_fullscreen_hint"))
+                    .anchor(egui::Align2::CENTER_TOP, [0.0, 16.0])
+                    .show(ctx, |ui| {
+                        egui::Frame::window(ui.style()).show(ui, |ui| {
+                            ui.label(
+                                RichText::new(text(
+                                    "F / Échap : quitter le plein écran",
+                                    "F / Esc: exit fullscreen",
+                                ))
+                                .strong(),
+                            );
+                        });
+                    });
+                ctx.request_repaint_after(until.saturating_duration_since(now));
+            } else {
+                self.reader_fullscreen_hint_until = None;
+            }
+        }
         if prefs_changed {
             let _ = self.persist_preferences();
         }
@@ -4328,68 +4438,79 @@ impl eframe::App for App {
             return;
         }
         let previous_section = self.section;
+        if self.section != 5 && self.reader_fullscreen {
+            self.set_reader_fullscreen(ctx, false);
+        }
+        let reader_fullscreen = self.section == 5 && self.reader_fullscreen;
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             if self.queue_open {
                 self.queue_open = false;
+            } else if self.reader_fullscreen {
+                self.set_reader_fullscreen(ctx, false);
             } else if self.section == 5 {
                 self.section = 1;
             } else if self.section != 0 {
                 self.section = 0;
             }
         }
-        let header = egui::TopBottomPanel::top("header")
-            .frame(
-                egui::Frame::default()
-                    .fill(ctx.style().visuals.window_fill)
-                    .inner_margin(egui::Margin::symmetric(14.0, 6.0)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("RustyNeko").size(21.0).strong());
-                    ui.add_space(12.0);
-                    ui.separator();
-                    self.navigation(ui);
-                    if self.busy {
-                        ui.spinner();
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        self.notification_button(ui);
-                        let last_check = self
-                            .last_scan_at
-                            .map(|checked_at| {
-                                chrono::DateTime::<chrono::Local>::from(checked_at)
-                                    .format("%d/%m/%Y %H:%M")
-                                    .to_string()
-                            })
-                            .unwrap_or_else(|| text("Jamais", "Never").into());
-                        ui.label(
-                            RichText::new(last_check)
-                                .small()
-                                .color(crate::theme::weak_text(ui.visuals())),
-                        )
-                        .on_hover_text(text(
-                            "Date du dernier contrôle terminé",
-                            "Date of the last completed check",
-                        ));
-                        self.check_favorites_button(ui, text("Vérifier", "Check"));
-                        if ui
-                            .add_enabled(
-                                self.verified_this_session
-                                    && self.scan_pending == 0
-                                    && !self.new_chapters.is_empty(),
-                                egui::Button::new(text("Tout télécharger", "Download all")),
+        let mut header_rect =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(ctx.screen_rect().width(), 0.0));
+        if !reader_fullscreen {
+            let header = egui::TopBottomPanel::top("header")
+                .frame(
+                    egui::Frame::default()
+                        .fill(ctx.style().visuals.window_fill)
+                        .inner_margin(egui::Margin::symmetric(14.0, 6.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("RustyNeko").size(21.0).strong());
+                        ui.add_space(12.0);
+                        ui.separator();
+                        self.navigation(ui);
+                        if self.busy {
+                            ui.spinner();
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            self.notification_button(ui);
+                            let last_check = self
+                                .last_scan_at
+                                .map(|checked_at| {
+                                    chrono::DateTime::<chrono::Local>::from(checked_at)
+                                        .format("%d/%m/%Y %H:%M")
+                                        .to_string()
+                                })
+                                .unwrap_or_else(|| text("Jamais", "Never").into());
+                            ui.label(
+                                RichText::new(last_check)
+                                    .small()
+                                    .color(crate::theme::weak_text(ui.visuals())),
                             )
                             .on_hover_text(text(
-                                "Télécharger tous les nouveaux chapitres détectés",
-                                "Download all newly detected chapters",
-                            ))
-                            .clicked()
-                        {
-                            self.download_all_new_chapters();
-                        }
+                                "Date du dernier contrôle terminé",
+                                "Date of the last completed check",
+                            ));
+                            self.check_favorites_button(ui, text("Vérifier", "Check"));
+                            if ui
+                                .add_enabled(
+                                    self.verified_this_session
+                                        && self.scan_pending == 0
+                                        && !self.new_chapters.is_empty(),
+                                    egui::Button::new(text("Tout télécharger", "Download all")),
+                                )
+                                .on_hover_text(text(
+                                    "Télécharger tous les nouveaux chapitres détectés",
+                                    "Download all newly detected chapters",
+                                ))
+                                .clicked()
+                            {
+                                self.download_all_new_chapters();
+                            }
+                        });
                     });
                 });
-            });
+            header_rect = header.response.rect;
+        }
         if previous_section == 4 && self.section != 4 {
             self.sync_pending_settings();
         }
@@ -4400,10 +4521,7 @@ impl eframe::App for App {
         if self.notifications_open {
             let mut open = true;
             egui::Window::new(text("Nouveaux chapitres", "New chapters"))
-                .anchor(
-                    egui::Align2::RIGHT_TOP,
-                    [-65.0, header.response.rect.bottom() + 6.0],
-                )
+                .anchor(egui::Align2::RIGHT_TOP, [-65.0, header_rect.bottom() + 6.0])
                 .default_width(345.0)
                 .open(&mut open)
                 .show(ctx, |ui| {
@@ -4446,7 +4564,7 @@ impl eframe::App for App {
         let pane_progress = ctx.animate_bool(egui::Id::new("download_drawer"), self.queue_open);
         if pane_progress > 0.0 {
             let screen = ctx.screen_rect();
-            let top = header.response.rect.bottom() + 8.0;
+            let top = header_rect.bottom() + 8.0;
             let mut close_queue = false;
             let mut clear_queue = false;
             let mut retry_failed_all = false;
@@ -4681,8 +4799,7 @@ impl eframe::App for App {
             let clicked_outside = ctx.input(|input| {
                 input.pointer.any_pressed()
                     && input.pointer.interact_pos().is_some_and(|pos| {
-                        !drawer_area.response.rect.contains(pos)
-                            && !header.response.rect.contains(pos)
+                        !drawer_area.response.rect.contains(pos) && !header_rect.contains(pos)
                     })
             });
             if close_queue || (pane_progress >= 0.99 && clicked_outside) {
@@ -5632,9 +5749,9 @@ impl eframe::App for App {
                                                     ))
                                                     .clicked()
                                                 {
-                                                    if let Ok(url) = crate::anilist::authorize_url(
-                                                        &self.anilist.normalized(),
-                                                    ) {
+                                                    if let Some(url) =
+                                                        self.anilist_pending_url.clone()
+                                                    {
                                                         let _ = crate::anilist::open_url(&url);
                                                     }
                                                 }
@@ -5764,10 +5881,29 @@ impl eframe::App for App {
                                                 self.submit_anilist_manual(ctx);
                                             }
                                         });
+                                        ui.add_space(4.0);
+                                        if ui
+                                            .button(text(
+                                                "Obtenir un jeton via AniList",
+                                                "Get a token via AniList",
+                                            ))
+                                            .clicked()
+                                        {
+                                            self.fetch_anilist_token(ctx);
+                                        }
+                                        ui.label(
+                                            RichText::new(text(
+                                                "Ouvre AniList et récupère un jeton automatiquement, sans client secret.",
+                                                "Opens AniList and fetches a token automatically, without a client secret.",
+                                            ))
+                                            .small()
+                                            .color(crate::theme::weak_text(ui.visuals())),
+                                        );
+                                        ui.add_space(4.0);
                                         ui.label(
                                             RichText::new(localized_format!(
-                                                "Astuce : avec l’URL de redirection « {} », AniList affiche un jeton à copier ici.",
-                                                "Tip: with the “{}” redirect URL, AniList displays a token you can paste here.",
+                                                "L’URL « {} » est une cible de redirection : ne l’ouvre pas directement. Si tu l’utilises, colle le code ou le jeton affiché dans le champ ci-dessus.",
+                                                "The “{}” URL is a redirect target: do not open it directly. If you use it, paste the displayed code or token in the field above.",
                                                 crate::anilist::PIN_REDIRECT_URI
                                             ))
                                             .small()
