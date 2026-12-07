@@ -908,10 +908,8 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
             .flatten()
             .unwrap_or_default();
     initial_activity.truncate(80);
-    if runtime_settings.export_cbz {
-        if fs::create_dir_all(&config.staging_dir).is_ok() {
-            cleanup_stale_staging(&config.staging_dir);
-        }
+    if runtime_settings.export_cbz && fs::create_dir_all(&config.staging_dir).is_ok() {
+        cleanup_stale_staging(&config.staging_dir);
     }
     let state = AppState {
         client,
