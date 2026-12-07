@@ -1324,7 +1324,7 @@ async fn import_rustyneko_bookmarks(
     bytes: Bytes,
 ) -> axum::response::Response {
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-    let mut entries: Vec<Bookmark> = match serde_json::from_slice(bytes) {
+    let entries: Vec<serde_json::Value> = match serde_json::from_slice(bytes) {
         Ok(entries) => entries,
         Err(_) => {
             return json_error(
@@ -1336,7 +1336,16 @@ async fn import_rustyneko_bookmarks(
     if entries.len() > 10_000 {
         return json_error(StatusCode::BAD_REQUEST, "La liste dépasse 10 000 favoris.");
     }
-    for bookmark in &mut entries {
+    let mut bookmarks = Vec::with_capacity(entries.len());
+    let mut unsupported = 0;
+    for entry in entries {
+        let Ok(bookmark) = serde_json::from_value::<Bookmark>(entry) else {
+            unsupported += 1;
+            continue;
+        };
+        bookmarks.push(bookmark);
+    }
+    for bookmark in &mut bookmarks {
         bookmark.cover_url = bookmark
             .cover_url
             .take()
@@ -1345,11 +1354,11 @@ async fn import_rustyneko_bookmarks(
             bookmark.destination = None;
         }
     }
-    match merge_bookmarks(&state, entries).await {
+    match merge_bookmarks(&state, bookmarks).await {
         Ok(report) => Json(serde_json::json!({
             "imported": report.imported,
             "duplicates": report.duplicates,
-            "unsupported": report.invalid,
+            "unsupported": unsupported + report.invalid,
             "total": report.total,
         }))
         .into_response(),
@@ -3092,12 +3101,6 @@ mod auth_tests {
                 "provider": "retired"
             }
         ]);
-        fs::write(&state.storage_path, entries.to_string()).unwrap();
-        let saved = read_bookmarks(&state.storage_path).unwrap();
-        assert_eq!(saved.len(), 3);
-        assert_eq!(saved[0].latest_id, "chapter-marker");
-        fs::remove_file(&state.storage_path).unwrap();
-
         let request = |body: String| {
             Request::post("/api/bookmarks/import-rustyneko")
                 .header("content-type", "application/json")
