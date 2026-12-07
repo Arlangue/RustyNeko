@@ -22,7 +22,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 image-webp = "0.2"
 # JPEG XL pages are not supported by `image`.
 jxl-oxide = { version = "0.12", default-features = false, features = ["image"] }
-rfd = { version = "0.17.2", optional = true }
+rfd = { version = "0.18.0", optional = true }
 dirs-next = "2"
 flate2 = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
