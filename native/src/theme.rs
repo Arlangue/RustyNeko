@@ -140,6 +140,62 @@ impl ThemeColors {
         }
     }
 
+    pub const fn sakura() -> Self {
+        Self {
+            background: 0xFDF4F7,
+            surface: 0xFFFFFF,
+            surface_alt: 0xF7E4EB,
+            border: 0xE5C6D2,
+            text: 0x2E1A22,
+            muted_text: 0x765865,
+            accent: 0xC83E6B,
+            accent_hover: 0xA82B54,
+            success: 0x1E8759,
+        }
+    }
+
+    pub const fn mint() -> Self {
+        Self {
+            background: 0xF2FBF6,
+            surface: 0xFFFFFF,
+            surface_alt: 0xDFF3E8,
+            border: 0xB9DFCC,
+            text: 0x162921,
+            muted_text: 0x4E6D5F,
+            accent: 0x15805A,
+            accent_hover: 0x0E6647,
+            success: 0x1F8E54,
+        }
+    }
+
+    pub const fn sky() -> Self {
+        Self {
+            background: 0xF0F7FD,
+            surface: 0xFFFFFF,
+            surface_alt: 0xDFEEFA,
+            border: 0xBBD7EE,
+            text: 0x152536,
+            muted_text: 0x4E6880,
+            accent: 0x0E74B8,
+            accent_hover: 0x0A5B94,
+            success: 0x19875D,
+        }
+    }
+
+    pub const fn lavender() -> Self {
+        Self {
+            background: 0xF6F3FC,
+            surface: 0xFFFFFF,
+            surface_alt: 0xEAE3F9,
+            border: 0xCFC2EB,
+            text: 0x221B35,
+            muted_text: 0x63587E,
+            accent: 0x7C3AED,
+            accent_hover: 0x6427D1,
+            success: 0x1D8B5B,
+        }
+    }
+
     pub(crate) fn color(value: u32) -> Color32 {
         Color32::from_rgb(
             ((value >> 16) & 0xFF) as u8,
@@ -217,11 +273,15 @@ pub enum ThemeChoice {
     Ember,
     Daylight,
     Paper,
+    Sakura,
+    Mint,
+    Sky,
+    Lavender,
     Custom,
 }
 
 impl ThemeChoice {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 13] = [
         Self::Midnight,
         Self::Inkstone,
         Self::Plum,
@@ -230,6 +290,10 @@ impl ThemeChoice {
         Self::Ember,
         Self::Daylight,
         Self::Paper,
+        Self::Sakura,
+        Self::Mint,
+        Self::Sky,
+        Self::Lavender,
         Self::Custom,
     ];
 
@@ -243,6 +307,10 @@ impl ThemeChoice {
             Self::Ember => text("Braise", "Ember"),
             Self::Daylight => text("Clair", "Daylight"),
             Self::Paper => text("Papier", "Paper"),
+            Self::Sakura => "Sakura",
+            Self::Mint => text("Menthe", "Mint"),
+            Self::Sky => text("Ciel", "Sky"),
+            Self::Lavender => text("Lavande", "Lavender"),
             Self::Custom => text("Personnalisé", "Custom"),
         }
     }
@@ -282,12 +350,28 @@ impl ThemeConfig {
             ThemeChoice::Ember => ThemeColors::ember(),
             ThemeChoice::Daylight => ThemeColors::daylight(),
             ThemeChoice::Paper => ThemeColors::paper(),
+            ThemeChoice::Sakura => ThemeColors::sakura(),
+            ThemeChoice::Mint => ThemeColors::mint(),
+            ThemeChoice::Sky => ThemeColors::sky(),
+            ThemeChoice::Lavender => ThemeColors::lavender(),
             ThemeChoice::Custom => self.custom.clone(),
         }
     }
 
     pub fn apply(&self, ctx: &egui::Context) {
-        ctx.set_visuals(self.colors().to_egui());
+        let colors = self.colors();
+        let bg = ThemeColors::color(colors.background);
+        let is_light =
+            (0.299 * f32::from(bg.r()) + 0.587 * f32::from(bg.g()) + 0.114 * f32::from(bg.b()))
+                > 128.0;
+        ctx.options_mut(|o| {
+            o.theme_preference = if is_light {
+                egui::ThemePreference::Light
+            } else {
+                egui::ThemePreference::Dark
+            };
+        });
+        ctx.set_visuals(colors.to_egui());
         ctx.set_zoom_factor(self.ui_scale.clamp(0.8, 1.5));
     }
 

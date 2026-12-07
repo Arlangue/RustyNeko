@@ -4058,6 +4058,10 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        let expected_bg = ThemeColors::color(self.theme_config.colors().background);
+        if ctx.style().visuals.panel_fill != expected_bg {
+            self.theme_config.apply(ctx);
+        }
         set_language(*self.language.lock().unwrap());
         if self.needs_setup {
             self.setup_wizard_view(ctx);
