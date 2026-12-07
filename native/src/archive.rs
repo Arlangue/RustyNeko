@@ -9,6 +9,7 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::{OnceLock, RwLock},
 };
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
@@ -49,6 +50,110 @@ pub fn safe_path_component(value: &str, fallback: &str) -> String {
     name
 }
 
+fn naming_template_slot() -> &'static RwLock<Option<String>> {
+    static SLOT: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+    SLOT.get_or_init(|| RwLock::new(None))
+}
+
+/// Set the download naming template. Empty values and the historical
+/// `{series}/{chapter}` default keep the existing layout untouched.
+///
+/// Supported placeholders: `{series}`, `{chapter}`, `{number}`, `{provider}`
+/// and `{group}`. A template without a path separator (for example
+/// `Chapitre {number}`) only renames the chapter folder/archive.
+pub fn set_naming_template(template: impl Into<String>) {
+    let template = template.into();
+    let trimmed = template.trim();
+    let value =
+        (!trimmed.is_empty() && trimmed != "{series}/{chapter}").then(|| trimmed.to_owned());
+    if let Ok(mut slot) = naming_template_slot().write() {
+        *slot = value;
+    }
+}
+
+fn naming_template() -> Option<String> {
+    naming_template_slot()
+        .read()
+        .ok()
+        .and_then(|slot| slot.as_ref().cloned())
+}
+
+fn chapter_segment(series_title: &str, chapter_title: &str, chapter_id: &str) -> String {
+    match naming_template() {
+        Some(template) => {
+            let relative =
+                format_chapter_relative_path(&template, series_title, chapter_title, "", None);
+            relative
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| safe_path_component(chapter_title, chapter_id))
+        }
+        None => safe_path_component(chapter_title, chapter_id),
+    }
+}
+
+/// Extract the first integer (optionally decimal) run from a chapter title:
+/// `"Chapter 12.5 - Bonus"` becomes `"12.5"`.
+pub fn extract_chapter_number(title: &str) -> Option<String> {
+    let bytes = title.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index].is_ascii_digit() {
+            let start = index;
+            while index < bytes.len() && bytes[index].is_ascii_digit() {
+                index += 1;
+            }
+            if index + 1 < bytes.len() && bytes[index] == b'.' && bytes[index + 1].is_ascii_digit()
+            {
+                index += 1;
+                while index < bytes.len() && bytes[index].is_ascii_digit() {
+                    index += 1;
+                }
+            }
+            let raw = &title[start..index];
+            let trimmed = raw.trim_start_matches('0');
+            let normalized = if trimmed.is_empty() || trimmed.starts_with('.') {
+                format!("0{trimmed}")
+            } else {
+                trimmed.to_owned()
+            };
+            return Some(normalized);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn resolve_template_path(
+    output_root: &Path,
+    series_title: &str,
+    series_directory: &Path,
+    relative: &Path,
+) -> PathBuf {
+    let mut segments = relative
+        .components()
+        .filter_map(|component| component.as_os_str().to_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    if segments
+        .first()
+        .is_some_and(|first| normalized_title(first) == normalized_title(series_title))
+    {
+        segments.remove(0);
+        let mut path = series_directory.to_path_buf();
+        for segment in segments {
+            path.push(segment);
+        }
+        path
+    } else {
+        let mut path = output_root.to_path_buf();
+        for segment in segments {
+            path.push(segment);
+        }
+        path
+    }
+}
+
 /// Store a chapter inside its manga directory, with images beside the CBZ.
 pub fn chapter_output_directory(
     output_root: &Path,
@@ -56,9 +161,16 @@ pub fn chapter_output_directory(
     chapter_title: &str,
     chapter_id: &str,
 ) -> PathBuf {
-    find_child_by_title(output_root, series_title, true)
-        .unwrap_or_else(|| output_root.join(safe_path_component(series_title, "Manga")))
-        .join(safe_path_component(chapter_title, chapter_id))
+    let series_directory = find_child_by_title(output_root, series_title, true)
+        .unwrap_or_else(|| output_root.join(safe_path_component(series_title, "Manga")));
+    if let Some(template) = naming_template() {
+        if template.contains(['/', '\\']) {
+            let relative =
+                format_chapter_relative_path(&template, series_title, chapter_title, "", None);
+            return resolve_template_path(output_root, series_title, &series_directory, &relative);
+        }
+    }
+    series_directory.join(chapter_segment(series_title, chapter_title, chapter_id))
 }
 
 /// Append `.cbz` to the whole chapter folder name rather than replacing a
@@ -220,29 +332,38 @@ impl SeriesDownloadIndex {
     }
 
     pub fn has_chapter(&mut self, chapter_title: &str, chapter_id: &str) -> bool {
-        let safe_chapter = safe_path_component(chapter_title, chapter_id);
-        let safe_chapter_os = std::ffi::OsString::from(&safe_chapter);
-        let mut safe_cbz_os = safe_chapter_os.clone();
-        safe_cbz_os.push(".cbz");
-        if self.series_directory.is_some() && self.subdir_names.contains(&safe_chapter_os) {
-            let current = self
-                .series_directory
-                .as_deref()
-                .unwrap()
-                .join(&safe_chapter);
-            if directory_has_pages_or_completion(&current) {
-                return true;
-            }
+        let series_title = self
+            .series_directory
+            .as_deref()
+            .and_then(|path| path.file_name())
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let mut chapter_names = vec![safe_path_component(chapter_title, chapter_id)];
+        let templated = chapter_segment(&series_title, chapter_title, chapter_id);
+        if !chapter_names.contains(&templated) {
+            chapter_names.push(templated);
         }
-        if let Some(&idx) = self.cbz_by_name.get(&safe_cbz_os) {
-            let cbz = &mut self.cbzs[idx];
-            if !cbz.in_progress {
-                cbz.matched_by_stem = true;
-                if *cbz
-                    .has_pages
-                    .get_or_insert_with(|| fast_cbz_has_pages(&cbz.path))
-                {
+        for chapter_name in &chapter_names {
+            let chapter_os = std::ffi::OsString::from(chapter_name);
+            let mut cbz_os = chapter_os.clone();
+            cbz_os.push(".cbz");
+            if self.series_directory.is_some() && self.subdir_names.contains(&chapter_os) {
+                let current = self.series_directory.as_deref().unwrap().join(chapter_name);
+                if directory_has_pages_or_completion(&current) {
                     return true;
+                }
+            }
+            if let Some(&idx) = self.cbz_by_name.get(&cbz_os) {
+                let cbz = &mut self.cbzs[idx];
+                if !cbz.in_progress {
+                    cbz.matched_by_stem = true;
+                    if *cbz
+                        .has_pages
+                        .get_or_insert_with(|| fast_cbz_has_pages(&cbz.path))
+                    {
+                        return true;
+                    }
                 }
             }
         }
@@ -263,36 +384,49 @@ impl SeriesDownloadIndex {
                 return true;
             }
         }
-        let wanted = normalized_title(chapter_title);
-        if wanted.is_empty() {
-            return false;
-        }
-        let bucket = title_bucket_key(&wanted);
-        if let Some(indices) = self.subdirs_by_bucket.get(&bucket) {
-            for &idx in indices {
-                let (name, path) = &self.subdirs[idx];
-                if normalized_titles_match(name, &wanted) && directory_has_pages_or_completion(path)
-                {
-                    return true;
-                }
+        let mut wanted_titles = vec![normalized_title(chapter_title)];
+        for chapter_name in &chapter_names {
+            let wanted = normalized_title(chapter_name);
+            if !wanted.is_empty() && !wanted_titles.contains(&wanted) {
+                wanted_titles.push(wanted);
             }
         }
-        if let Some(indices) = self.cbz_by_bucket.get(&bucket) {
-            for &idx in indices {
-                let cbz = &mut self.cbzs[idx];
-                if cbz.in_progress || !normalized_titles_match(&cbz.normalized_stem, &wanted) {
-                    continue;
+        for wanted in &wanted_titles {
+            if wanted.is_empty() {
+                continue;
+            }
+            let bucket = title_bucket_key(wanted);
+            if let Some(indices) = self.subdirs_by_bucket.get(&bucket) {
+                for &idx in indices {
+                    let (name, path) = &self.subdirs[idx];
+                    if normalized_titles_match(name, wanted)
+                        && directory_has_pages_or_completion(path)
+                    {
+                        return true;
+                    }
                 }
-                cbz.matched_by_stem = true;
-                if *cbz
-                    .has_pages
-                    .get_or_insert_with(|| fast_cbz_has_pages(&cbz.path))
-                {
-                    return true;
+            }
+            if let Some(indices) = self.cbz_by_bucket.get(&bucket) {
+                for &idx in indices {
+                    let cbz = &mut self.cbzs[idx];
+                    if cbz.in_progress || !normalized_titles_match(&cbz.normalized_stem, wanted) {
+                        continue;
+                    }
+                    cbz.matched_by_stem = true;
+                    if *cbz
+                        .has_pages
+                        .get_or_insert_with(|| fast_cbz_has_pages(&cbz.path))
+                    {
+                        return true;
+                    }
                 }
             }
         }
         if self.cbzs.len() <= 20 {
+            let wanted_titles = chapter_names
+                .iter()
+                .map(|name| normalized_title(name))
+                .collect::<Vec<_>>();
             for cbz in &mut self.cbzs {
                 if cbz.in_progress || cbz.matched_by_stem {
                     continue;
@@ -302,7 +436,10 @@ impl SeriesDownloadIndex {
                     .get_or_insert_with(|| comic_info_title(&cbz.path))
                     .as_deref()
                     .is_some_and(|title| {
-                        normalized_titles_match(&normalized_title(title), &wanted)
+                        let normalized = normalized_title(title);
+                        wanted_titles
+                            .iter()
+                            .any(|wanted| normalized_titles_match(&normalized, wanted))
                     });
                 if title_matches
                     && *cbz
@@ -370,6 +507,102 @@ pub fn has_downloaded_chapter(
             let chapter_folder = path.with_extension("");
             title_matches && !chapter_folder.join(".in-progress").exists() && cbz_has_pages(&path)
         })
+}
+
+/// Resolve the local file or folder that can be opened in the reader, using
+/// the same layouts as [`has_downloaded_chapter`].
+#[cfg(feature = "gui")]
+pub fn find_downloaded_chapter(
+    output_root: &Path,
+    provider_id: &str,
+    series_id: &str,
+    series_title: &str,
+    chapter_title: &str,
+    chapter_id: &str,
+) -> Option<PathBuf> {
+    let current = chapter_output_directory(output_root, series_title, chapter_title, chapter_id);
+    if let Some(path) = downloaded_chapter_path(&current) {
+        return Some(path);
+    }
+
+    let old_flat = output_root.join(chapter_id);
+    if old_flat != current {
+        if let Some(path) = downloaded_chapter_path(&old_flat) {
+            return Some(path);
+        }
+    }
+    if provider_id == "mangadex" {
+        let old_mangadex = output_root
+            .join("mangadex")
+            .join(series_id)
+            .join(chapter_id);
+        if let Some(path) = downloaded_chapter_path(&old_mangadex) {
+            return Some(path);
+        }
+    }
+
+    let series_directory = find_child_by_title(output_root, series_title, true)?;
+    if let Some(chapter_directory) = find_child_by_title(&series_directory, chapter_title, true) {
+        if let Some(path) = downloaded_chapter_path(&chapter_directory) {
+            return Some(path);
+        }
+    }
+
+    let mut wanted_titles = vec![normalized_title(chapter_title)];
+    let templated = normalized_title(&chapter_segment(series_title, chapter_title, chapter_id));
+    if !templated.is_empty() && !wanted_titles.contains(&templated) {
+        wanted_titles.push(templated);
+    }
+    wanted_titles.retain(|title| !title.is_empty());
+    if wanted_titles.is_empty() {
+        return None;
+    }
+
+    for entry in fs::read_dir(&series_directory).ok()?.flatten() {
+        let path = entry.path();
+        if !is_cbz_file(&path) {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(normalized_title)
+            .unwrap_or_default();
+        let comic_title = comic_info_title(&path).map(|title| normalized_title(&title));
+        let matches = wanted_titles.iter().any(|wanted| {
+            normalized_titles_match(&stem, wanted)
+                || comic_title
+                    .as_deref()
+                    .is_some_and(|title| normalized_titles_match(title, wanted))
+        });
+        if matches && !path.with_extension("").join(".in-progress").exists() && cbz_has_pages(&path)
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+#[cfg(feature = "gui")]
+fn downloaded_chapter_path(directory: &Path) -> Option<PathBuf> {
+    if directory.join(".in-progress").exists() {
+        return None;
+    }
+    let archive = chapter_archive_path(directory);
+    if archive.is_file() {
+        return Some(archive);
+    }
+    if directory.join(".complete").is_file() {
+        return Some(directory.to_path_buf());
+    }
+    if fs::read_dir(directory)
+        .ok()?
+        .flatten()
+        .any(|entry| entry.path().is_file() && is_image(&entry.path()))
+    {
+        return Some(directory.to_path_buf());
+    }
+    None
 }
 
 fn is_cbz_file(path: &Path) -> bool {
@@ -557,7 +790,13 @@ fn validate_generated_pages(directory: &Path, archive: &Path) -> Result<Vec<Path
                 archived.size() > 0 && archived.size() == entry.metadata()?.len(),
                 "Invalid archived page: {name}"
             );
-            std::io::copy(&mut archived, &mut std::io::sink())?;
+            // Pages are written with `CompressionMethod::Stored`: their size is
+            // authoritative and the data was already copied host-side. Only
+            // compressed entries need a full read to validate the stream, which
+            // saves a complete archive read per downloaded chapter.
+            if archived.compression() != CompressionMethod::Stored {
+                std::io::copy(&mut archived, &mut std::io::sink())?;
+            }
             pages.push(path);
         }
     }
@@ -639,6 +878,7 @@ pub fn format_chapter_relative_path(
         template.trim()
     };
     let group_val = group.filter(|g| !g.trim().is_empty()).unwrap_or("Unknown");
+    let number = extract_chapter_number(chapter).unwrap_or_else(|| chapter.to_owned());
     let mut out = PathBuf::new();
     for segment in raw.split(['/', '\\']) {
         let trimmed = segment.trim();
@@ -648,6 +888,7 @@ pub fn format_chapter_relative_path(
         let replaced = trimmed
             .replace("{series}", series)
             .replace("{chapter}", chapter)
+            .replace("{number}", &number)
             .replace("{provider}", provider)
             .replace("{group}", group_val);
         out.push(safe_path_component(&replaced, "item"));
@@ -908,6 +1149,20 @@ mod tests {
             .write_all(b"<ComicInfo><Title>Chapter 1</Title><Series>GALAXIAS</Series></ComicInfo>")
             .unwrap();
         archive.finish().unwrap();
+    }
+
+    #[test]
+    fn extracts_the_chapter_number_from_a_title() {
+        assert_eq!(
+            extract_chapter_number("Chapter 12.5 - Bonus").as_deref(),
+            Some("12.5")
+        );
+        assert_eq!(extract_chapter_number("Chapitre 007").as_deref(), Some("7"));
+        assert_eq!(
+            extract_chapter_number("Chapitre 0.5").as_deref(),
+            Some("0.5")
+        );
+        assert_eq!(extract_chapter_number("Bonus"), None);
     }
 
     #[test]

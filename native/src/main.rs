@@ -715,6 +715,7 @@ async fn main() -> Result<()> {
         Command::ImportTachibk { .. } => "import-tachibk",
     };
     logger::init(mode);
+    archive::set_naming_template(std::env::var("RUSTYNEKO_NAMING_TEMPLATE").unwrap_or_default());
     match command {
         #[cfg(feature = "gui")]
         Command::Ui => {

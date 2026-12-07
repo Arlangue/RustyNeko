@@ -6,7 +6,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Ordering,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -60,7 +60,16 @@ pub struct ReaderState {
     archive: Option<PathBuf>,
     #[serde(skip)]
     cached_pages: HashMap<usize, Arc<[u8]>>,
+    #[serde(skip)]
+    cached_order: VecDeque<usize>,
+    #[serde(skip)]
+    cached_bytes: usize,
 }
+
+/// Keep decoded page files in memory up to this budget. A whole chapter usually
+/// fits, so webtoon mode reads each page from the archive once instead of
+/// re-reading it on every frame.
+const MAX_CACHED_PAGE_BYTES: usize = 96 * 1024 * 1024;
 
 fn default_zoom() -> f32 {
     1.0
@@ -108,11 +117,30 @@ impl ReaderState {
             webtoon_gap_px: 8.0,
             archive,
             cached_pages: HashMap::new(),
+            cached_order: VecDeque::new(),
+            cached_bytes: 0,
         })
     }
 
     pub fn page_count(&self) -> usize {
         self.pages.len()
+    }
+
+    /// Human-readable chapter label for the reader toolbar. The internal
+    /// `chapter_id` may be a provider/progress key, so prefer the file or
+    /// folder name when available.
+    pub fn display_name(&self) -> String {
+        if let Some(archive) = &self.archive {
+            if let Some(name) = archive.file_stem().and_then(|name| name.to_str()) {
+                return name.to_owned();
+            }
+        }
+        if let Some(parent) = self.pages.first().and_then(|page| page.parent()) {
+            if let Some(name) = parent.file_name().and_then(|name| name.to_str()) {
+                return name.to_owned();
+            }
+        }
+        self.chapter_id.clone()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -169,11 +197,28 @@ impl ReaderState {
             )));
         }
         let bytes: Arc<[u8]> = bytes.into();
-        if self.cached_pages.len() >= 16 {
-            self.cached_pages.clear();
-        }
-        self.cached_pages.insert(index, bytes.clone());
+        self.cache_page(index, bytes.clone());
         Ok(Some((uri, bytes)))
+    }
+
+    fn cache_page(&mut self, index: usize, bytes: Arc<[u8]>) {
+        if let Some(previous) = self.cached_pages.insert(index, bytes.clone()) {
+            self.cached_bytes = self.cached_bytes.saturating_sub(previous.len());
+        } else {
+            self.cached_order.push_back(index);
+        }
+        self.cached_bytes = self.cached_bytes.saturating_add(bytes.len());
+        // Evict oldest pages only when the budget is exceeded, instead of
+        // dropping the whole cache (which forced a full re-read per frame in
+        // webtoon mode).
+        while self.cached_bytes > MAX_CACHED_PAGE_BYTES && self.cached_order.len() > 1 {
+            let Some(oldest) = self.cached_order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.cached_pages.remove(&oldest) {
+                self.cached_bytes = self.cached_bytes.saturating_sub(removed.len());
+            }
+        }
     }
 
     /// Returns the ordered page indices currently visible in SinglePage or DoublePage mode.
@@ -553,6 +598,8 @@ mod tests {
             webtoon_gap_px: 8.0,
             archive: None,
             cached_pages: HashMap::new(),
+            cached_order: VecDeque::new(),
+            cached_bytes: 0,
         };
         assert_eq!(reader.visible_page_indices(), vec![0]);
         assert!(reader.step_forward());

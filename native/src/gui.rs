@@ -690,6 +690,7 @@ struct App {
     has_event_wakeup: bool,
     reader_progress: ProgressStore,
     progress_path: PathBuf,
+    progress_save_deadline: Option<Instant>,
     theme_config: ThemeConfig,
     theme_save_deadline: Option<Instant>,
 }
@@ -724,6 +725,7 @@ impl App {
         let (discovery_jobs, discovery_rx) = mpsc::channel();
         let preferences_file = preferences_path();
         let preferences = load_preferences_from(&preferences_file);
+        crate::archive::set_naming_template(preferences.naming_template.clone());
         let language = Arc::new(Mutex::new(preferences.language));
         set_language(preferences.language);
         let request_delays = preferences
@@ -919,7 +921,7 @@ impl App {
                 && !new_chapters.is_empty();
         let last_scan_at = load_last_scan(&last_scan_path());
         let theme_config = ThemeConfig::load();
-        let theme_json_input = theme_config.colors().to_hex_array_json();
+        let theme_json_input = theme_config.colors().to_tagged_json();
         let auto_scan_enabled = preferences.auto_scan_enabled;
         let auto_scan_interval_minutes = preferences.auto_scan_interval_minutes.clamp(1, 1440);
         let desktop_notifications = preferences.desktop_notifications;
@@ -1030,6 +1032,7 @@ impl App {
             has_event_wakeup: egui_ctx.is_some(),
             progress_path: progress_path(),
             reader_progress: ProgressStore::load(&progress_path()),
+            progress_save_deadline: None,
             theme_config,
             theme_save_deadline: None,
         };
@@ -1828,6 +1831,8 @@ impl App {
             .connector_delays
             .unwrap_or_else(|| ConnectorDelays::from_legacy(imported.request_delay_ms));
         self.request_delays = delays;
+        self.naming_template = imported.naming_template.clone();
+        crate::archive::set_naming_template(self.naming_template.clone());
         self.export_cbz = imported.export_cbz;
         self.auto_scan_enabled = imported.auto_scan_enabled;
         self.auto_download = imported.auto_download;
@@ -2112,13 +2117,24 @@ impl App {
             self.sync_download_preferences_with_status();
         }
         ui.horizontal(|ui| {
-            ui.label(text("Modèle de dossier", "Folder template"));
-            ui.add(
+            ui.label(text("Modèle de nommage", "Naming template"));
+            let response = ui.add(
                 egui::TextEdit::singleline(&mut self.naming_template)
                     .desired_width(220.0)
                     .hint_text("{series}/{chapter}"),
             );
+            if response.changed() {
+                crate::archive::set_naming_template(self.naming_template.clone());
+            }
         });
+        ui.label(
+            RichText::new(text(
+                "Placeholders : {series}, {chapter}, {number}, {provider}, {group}. {number} extrait le chiffre du titre (ex. « Chapitre 12.5 » → 12.5).",
+                "Placeholders: {series}, {chapter}, {number}, {provider}, {group}. {number} extracts the title number (e.g. “Chapter 12.5” → 12.5).",
+            ))
+            .small()
+            .color(crate::theme::weak_text(ui.visuals())),
+        );
         ui.horizontal(|ui| {
             ui.label(text("Hook post-téléchargement", "Post-download command"));
             ui.add(
@@ -2181,7 +2197,7 @@ impl App {
         ui.label(
             RichText::new(text("MangaDex garde un minimum de 1 600 ms. Kagane garde au moins 20 s entre les requêtes conformément au rythme de son extension.", "MangaDex waits at least 1,600 ms between requests. Kagane waits at least 20 seconds to match its extension."))
                 .small()
-                .color(ui.visuals().weak_text_color()),
+                .color(crate::theme::weak_text(ui.visuals())),
         );
         ui.label(text("Dossier de destination", "Destination folder"));
         let mut directory_sync_result = None;
@@ -2244,7 +2260,7 @@ impl App {
                 "Chapters download one at a time to limit load on the source.",
             ))
             .small()
-            .color(ui.visuals().weak_text_color()),
+            .color(crate::theme::weak_text(ui.visuals())),
         );
         #[cfg(not(test))]
         let _ = first_delay_slider_rect;
@@ -2664,7 +2680,7 @@ impl App {
                                         "Following {} manga",
                                         self.bookmarks.len()
                                     ))
-                                    .color(ui.visuals().weak_text_color()),
+                                    .color(crate::theme::weak_text(ui.visuals())),
                                 );
                                 ui.horizontal_wrapped(|ui| {
                                     if ui
@@ -2915,7 +2931,7 @@ impl App {
                         ui.label(
                             RichText::new(format!(
                                 "{} · {} / {}",
-                                reader.chapter_id,
+                                reader.display_name(),
                                 reader.current_page + 1,
                                 reader.page_count()
                             ))
@@ -2955,7 +2971,7 @@ impl App {
                         ui.label(
                             RichText::new(format!(
                                 "{}  ·  page {} / {}",
-                                reader.chapter_id,
+                                reader.display_name(),
                                 reader.current_page + 1,
                                 reader.page_count()
                             ))
@@ -3232,7 +3248,12 @@ impl App {
                 let progress = reader.progress();
                 if self.reader_progress.get(&id) != Some(progress) {
                     self.reader_progress.update(id, progress);
-                    let _ = self.reader_progress.save(&self.progress_path);
+                    // Webtoon scrolling can change the page every frame. Batch
+                    // progress writes instead of rewriting the JSON each time.
+                    let deadline = self
+                        .progress_save_deadline
+                        .get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
+                    ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
                 }
             });
         if prefs_changed {
@@ -3317,6 +3338,31 @@ fn chapter_read_key(chapter: &Chapter) -> String {
         chapter.provider.id(),
         chapter.provider.chapter_marker(&chapter.url)
     )
+}
+
+/// Resolve a downloaded chapter to a `(progress key, local path)` pair that the
+/// reader can open. The key matches the chapter list read state.
+fn local_read_request(
+    chapter: &Chapter,
+    output_root: &Path,
+    series_id: &str,
+    series_title: &str,
+) -> Option<(String, PathBuf)> {
+    let chapter_id = chapter
+        .url
+        .parse::<Url>()
+        .ok()
+        .and_then(|url| chapter.provider.chapter_id_from_url(&url))
+        .unwrap_or_else(|| chapter.url.clone());
+    crate::archive::find_downloaded_chapter(
+        output_root,
+        chapter.provider.id(),
+        series_id,
+        series_title,
+        &chapter.title,
+        &chapter_id,
+    )
+    .map(|path| (chapter_read_key(chapter), path))
 }
 
 fn normalized_title(title: &str) -> String {
@@ -3657,7 +3703,7 @@ fn dashboard_card_with_cover(
                         egui::Label::new(
                             RichText::new(subtitle)
                                 .small()
-                                .color(ui.visuals().weak_text_color()),
+                                .color(crate::theme::weak_text(ui.visuals())),
                         )
                         .truncate()
                         .selectable(false),
@@ -3686,7 +3732,7 @@ fn dashboard_placeholder(ui: &mut egui::Ui, title: &str, body: &str) {
             ui.vertical(|ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(RichText::new(title).strong());
-                ui.label(RichText::new(body).color(ui.visuals().weak_text_color()));
+                ui.label(RichText::new(body).color(crate::theme::weak_text(ui.visuals())));
             });
         });
 }
@@ -3919,7 +3965,7 @@ impl App {
                                     "Choisissez où stocker vos mangas avant de commencer.",
                                     "Choose where to store your manga before getting started.",
                                 ))
-                                .color(ui.visuals().weak_text_color()),
+                                .color(crate::theme::weak_text(ui.visuals())),
                             );
                             ui.add_space(16.0);
                             ui.separator();
@@ -4000,22 +4046,46 @@ impl App {
                                 });
                             });
                             ui.add_space(6.0);
+                            let custom_colors = self.theme_config.custom.clone();
+                            let selected_accent =
+                                ThemeColors::color(self.theme_config.colors().accent);
+                            let mut picked_theme = None;
                             ui.horizontal(|ui| {
+                                let (swatch, _) =
+                                    ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
+                                ui.painter().rect_filled(swatch, 3.0, selected_accent);
                                 egui::ComboBox::from_label(text("Thème", "Theme"))
                                     .selected_text(self.theme_config.choice.label())
                                     .show_ui(ui, |ui| {
                                         for choice in ThemeChoice::ALL {
-                                            let selected = self.theme_config.choice == choice;
-                                            if ui
-                                                .selectable_label(selected, choice.label())
-                                                .clicked()
-                                            {
-                                                self.theme_config.choice = choice;
-                                                self.theme_config.apply(ctx);
+                                            // Custom palettes are configured after setup.
+                                            if choice == ThemeChoice::Custom {
+                                                continue;
                                             }
+                                            let accent = ThemeColors::color(
+                                                choice.colors(&custom_colors).accent,
+                                            );
+                                            let selected = self.theme_config.choice == choice;
+                                            ui.horizontal(|ui| {
+                                                let (dot, _) = ui.allocate_exact_size(
+                                                    Vec2::splat(10.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                ui.painter().rect_filled(dot, 2.0, accent);
+                                                if ui
+                                                    .selectable_label(selected, choice.label())
+                                                    .clicked()
+                                                {
+                                                    picked_theme = Some(choice);
+                                                }
+                                            });
                                         }
                                     });
                             });
+                            if let Some(choice) = picked_theme {
+                                self.theme_config.choice = choice;
+                                self.theme_config.apply(ctx);
+                            }
 
                             if let Some(error) = &self.setup_error {
                                 ui.add_space(8.0);
@@ -4053,6 +4123,9 @@ impl eframe::App for App {
         if self.theme_save_deadline.take().is_some() {
             let _ = self.theme_config.save();
         }
+        if self.progress_save_deadline.take().is_some() {
+            let _ = self.reader_progress.save(&self.progress_path);
+        }
         self.sync_pending_settings();
     }
 
@@ -4077,6 +4150,15 @@ impl eframe::App for App {
                         "Could not save the theme: {error}"
                     );
                 }
+            } else {
+                ctx.request_repaint_after(deadline.saturating_duration_since(now));
+            }
+        }
+        if let Some(deadline) = self.progress_save_deadline {
+            let now = Instant::now();
+            if now >= deadline {
+                self.progress_save_deadline = None;
+                let _ = self.reader_progress.save(&self.progress_path);
             } else {
                 ctx.request_repaint_after(deadline.saturating_duration_since(now));
             }
@@ -4128,7 +4210,7 @@ impl eframe::App for App {
                         ui.label(
                             RichText::new(last_check)
                                 .small()
-                                .color(ui.visuals().weak_text_color()),
+                                .color(crate::theme::weak_text(ui.visuals())),
                         )
                         .on_hover_text(text(
                             "Date du dernier contrôle terminé",
@@ -4155,6 +4237,10 @@ impl eframe::App for App {
             });
         if previous_section == 4 && self.section != 4 {
             self.sync_pending_settings();
+        }
+        if previous_section == 5 && self.section != 5 {
+            self.progress_save_deadline = None;
+            let _ = self.reader_progress.save(&self.progress_path);
         }
         if self.notifications_open {
             let mut open = true;
@@ -4212,6 +4298,7 @@ impl eframe::App for App {
             let mut cancel_urls: Vec<String> = Vec::new();
             let mut retry_urls: Vec<String> = Vec::new();
             let mut open_folder_path: Option<PathBuf> = None;
+            let mut open_reader_path: Option<(String, PathBuf)> = None;
             let has_failed = self
                 .queue
                 .iter()
@@ -4305,6 +4392,25 @@ impl eframe::App for App {
                                                     }
                                                 }
                                                 DownloadState::Complete(path) => {
+                                                    if ui
+                                                        .small_button(text("Lire", "Read"))
+                                                        .clicked()
+                                                    {
+                                                        let read_id = entry
+                                                            .job
+                                                            .as_ref()
+                                                            .map(|job| {
+                                                                format!(
+                                                                    "{}:{}",
+                                                                    job.provider.id(),
+                                                                    job.provider
+                                                                        .chapter_marker(&entry.url)
+                                                                )
+                                                            })
+                                                            .unwrap_or_else(|| entry.url.clone());
+                                                        open_reader_path =
+                                                            Some((read_id, path.clone()));
+                                                    }
                                                     if ui
                                                         .small_button(text("Dossier", "Folder"))
                                                         .clicked()
@@ -4411,6 +4517,9 @@ impl eframe::App for App {
             if let Some(folder) = open_folder_path {
                 open_directory_in_file_manager(&folder);
             }
+            if let Some((chapter_id, path)) = open_reader_path {
+                self.open_reader(chapter_id, path);
+            }
             if clear_queue {
                 self.queue.retain(|entry| entry.state.active());
             }
@@ -4437,7 +4546,7 @@ impl eframe::App for App {
                         let color = if is_error_status(&self.status) {
                             ui.visuals().error_fg_color
                         } else {
-                            ui.visuals().weak_text_color()
+                            crate::theme::weak_text(ui.visuals())
                         };
                         ui.label(RichText::new(&self.status).small().color(color));
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -4454,7 +4563,7 @@ impl eframe::App for App {
                                         "Next check: {mins:02}:{secs:02}"
                                     ))
                                     .small()
-                                    .color(ui.visuals().weak_text_color()),
+                                    .color(crate::theme::weak_text(ui.visuals())),
                                 );
                             }
                             if let Some(path) = self.downloads.first() {
@@ -4464,7 +4573,7 @@ impl eframe::App for App {
                                         "Last download · {path}"
                                     ))
                                     .small()
-                                    .color(Color32::from_rgb(113, 211, 167)),
+                                    .color(crate::theme::success_text()),
                                 );
                             }
                         });
@@ -4490,7 +4599,7 @@ impl eframe::App for App {
                             ui.label(
                                 RichText::new(text("Choisis une palette. Elle s’applique et s’enregistre immédiatement.", "Choose a palette to apply and save it immediately."))
                                     .small()
-                                    .color(ui.visuals().weak_text_color()),
+                                    .color(crate::theme::weak_text(ui.visuals())),
                             );
                             ui.add_space(8.0);
                             ui.horizontal_wrapped(|ui| {
@@ -4507,7 +4616,7 @@ impl eframe::App for App {
                                                 self.theme_config.custom = colors;
                                                 self.theme_config.choice = ThemeChoice::Custom;
                                                 self.theme_config.apply(ctx);
-                                                self.theme_json_input = self.theme_config.colors().to_hex_array_json();
+                                                self.theme_json_input = self.theme_config.colors().to_tagged_json();
                                                 match self.theme_config.save() {
                                                     Ok(()) => {
                                                         self.status = text("Thème personnalisé importé et appliqué", "Custom theme imported and applied").into();
@@ -4533,6 +4642,10 @@ impl eframe::App for App {
                                             choice: ThemeChoice::Custom,
                                             custom: self.theme_config.colors(),
                                             ui_scale: self.theme_config.ui_scale,
+                                            small_text_size: self.theme_config.small_text_size,
+                                            small_text_contrast: self
+                                                .theme_config
+                                                .small_text_contrast,
                                         };
                                         match export.save_to(&path) {
                                             Ok(()) => {
@@ -4569,7 +4682,7 @@ impl eframe::App for App {
                                         let palette = ThemeConfig {
                                             choice: choice.clone(),
                                             custom: self.theme_config.custom.clone(),
-                                            ui_scale: self.theme_config.ui_scale,
+                                            ..ThemeConfig::default()
                                         }
                                         .colors();
                                         let active = self.theme_config.choice == choice;
@@ -4662,7 +4775,7 @@ impl eframe::App for App {
                                         {
                                             self.theme_config.choice = choice;
                                             self.theme_config.apply(ctx);
-                                            self.theme_json_input = self.theme_config.colors().to_hex_array_json();
+                                            self.theme_json_input = self.theme_config.colors().to_tagged_json();
                                             if let Err(error) = self.theme_config.save() {
                                                 self.status = localized_format!("Impossible d’enregistrer le thème : {error}", "Could not save the theme: {error}"
                                                 );
@@ -4673,6 +4786,62 @@ impl eframe::App for App {
                                 ui.add_space(spacing);
                             }
 
+                            ui.add_space(12.0);
+                            egui::Frame::group(ui.style())
+                                .fill(ui.visuals().window_fill)
+                                .rounding(10.0)
+                                .inner_margin(12.0)
+                                .show(ui, |ui| {
+                                    ui.set_min_width((available - 26.0).max(160.0));
+                                    ui.label(
+                                        RichText::new(text(
+                                            "Lisibilité des petits textes",
+                                            "Small text readability",
+                                        ))
+                                        .strong(),
+                                    );
+                                    ui.label(
+                                        RichText::new(text(
+                                            "Ajuste la taille et le contraste des textes secondaires.",
+                                            "Adjust the size and contrast of secondary text.",
+                                        ))
+                                        .small()
+                                        .color(crate::theme::weak_text(ui.visuals())),
+                                    );
+                                    ui.add_space(6.0);
+                                    let mut appearance_changed = false;
+                                    appearance_changed |= ui
+                                        .add(
+                                            egui::Slider::new(
+                                                &mut self.theme_config.small_text_size,
+                                                8.0..=16.0,
+                                            )
+                                            .text(text(
+                                                "Taille des petits textes",
+                                                "Small text size",
+                                            )),
+                                        )
+                                        .changed();
+                                    appearance_changed |= ui
+                                        .add(
+                                            egui::Slider::new(
+                                                &mut self.theme_config.small_text_contrast,
+                                                0.0..=1.0,
+                                            )
+                                            .text(text(
+                                                "Contraste des petits textes",
+                                                "Small text contrast",
+                                            )),
+                                        )
+                                        .changed();
+                                    if appearance_changed {
+                                        self.theme_config.apply(ctx);
+                                        self.theme_save_deadline = Some(
+                                            Instant::now() + Duration::from_millis(350),
+                                        );
+                                    }
+                                });
+
                             ui.add_space(10.0);
                             egui::Frame::group(ui.style())
                                 .fill(ui.visuals().window_fill)
@@ -4680,20 +4849,20 @@ impl eframe::App for App {
                                 .inner_margin(12.0)
                                 .show(ui, |ui| {
                                     ui.set_min_width((available - 26.0).max(160.0));
-                                    ui.label(RichText::new(text("Code thème personnalisé (tableau hex)", "Custom theme code (hex array)")).strong());
+                                    ui.label(RichText::new(text("Code thème personnalisé (JSON)", "Custom theme code (JSON)")).strong());
                                     ui.label(
                                         RichText::new(text(
-                                            "Ordre : [background, surface, surface_alt, border, text, muted_text, accent, accent_hover, success]",
-                                            "Order: [background, surface, surface_alt, border, text, muted_text, accent, accent_hover, success]",
+                                            "Une couleur par ligne, avec son rôle : background (fond), surface (cartes/champs), surface_alt (boutons), border, text (texte principal), muted_text (texte secondaire), accent, accent_hover, success.",
+                                            "One color per line with its role: background, surface (cards/fields), surface_alt (buttons), border, text (main text), muted_text (secondary text), accent, accent_hover, success.",
                                         ))
                                         .small()
-                                        .color(ui.visuals().weak_text_color()),
+                                        .color(crate::theme::weak_text(ui.visuals())),
                                     );
                                     ui.add_space(6.0);
                                     ui.add(
                                         egui::TextEdit::multiline(&mut self.theme_json_input)
                                             .code_editor()
-                                            .desired_rows(4)
+                                            .desired_rows(11)
                                             .desired_width((available - 30.0).max(160.0)),
                                     );
                                     ui.add_space(6.0);
@@ -4705,7 +4874,7 @@ impl eframe::App for App {
                                                 self.theme_config.custom = colors;
                                                 self.theme_config.choice = ThemeChoice::Custom;
                                                 self.theme_config.apply(ctx);
-                                                self.theme_json_input = self.theme_config.colors().to_hex_array_json();
+                                                self.theme_json_input = self.theme_config.colors().to_tagged_json();
                                                 match self.theme_config.save() {
                                                     Ok(()) => {
                                                         self.status = text("Code thème personnalisé appliqué et enregistré", "Custom theme code applied and saved").into();
@@ -4733,7 +4902,7 @@ impl eframe::App for App {
                                         ui.label(
                                             RichText::new(text("Chaque couleur est modifiable ; les changements sont enregistrés automatiquement.", "Edit any color. Changes save automatically."))
                                                 .small()
-                                                .color(ui.visuals().weak_text_color()),
+                                                .color(crate::theme::weak_text(ui.visuals())),
                                         );
                                         ui.add_space(8.0);
                                         let original = self.theme_config.custom.clone();
@@ -4780,7 +4949,7 @@ impl eframe::App for App {
                                         if ui.button(text("Réinitialiser la palette", "Reset palette")).clicked() {
                                             self.theme_config.custom = ThemeColors::midnight();
                                             self.theme_config.apply(ctx);
-                                            self.theme_json_input = self.theme_config.colors().to_hex_array_json();
+                                            self.theme_json_input = self.theme_config.colors().to_tagged_json();
                                             self.theme_save_deadline = None;
                                             if let Err(error) = self.theme_config.save() {
                                                 self.status = localized_format!("Impossible d’enregistrer le thème : {error}", "Could not save the theme: {error}"
@@ -4811,7 +4980,7 @@ impl eframe::App for App {
                                                 success: values[8],
                                             };
                                             self.theme_config.apply(ctx);
-                                            self.theme_json_input = self.theme_config.colors().to_hex_array_json();
+                                            self.theme_json_input = self.theme_config.colors().to_tagged_json();
                                             self.theme_save_deadline =
                                                 Some(Instant::now() + Duration::from_millis(350));
                                         }
@@ -4832,7 +5001,7 @@ impl eframe::App for App {
                             ui.label(
                                 RichText::new(app_version_label())
                                     .small()
-                                    .color(ui.visuals().weak_text_color()),
+                                    .color(crate::theme::weak_text(ui.visuals())),
                             );
                             ui.add_space(14.0);
                             egui::Frame::group(ui.style())
@@ -4898,7 +5067,7 @@ impl eframe::App for App {
                                     ui.label(
                                         RichText::new(text("Au changement d’emplacement, les favoris actuels sont fusionnés avec le fichier choisi.", "Changing the location merges your current bookmarks into the selected file."))
                                             .small()
-                                            .color(ui.visuals().weak_text_color()),
+                                            .color(crate::theme::weak_text(ui.visuals())),
                                     );
                                     ui.add_space(12.0);
                                     ui.separator();
@@ -4974,7 +5143,7 @@ impl eframe::App for App {
                                     ui.label(
                                         RichText::new(text("Seuls les connecteurs déjà pris en charge sont importés. Les autres favoris sont comptés comme ignorés; le fichier d’origine n’est pas modifié.", "Bookmarks from supported connectors are imported. Other bookmarks are counted as skipped. The source file is preserved."))
                                             .small()
-                                            .color(ui.visuals().weak_text_color()),
+                                            .color(crate::theme::weak_text(ui.visuals())),
                                     );
                                     ui.add_space(12.0);
                                     ui.separator();
@@ -4991,7 +5160,7 @@ impl eframe::App for App {
                                             local_cover_directory().display()
                                         ))
                                         .small()
-                                        .color(ui.visuals().weak_text_color()),
+                                        .color(crate::theme::weak_text(ui.visuals())),
                                     );
                                     if ui
                                         .add_enabled(
@@ -5019,7 +5188,7 @@ impl eframe::App for App {
                                     ui.label(
                                         RichText::new(text("Importe ou exporte les réglages (délais, CBZ, dossier global et dossiers personnalisés par manga).", "Import or export settings for request delays, CBZ and global or per-manga download folders."))
                                             .small()
-                                            .color(ui.visuals().weak_text_color()),
+                                            .color(crate::theme::weak_text(ui.visuals())),
                                     );
                                     ui.horizontal_wrapped(|ui| {
                                         if ui.button(text("Importer règles / paramètres…", "Import rules and settings…")).clicked() {
@@ -5154,7 +5323,7 @@ impl eframe::App for App {
                                                     .to_string(),
                                             )
                                             .size(12.0)
-                                            .color(ui.visuals().weak_text_color()),
+                                            .color(crate::theme::weak_text(ui.visuals())),
                                         );
                                     }
                                     ui.add_space(12.0);
@@ -5283,7 +5452,7 @@ impl eframe::App for App {
                             text("Bibliothèque", "Library")
                         })
                         .small()
-                        .color(ui.visuals().weak_text_color()),
+                        .color(crate::theme::weak_text(ui.visuals())),
                     );
                     ui.separator();
                     egui::ScrollArea::vertical()
@@ -5322,7 +5491,7 @@ impl eframe::App for App {
                                                 self.search_provider.label()
                                             ))
                                             .small()
-                                            .color(ui.visuals().weak_text_color()),
+                                            .color(crate::theme::weak_text(ui.visuals())),
                                         );
                                     } else if let Some(error) = &self.search_error {
                                         ui.label(
@@ -5348,7 +5517,7 @@ impl eframe::App for App {
                                                 "Run a search or try another title.",
                                             ))
                                             .small()
-                                            .color(ui.visuals().weak_text_color()),
+                                            .color(crate::theme::weak_text(ui.visuals())),
                                         );
                                     }
                                 } else {
@@ -5365,7 +5534,7 @@ impl eframe::App for App {
                                             "Search for a title to get started.",
                                         ))
                                         .small()
-                                        .color(ui.visuals().weak_text_color()),
+                                        .color(crate::theme::weak_text(ui.visuals())),
                                     );
                                 }
                             }
@@ -5431,6 +5600,7 @@ impl eframe::App for App {
                             }
                         });
                 });
+            let mut pending_read: Option<(String, PathBuf)> = None;
             egui::CentralPanel::default()
                 .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(14.0))
                 .show(ctx, |ui| {
@@ -5451,7 +5621,7 @@ impl eframe::App for App {
                                     ),
                                 )
                                 .small()
-                                .color(ui.visuals().weak_text_color()),
+                                .color(crate::theme::weak_text(ui.visuals())),
                             );
                         });
                         let selected_for_actions = self.selected.clone();
@@ -5463,7 +5633,7 @@ impl eframe::App for App {
                                     ui.label(
                                         RichText::new(text("Dans les favoris", "In favorites"))
                                             .small()
-                                            .color(Color32::from_rgb(113, 211, 167)),
+                                            .color(crate::theme::success_text()),
                                     );
                                 } else if ui
                                     .button(text("Ajouter aux favoris", "Add to favorites"))
@@ -5498,7 +5668,7 @@ impl eframe::App for App {
                                 self.chapters.len()
                             ))
                             .small()
-                            .color(ui.visuals().weak_text_color()),
+                            .color(crate::theme::weak_text(ui.visuals())),
                         );
                         ui.label(
                             RichText::new(localized_format!(
@@ -5506,7 +5676,7 @@ impl eframe::App for App {
                                 "{downloaded} downloaded"
                             ))
                             .small()
-                            .color(Color32::from_rgb(113, 211, 167)),
+                            .color(crate::theme::success_text()),
                         );
                         ui.label(
                             RichText::new(localized_format!(
@@ -5644,7 +5814,7 @@ impl eframe::App for App {
                                     "Choisis un manga à gauche pour parcourir ses chapitres.",
                                     "Select a manga from the left panel to browse its chapters.",
                                 ))
-                                .color(ui.visuals().weak_text_color()),
+                                .color(crate::theme::weak_text(ui.visuals())),
                             );
                         });
                     } else if self.chapters.is_empty() && self.busy {
@@ -5662,6 +5832,25 @@ impl eframe::App for App {
                             .map(|m| m.url.clone())
                             .unwrap_or_default();
                         let shift_held = ctx.input(|input| input.modifiers.shift);
+                        let output_root = {
+                            let base = self.output_dir.lock().unwrap().clone();
+                            let series_dirs = self.series_directories.lock().unwrap();
+                            resolve_series_output_directory(
+                                &base,
+                                &series_dirs,
+                                Some(series_url.as_str()),
+                            )
+                        };
+                        let series_id = self
+                            .selected
+                            .as_ref()
+                            .map(|series| {
+                                Url::parse(&series.url)
+                                    .ok()
+                                    .and_then(|url| series.provider.series_id_from_url(&url))
+                                    .unwrap_or_default()
+                            })
+                            .unwrap_or_default();
                         chapter_list(
                             ui,
                             &self.chapters,
@@ -5680,10 +5869,16 @@ impl eframe::App for App {
                                 progress_path: &self.progress_path,
                                 reset_scroll: &mut self.reset_chapter_scroll,
                                 order: self.chapter_order,
+                                read_request: &mut pending_read,
+                                output_root: &output_root,
+                                series_id: &series_id,
                             },
                         );
                     }
                 });
+            if let Some((chapter_id, path)) = pending_read {
+                self.open_reader(chapter_id, path);
+            }
         }
         if previous_section == 4 && self.section != 4 {
             self.sync_pending_settings();
@@ -5902,6 +6097,9 @@ struct ChapterListContext<'a> {
     progress_path: &'a Path,
     reset_scroll: &'a mut bool,
     order: ChapterOrder,
+    read_request: &'a mut Option<(String, PathBuf)>,
+    output_root: &'a Path,
+    series_id: &'a str,
 }
 
 fn open_directory_in_file_manager(path: &Path) {
@@ -6018,6 +6216,9 @@ fn chapter_list(ui: &mut egui::Ui, chapters: &[Chapter], ctx: ChapterListContext
         progress_path,
         reset_scroll,
         order,
+        read_request,
+        output_root,
+        series_id,
     } = ctx;
     let mut visible: Vec<_> = chapters
         .iter()
@@ -6088,19 +6289,37 @@ fn chapter_list(ui: &mut egui::Ui, chapters: &[Chapter], ctx: ChapterListContext
                 } else {
                     0.0
                 };
+                let downloaded_extra = if c.downloaded {
+                    96.0 + ui.spacing().item_spacing.x
+                } else {
+                    0.0
+                };
                 let title_width = (ui.available_width()
                     - CHAPTER_ACTION_BUTTON_SIZE[0]
                     - ui.spacing().item_spacing.x
-                    - date_width)
+                    - date_width
+                    - downloaded_extra)
                     .max(40.0);
                 let mut title_text = RichText::new(&c.title);
                 if is_read {
-                    title_text = title_text.weak();
+                    title_text = title_text.color(crate::theme::weak_text(ui.visuals()));
                 } else {
                     title_text = title_text.strong();
                 }
-                ui.add_sized([title_width, 30.0], egui::Label::new(title_text).truncate())
-                    .on_hover_text(&c.title);
+                let title_response = ui
+                    .add_sized([title_width, 30.0], egui::Label::new(title_text).truncate())
+                    .on_hover_text(if c.downloaded {
+                        text("Double-cliquez pour lire", "Double-click to read")
+                    } else {
+                        c.title.as_str()
+                    });
+                if c.downloaded && title_response.double_clicked() {
+                    if let Some(request) =
+                        local_read_request(c, output_root, series_id, series_title)
+                    {
+                        *read_request = Some(request);
+                    }
+                }
                 if let Some(date) = c.publication_date {
                     let label = date.format(text("%d/%m/%Y", "%Y-%m-%d")).to_string();
                     let description = if c.provider == Provider::MangaDot {
@@ -6110,16 +6329,33 @@ fn chapter_list(ui: &mut egui::Ui, chapters: &[Chapter], ctx: ChapterListContext
                     };
                     ui.add_sized(
                         [72.0, 30.0],
-                        egui::Label::new(RichText::new(label).small().weak()),
+                        egui::Label::new(
+                            RichText::new(label)
+                                .small()
+                                .color(crate::theme::weak_text(ui.visuals())),
+                        ),
                     )
                     .on_hover_text(description);
                 }
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if c.downloaded {
+                        if ui
+                            .add_sized(
+                                CHAPTER_ACTION_BUTTON_SIZE,
+                                egui::Button::new(text("Lire", "Read")),
+                            )
+                            .clicked()
+                        {
+                            if let Some(request) =
+                                local_read_request(c, output_root, series_id, series_title)
+                            {
+                                *read_request = Some(request);
+                            }
+                        }
                         ui.label(
                             RichText::new(text("Téléchargé", "Downloaded"))
                                 .small()
-                                .color(Color32::from_rgb(113, 211, 167)),
+                                .color(crate::theme::success_text()),
                         );
                     } else if let Some(entry) = queue
                         .iter()

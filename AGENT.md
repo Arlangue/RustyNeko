@@ -105,6 +105,7 @@ See the [Docker guide](docs/DOCKER.md) for deployment and API access.
     - `RUSTYNEKO_AUTO_DOWNLOAD` (defaults to `false`)
     - `RUSTYNEKO_EXPORT_CBZ` (`true`/`false`)
     - `RUSTYNEKO_REQUEST_DELAY_MS` (enforced floor: `900` ms)
+    - `RUSTYNEKO_NAMING_TEMPLATE` (optional download path, e.g. `{series}/Chapitre {number}`; `{number}` extracts the chapter number from its title)
   - Containerization: `Dockerfile` (multi-stage `rust:1-bookworm` → `debian:bookworm-slim`, non-root user `10001:10001`), `docker-compose.yml`, guide in `docs/DOCKER.md`.
 
 ---
@@ -143,6 +144,19 @@ cargo check --locked --no-default-features -p rustyneko
 ```
 
 `#[ignore]` tests exist for live WeebCentral verification (run manually only when needed).
+
+### Disk usage
+
+Cargo keeps one artifact directory per compiled unit
+(`target/<profile>/build/<crate>/<hash>/out`) and never removes old hashes.
+Repeatedly running the full matrix (GUI and headless `clippy`, `test`,
+`check`, with and without `gui`) can grow `target/debug` past 10 GB. The dev
+profile in `Cargo.toml` keeps debug info to line tables for this crate and
+disables it for dependencies to limit growth. Reclaim the space with:
+
+```powershell
+cargo clean --profile dev
+```
 
 ---
 

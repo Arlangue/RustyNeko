@@ -10,6 +10,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU32, Ordering},
 };
 
 const CONFIG_FILE: &str = "theme.json";
@@ -204,10 +205,42 @@ impl ThemeColors {
         )
     }
 
+    #[allow(dead_code)] // kept for the compact array format and tests
     pub fn to_hex_array_json(&self) -> String {
         let hex = |c: u32| format!("\"#{:06X}\"", c & 0x00FF_FFFF);
         format!(
             "[{}, {}, {}, {}, {}, {}, {}, {}, {}]",
+            hex(self.background),
+            hex(self.surface),
+            hex(self.surface_alt),
+            hex(self.border),
+            hex(self.text),
+            hex(self.muted_text),
+            hex(self.accent),
+            hex(self.accent_hover),
+            hex(self.success),
+        )
+    }
+
+    /// Human-readable custom theme code: one labelled field per line so it is
+    /// clear which value is being edited. `parse_theme_json` accepts this object
+    /// form (as well as the compact hex array).
+    pub fn to_tagged_json(&self) -> String {
+        let hex = |c: u32| format!("#{:06X}", c & 0x00FF_FFFF);
+        format!(
+            concat!(
+                "{{\n",
+                "  \"background\": \"{}\",\n",
+                "  \"surface\": \"{}\",\n",
+                "  \"surface_alt\": \"{}\",\n",
+                "  \"border\": \"{}\",\n",
+                "  \"text\": \"{}\",\n",
+                "  \"muted_text\": \"{}\",\n",
+                "  \"accent\": \"{}\",\n",
+                "  \"accent_hover\": \"{}\",\n",
+                "  \"success\": \"{}\"\n",
+                "}}"
+            ),
             hex(self.background),
             hex(self.surface),
             hex(self.surface_alt),
@@ -278,6 +311,32 @@ impl ThemeColors {
     }
 }
 
+/// How strongly muted/secondary text is blended toward the panel background.
+/// Stored as the bits of an `f32` in `0.0..=1.0` (default: 0.6).
+static SMALL_TEXT_CONTRAST: AtomicU32 = AtomicU32::new(0.6_f32.to_bits());
+static SUCCESS_COLOR: AtomicU32 = AtomicU32::new(0x76D5AE);
+
+fn set_small_text_contrast(value: f32) {
+    SMALL_TEXT_CONTRAST.store(value.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+}
+
+/// Theme-aware success color for "downloaded"/"in favorites" labels. The
+/// palette value is dark enough on light themes and light enough on dark ones.
+pub fn success_text() -> Color32 {
+    ThemeColors::color(SUCCESS_COLOR.load(Ordering::Relaxed))
+}
+
+/// Muted text that stays readable on both dark and light themes.
+///
+/// egui's own `weak_text_color()` fades text toward white, which makes dark
+/// text on light themes nearly invisible. Blending toward the panel background
+/// keeps the hue and guarantees a controlled contrast.
+pub fn weak_text(visuals: &Visuals) -> Color32 {
+    let contrast = f32::from_bits(SMALL_TEXT_CONTRAST.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+    let fade = (1.0 - contrast) * 0.55;
+    visuals.text_color().lerp_to_gamma(visuals.panel_fill, fade)
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ThemeChoice {
     #[default]
@@ -297,6 +356,24 @@ pub enum ThemeChoice {
 }
 
 impl ThemeChoice {
+    pub fn colors(&self, custom: &ThemeColors) -> ThemeColors {
+        match self {
+            Self::Midnight => ThemeColors::midnight(),
+            Self::Inkstone => ThemeColors::inkstone(),
+            Self::Plum => ThemeColors::plum(),
+            Self::Canopy => ThemeColors::canopy(),
+            Self::DeepSea => ThemeColors::deep_sea(),
+            Self::Ember => ThemeColors::ember(),
+            Self::Daylight => ThemeColors::daylight(),
+            Self::Paper => ThemeColors::paper(),
+            Self::Sakura => ThemeColors::sakura(),
+            Self::Mint => ThemeColors::mint(),
+            Self::Sky => ThemeColors::sky(),
+            Self::Lavender => ThemeColors::lavender(),
+            Self::Custom => custom.clone(),
+        }
+    }
+
     pub const ALL: [Self; 13] = [
         Self::Midnight,
         Self::Inkstone,
@@ -336,6 +413,14 @@ fn default_ui_scale() -> f32 {
     1.0
 }
 
+fn default_small_text_size() -> f32 {
+    10.0
+}
+
+fn default_small_text_contrast() -> f32 {
+    0.6
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeConfig {
@@ -343,6 +428,12 @@ pub struct ThemeConfig {
     pub custom: ThemeColors,
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
+    /// Font size for `TextStyle::Small` (egui's default is 9.0).
+    #[serde(default = "default_small_text_size")]
+    pub small_text_size: f32,
+    /// 0.0 = very muted, 1.0 = same color as regular text.
+    #[serde(default = "default_small_text_contrast")]
+    pub small_text_contrast: f32,
 }
 
 impl Default for ThemeConfig {
@@ -351,27 +442,15 @@ impl Default for ThemeConfig {
             choice: ThemeChoice::Midnight,
             custom: ThemeColors::midnight(),
             ui_scale: 1.0,
+            small_text_size: default_small_text_size(),
+            small_text_contrast: default_small_text_contrast(),
         }
     }
 }
 
 impl ThemeConfig {
     pub fn colors(&self) -> ThemeColors {
-        match self.choice {
-            ThemeChoice::Midnight => ThemeColors::midnight(),
-            ThemeChoice::Inkstone => ThemeColors::inkstone(),
-            ThemeChoice::Plum => ThemeColors::plum(),
-            ThemeChoice::Canopy => ThemeColors::canopy(),
-            ThemeChoice::DeepSea => ThemeColors::deep_sea(),
-            ThemeChoice::Ember => ThemeColors::ember(),
-            ThemeChoice::Daylight => ThemeColors::daylight(),
-            ThemeChoice::Paper => ThemeColors::paper(),
-            ThemeChoice::Sakura => ThemeColors::sakura(),
-            ThemeChoice::Mint => ThemeColors::mint(),
-            ThemeChoice::Sky => ThemeColors::sky(),
-            ThemeChoice::Lavender => ThemeColors::lavender(),
-            ThemeChoice::Custom => self.custom.clone(),
-        }
+        self.choice.colors(&self.custom)
     }
 
     pub fn apply(&self, ctx: &egui::Context) {
@@ -388,6 +467,15 @@ impl ThemeConfig {
             };
         });
         ctx.set_visuals(colors.to_egui());
+        let small_size = self.small_text_size.clamp(8.0, 16.0);
+        ctx.style_mut(|style| {
+            style.text_styles.insert(
+                egui::TextStyle::Small,
+                egui::FontId::proportional(small_size),
+            );
+        });
+        set_small_text_contrast(self.small_text_contrast);
+        SUCCESS_COLOR.store(colors.success, Ordering::Relaxed);
         ctx.set_zoom_factor(self.ui_scale.clamp(0.8, 1.5));
     }
 
@@ -590,6 +678,17 @@ mod tests {
         let parsed_wrapped = parse_theme_json(wrapped).unwrap();
         assert_eq!(parsed_wrapped.background, 0x010203);
         assert_eq!(parsed_wrapped.text, 0xFAFAFA);
+    }
+
+    #[test]
+    fn tagged_theme_json_is_labelled_and_roundtrips() {
+        let sakura = ThemeColors::sakura();
+        let code = sakura.to_tagged_json();
+        assert!(code.contains("\"background\""));
+        assert!(code.contains("\n  \"surface\""));
+        assert!(code.contains("\"muted_text\""));
+        let parsed = parse_theme_json(code.as_bytes()).unwrap();
+        assert_eq!(parsed, sakura);
     }
 
     #[test]

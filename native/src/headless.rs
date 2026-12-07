@@ -214,6 +214,9 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     crate::logger::set_enabled(config.log_enabled);
+    crate::archive::set_naming_template(
+        std::env::var("RUSTYNEKO_NAMING_TEMPLATE").unwrap_or_default(),
+    );
     let state = AppState {
         client,
         cover_client,
@@ -400,8 +403,9 @@ async fn get_cover(
                     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "cover cache unavailable"))?;
                 let mut temp = tempfile::NamedTempFile::new_in(parent)
                     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "cover cache unavailable"))?;
+                // Cover files are a regenerable cache: no fsync, the rename is
+                // enough to publish a complete file.
                 temp.write_all(&encoded)
-                    .and_then(|_| temp.as_file().sync_all())
                     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "cover cache unavailable"))?;
                 temp.persist(&write_path)
                     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "cover cache unavailable"))?;
@@ -514,23 +518,44 @@ fn cover_cache_path(storage_path: &std::path::Path, provider: Provider, id: &str
 }
 
 fn cover_cache_stats(storage_path: &std::path::Path) -> (usize, u64) {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    // `/api/health` may be polled by orchestrators; avoid walking the whole
+    // cover directory on every request.
+    type CoverStatsCache = Mutex<Option<(PathBuf, Instant, (usize, u64))>>;
+    static CACHE: OnceLock<CoverStatsCache> = OnceLock::new();
+
     let directory = storage_path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("covers");
-    let Ok(entries) = fs::read_dir(directory) else {
-        return (0, 0);
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_directory, fetched_at, stats)) = guard.as_ref() {
+            if cached_directory == &directory && fetched_at.elapsed() < Duration::from_secs(30) {
+                return *stats;
+            }
+        }
+    }
+
+    let stats = match fs::read_dir(&directory) {
+        Ok(entries) => entries
+            .flatten()
+            .filter_map(|entry| {
+                let metadata = entry.metadata().ok()?;
+                (metadata.is_file() && entry.path().extension().is_some_and(|ext| ext == "webp"))
+                    .then_some(metadata.len())
+            })
+            .fold((0usize, 0u64), |(count, bytes), size| {
+                (count + 1, bytes.saturating_add(size))
+            }),
+        Err(_) => (0, 0),
     };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let metadata = entry.metadata().ok()?;
-            (metadata.is_file() && entry.path().extension().is_some_and(|ext| ext == "webp"))
-                .then_some(metadata.len())
-        })
-        .fold((0usize, 0u64), |(count, bytes), size| {
-            (count + 1, bytes.saturating_add(size))
-        })
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((directory, Instant::now(), stats));
+    }
+    stats
 }
 
 async fn search_manga(
@@ -1861,13 +1886,13 @@ fn write_bookmarks(path: &PathBuf, bookmarks: &[Bookmark]) -> Result<()> {
     Ok(())
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct LibrarySeries {
     series: String,
     chapters: Vec<LibraryChapter>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct LibraryChapter {
     file: String,
     title: String,
@@ -1992,6 +2017,30 @@ fn resolve_cbz_path(
 }
 
 fn scan_cbz_library(root: &std::path::Path) -> Vec<LibrarySeries> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    // Dashboards refresh the library often. Keep the directory walk warm for a
+    // few seconds instead of rescanning and stat-ing every file per request.
+    type LibraryCache = Mutex<Option<(PathBuf, Instant, Vec<LibrarySeries>)>>;
+    static CACHE: OnceLock<LibraryCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_root, fetched_at, series)) = guard.as_ref() {
+            if cached_root == root && fetched_at.elapsed() < std::time::Duration::from_secs(5) {
+                return series.clone();
+            }
+        }
+    }
+
+    let series = scan_cbz_library_uncached(root);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((root.to_path_buf(), Instant::now(), series.clone()));
+    }
+    series
+}
+
+fn scan_cbz_library_uncached(root: &std::path::Path) -> Vec<LibrarySeries> {
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };

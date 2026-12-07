@@ -6,3 +6,13 @@ resolver = "2"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Debug builds were retaining ~13 GB in target/debug. Line tables are enough
+# for breakpoints and backtraces in our own code...
+[profile.dev]
+debug = 1
+
+# ...and dependency crates do not need debug info at all. This is where most
+# of the disk usage comes from (tokio, reqwest, windows-sys, wgpu, ...).
+[profile.dev.package."*"]
+debug = 0
