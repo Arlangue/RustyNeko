@@ -16,7 +16,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock"], opti
 clap = { version = "4", features = ["derive"] }
 eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "wgpu", "x11", "wayland"], optional = true }
 egui_extras = { version = "0.29", features = ["file", "http", "image"], optional = true }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
+# JPEG XL pages (Kagane serves them by default) are not supported by `image`.
+jxl-oxide = { version = "0.12", default-features = false, features = ["image"] }
 rfd = { version = "0.17.2", optional = true }
 dirs-next = "2"
 flate2 = "1"
@@ -30,6 +32,9 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"

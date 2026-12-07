@@ -11,7 +11,6 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tokio::{fs::File, io::AsyncWriteExt};
 
 #[cfg(feature = "gui")]
 mod anilist;
@@ -29,6 +28,7 @@ mod logger;
 mod mangadex;
 mod mangadot;
 mod mangapill;
+mod media;
 mod mihon;
 mod provider;
 use provider::Provider;
@@ -287,44 +287,22 @@ async fn download(
         .error_for_status()?;
     let body = response.text().await?;
     let images = connector::parse_image_urls(&body, &url)?;
-    let clean_output = !output.exists() || std::fs::read_dir(output)?.next().is_none();
-    tokio::fs::create_dir_all(output).await?;
-    for (i, image) in images.iter().enumerate() {
-        let response = client
-            .get(image.clone())
-            .header(header::REFERER, url.as_str())
-            .send()
-            .await?
-            .error_for_status()?;
-        let content_type = response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        anyhow::ensure!(
-            !content_type.starts_with("text/html"),
-            "image request returned HTML instead of a page (possible site verification)"
-        );
-        let bytes = response.bytes().await?;
-        anyhow::ensure!(!bytes.is_empty(), "empty image response at page {}", i + 1);
-        let extension = connector::image_extension_from_content(image, &content_type, &bytes)
-            .context("could not determine downloaded image format")?;
-        let path = output.join(format!("{:03}.{}", i + 1, extension));
-        let mut file = File::create(&path).await?;
-        file.write_all(&bytes).await?;
-        file.flush().await?;
-        println!("{}/{} {}", i + 1, images.len(), path.display());
-    }
-    if cbz {
-        let archive = archive::chapter_archive_path(output);
-        archive::create_cbz_from_dir(output, &archive, "WeebCentral", &chapter_id)?;
-        if clean_output {
-            archive::retain_cbz_only(output)?;
-        }
-        println!("CBZ: {}", archive.display());
-    }
-    Ok(())
+    download_connector_pages(
+        client,
+        &images,
+        output,
+        cbz,
+        &chapter_id,
+        &downloader::DownloadOptions {
+            provider_label: "WeebCentral",
+            referer: url.as_str(),
+            origin: None,
+            user_agent: None,
+            delay: Duration::from_millis(1_200),
+            delay_first_page: false,
+        },
+    )
+    .await
 }
 
 async fn download_mangadot(
@@ -406,7 +384,9 @@ async fn download_connector_pages(
     .await?;
     if cbz {
         let archive = archive::chapter_archive_path(output);
-        archive::create_cbz_from_dir(output, &archive, options.provider_label, chapter_id)?;
+        archive::publish_cbz(output, &archive, |target| {
+            archive::create_cbz_from_dir(output, target, options.provider_label, chapter_id)
+        })?;
         if clean_output {
             archive::retain_cbz_only(output)?;
         }
@@ -432,46 +412,22 @@ async fn download_mangapill(
     cbz: bool,
 ) -> Result<()> {
     let pages = mangapill::page_urls(client, chapter_url.as_str()).await?;
-    let clean_output = !output.exists() || std::fs::read_dir(output)?.next().is_none();
-    tokio::fs::create_dir_all(output).await?;
-    for (index, page) in pages.iter().enumerate() {
-        tokio::time::sleep(Duration::from_millis(900)).await;
-        let response = client
-            .get(page.clone())
-            .header(header::REFERER, chapter_url.as_str())
-            .send()
-            .await?
-            .error_for_status()?;
-        let content_type = response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        anyhow::ensure!(
-            !content_type.starts_with("text/html"),
-            "MangaPill returned HTML at page {} (possible site verification)",
-            index + 1
-        );
-        let bytes = response.bytes().await?;
-        anyhow::ensure!(!bytes.is_empty(), "empty MangaPill page {}", index + 1);
-        let extension = connector::image_extension_from_content(page, &content_type, &bytes)
-            .context("could not determine MangaPill image format")?;
-        let path = output.join(format!("{:03}.{extension}", index + 1));
-        let mut file = File::create(&path).await?;
-        file.write_all(&bytes).await?;
-        file.flush().await?;
-        println!("{}/{} {}", index + 1, pages.len(), path.display());
-    }
-    if cbz {
-        let archive = archive::chapter_archive_path(output);
-        archive::create_cbz_from_dir(output, &archive, "MangaPill", chapter_id)?;
-        if clean_output {
-            archive::retain_cbz_only(output)?;
-        }
-        println!("CBZ: {}", archive.display());
-    }
-    Ok(())
+    download_connector_pages(
+        client,
+        &pages,
+        output,
+        cbz,
+        chapter_id,
+        &downloader::DownloadOptions {
+            provider_label: "MangaPill",
+            referer: chapter_url.as_str(),
+            origin: None,
+            user_agent: None,
+            delay: Duration::from_millis(1_200),
+            delay_first_page: false,
+        },
+    )
+    .await
 }
 
 struct MangadexCliMetadata {

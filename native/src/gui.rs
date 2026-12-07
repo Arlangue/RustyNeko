@@ -7108,12 +7108,7 @@ fn is_page_file(path: &Path) -> bool {
     let image = path
         .extension()
         .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            matches!(
-                extension.to_ascii_lowercase().as_str(),
-                "avif" | "bmp" | "gif" | "jpeg" | "jpg" | "jxl" | "png" | "tiff" | "webp"
-            )
-        });
+        .is_some_and(crate::media::is_image_extension);
     numbered && image
 }
 
@@ -7564,7 +7559,7 @@ fn has_local_cover(series: &Series) -> bool {
 }
 
 fn encode_cover_webp(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let decoded = image::load_from_memory(bytes)
+    let decoded = crate::media::decode_image_bytes(bytes)
         .map_err(|error| format!("Image de cover invalide : {error}"))?;
     let resized = if decoded.width() > 480 {
         decoded.resize(480, 720, image::imageops::FilterType::Triangle)

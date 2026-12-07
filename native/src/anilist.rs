@@ -113,7 +113,11 @@ pub struct AuthResult {
 
 pub type AuthReceiver = Receiver<Result<AuthResult, String>>;
 
-fn build_authorize_url(config: &AniListConfig, response_type: &str) -> Result<String, String> {
+fn build_authorize_url(
+    config: &AniListConfig,
+    response_type: &str,
+    state: Option<&str>,
+) -> Result<String, String> {
     let client_id = config.client_id.trim();
     if client_id.is_empty() {
         return Err(text(
@@ -143,32 +147,57 @@ fn build_authorize_url(config: &AniListConfig, response_type: &str) -> Result<St
             "Invalid AniList redirect URL: {error}"
         )
     })?;
-    Url::parse_with_params(
-        AUTHORIZE_URL,
-        &[
-            ("client_id", client_id),
-            ("redirect_uri", redirect),
-            ("response_type", response_type),
-        ],
-    )
-    .map(|url| url.to_string())
-    .map_err(|error| {
-        localized_format!(
-            "Impossible de construire l’URL AniList : {error}",
-            "Could not build the AniList URL: {error}"
-        )
-    })
+    let mut parameters = vec![
+        ("client_id", client_id),
+        ("redirect_uri", redirect),
+        ("response_type", response_type),
+    ];
+    if let Some(state) = state {
+        parameters.push(("state", state));
+    }
+    Url::parse_with_params(AUTHORIZE_URL, &parameters)
+        .map(|url| url.to_string())
+        .map_err(|error| {
+            localized_format!(
+                "Impossible de construire l’URL AniList : {error}",
+                "Could not build the AniList URL: {error}"
+            )
+        })
 }
 
 /// Build the AniList authorization URL for the code grant.
 pub fn authorize_url(config: &AniListConfig) -> Result<String, String> {
-    build_authorize_url(config, "code")
+    build_authorize_url(config, "code", None)
 }
 
 /// Build the implicit-grant URL; the token comes back in the URL fragment and
 /// is captured by the local callback page.
 pub fn implicit_authorize_url(config: &AniListConfig) -> Result<String, String> {
-    build_authorize_url(config, "token")
+    build_authorize_url(config, "token", None)
+}
+
+/// Unpredictable value echoed back through the browser to prove that a
+/// callback belongs to a sign-in this process started (CSRF / login injection).
+fn random_state_token() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let mut token = String::with_capacity(32);
+    // `RandomState` is seeded from operating-system entropy, so mixing the
+    // clock into two independent hashers yields a value an attacker cannot
+    // predict without reading this process's memory.
+    for salt in [0u128, 1] {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u128(nanos ^ salt);
+        hasher.write_u32(std::process::id());
+        token.push_str(&format!("{a:016x}", a = hasher.finish()));
+    }
+    token
 }
 
 /// Heuristic: AniList access tokens are JWTs with three dot-separated parts.
@@ -193,7 +222,6 @@ impl AuthSession {
 /// Start the browser flow with the local callback listener.
 pub fn spawn_oauth(config: AniListConfig) -> Result<AuthSession, String> {
     let config = config.normalized();
-    let auth_url = authorize_url(&config)?;
     if config.client_secret.is_empty() {
         return Err(text(
             "Renseigne le client secret de ton application AniList",
@@ -201,11 +229,13 @@ pub fn spawn_oauth(config: AniListConfig) -> Result<AuthSession, String> {
         )
         .to_owned());
     }
+    let state = random_state_token();
+    let auth_url = build_authorize_url(&config, "code", Some(&state))?;
     let (sender, receiver) = std::sync::mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let thread_cancel = Arc::clone(&cancel);
     std::thread::spawn(move || {
-        let result = block_on_oauth(config, &auth_url, &thread_cancel);
+        let result = block_on_oauth(config, &auth_url, &state, &thread_cancel);
         let _ = sender.send(result);
     });
     Ok(AuthSession { receiver, cancel })
@@ -215,12 +245,13 @@ pub fn spawn_oauth(config: AniListConfig) -> Result<AuthSession, String> {
 /// is returned in the URL fragment and captured by a local bridge page.
 pub fn spawn_implicit(config: AniListConfig) -> Result<AuthSession, String> {
     let config = config.normalized();
-    let auth_url = implicit_authorize_url(&config)?;
+    let state = random_state_token();
+    let auth_url = build_authorize_url(&config, "token", Some(&state))?;
     let (sender, receiver) = std::sync::mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let thread_cancel = Arc::clone(&cancel);
     std::thread::spawn(move || {
-        let result = block_on_implicit(config, &auth_url, &thread_cancel);
+        let result = block_on_implicit(config, &auth_url, &state, &thread_cancel);
         let _ = sender.send(result);
     });
     Ok(AuthSession { receiver, cancel })
@@ -271,13 +302,14 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
 fn block_on_oauth(
     config: AniListConfig,
     auth_url: &str,
+    state: &str,
     cancel: &AtomicBool,
 ) -> Result<AuthResult, String> {
     let runtime = runtime()?;
     runtime.block_on(async {
         let listener = CallbackListener::bind(&config.redirect_uri).await?;
         open_url(auth_url)?;
-        let code = tokio::time::timeout(CALLBACK_TIMEOUT, listener.wait_for_code(cancel))
+        let code = tokio::time::timeout(CALLBACK_TIMEOUT, listener.wait_for_code(cancel, state))
             .await
             .map_err(|_| {
                 text(
@@ -293,22 +325,25 @@ fn block_on_oauth(
 fn block_on_implicit(
     config: AniListConfig,
     auth_url: &str,
+    state: &str,
     cancel: &AtomicBool,
 ) -> Result<AuthResult, String> {
     let runtime = runtime()?;
     runtime.block_on(async {
         let listener = CallbackListener::bind(&config.redirect_uri).await?;
         open_url(auth_url)?;
-        let token =
-            tokio::time::timeout(CALLBACK_TIMEOUT, listener.wait_for_implicit_token(cancel))
-                .await
-                .map_err(|_| {
-                    text(
-                        "Délai d’authentification AniList dépassé",
-                        "AniList authentication timed out",
-                    )
-                    .to_owned()
-                })??;
+        let token = tokio::time::timeout(
+            CALLBACK_TIMEOUT,
+            listener.wait_for_implicit_token(cancel, state),
+        )
+        .await
+        .map_err(|_| {
+            text(
+                "Délai d’authentification AniList dépassé",
+                "AniList authentication timed out",
+            )
+            .to_owned()
+        })??;
         finish_auth(config, None, Some(&token)).await
     })
 }
@@ -529,7 +564,11 @@ impl CallbackListener {
         })
     }
 
-    async fn wait_for_code(&self, cancel: &AtomicBool) -> Result<String, String> {
+    async fn wait_for_code(
+        &self,
+        cancel: &AtomicBool,
+        expected_state: &str,
+    ) -> Result<String, String> {
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return Err(
@@ -565,7 +604,7 @@ impl CallbackListener {
             };
             let request = String::from_utf8_lossy(&buffer[..read]);
             let first_line = request.lines().next().unwrap_or_default();
-            match parse_callback_line(first_line, &self.path) {
+            match parse_callback_line(first_line, &self.path, expected_state) {
                 CallbackOutcome::Code(code) => {
                     let _ = write_response(&mut socket, 200, "OK", &success_page()).await;
                     return Ok(code);
@@ -582,7 +621,11 @@ impl CallbackListener {
         }
     }
 
-    async fn wait_for_implicit_token(&self, cancel: &AtomicBool) -> Result<String, String> {
+    async fn wait_for_implicit_token(
+        &self,
+        cancel: &AtomicBool,
+        expected_state: &str,
+    ) -> Result<String, String> {
         let token_path = format!("{}/token", self.path.trim_end_matches('/'));
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -619,7 +662,7 @@ impl CallbackListener {
             };
             let request = String::from_utf8_lossy(&buffer[..read]);
             let first_line = request.lines().next().unwrap_or_default();
-            match parse_implicit_line(first_line, &self.path, &token_path) {
+            match parse_implicit_line(first_line, &self.path, &token_path, expected_state) {
                 ImplicitOutcome::Bridge => {
                     let page = implicit_bridge_page(&token_path);
                     let _ = write_response(&mut socket, 200, "OK", &page).await;
@@ -648,7 +691,12 @@ enum ImplicitOutcome {
     Ignore,
 }
 
-fn parse_implicit_line(line: &str, base_path: &str, token_path: &str) -> ImplicitOutcome {
+fn parse_implicit_line(
+    line: &str,
+    base_path: &str,
+    token_path: &str,
+    expected_state: &str,
+) -> ImplicitOutcome {
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or_default();
     let target = parts.next().unwrap_or_default();
@@ -670,6 +718,24 @@ fn parse_implicit_line(line: &str, base_path: &str, token_path: &str) -> Implici
             text("Requête de callback invalide", "Invalid callback request").to_owned(),
         );
     };
+    // AniList's implicit grant is not documented to echo `state` back in the
+    // fragment. Accept an absent value so the primary token flow keeps working,
+    // but still reject a state that is present and does not match.
+    if let Some(returned) = url
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .map(|(_, value)| value.into_owned())
+    {
+        if !returned.is_empty() && !state_matches(&url, expected_state) {
+            return ImplicitOutcome::Error(
+                text(
+                    "Réponse AniList rejetée : jeton d’état invalide",
+                    "AniList response rejected: invalid state token",
+                )
+                .to_owned(),
+            );
+        }
+    }
     for (key, value) in url.query_pairs() {
         match key.as_ref() {
             "access_token" if !value.is_empty() => {
@@ -695,6 +761,16 @@ fn parse_implicit_line(line: &str, base_path: &str, token_path: &str) -> Implici
     )
 }
 
+/// Check the `state` echoed back by AniList against the value this process sent.
+fn state_matches(url: &Url, expected: &str) -> bool {
+    if expected.is_empty() {
+        return true;
+    }
+    url.query_pairs()
+        .find(|(key, _)| key == "state")
+        .is_some_and(|(_, value)| value == expected)
+}
+
 fn implicit_bridge_page(token_path: &str) -> String {
     // The fragment is never sent to the server, so a tiny page forwards the
     // token to the local listener. Escape characters that could break the JS
@@ -708,6 +784,7 @@ text-align:center\"><h1>RustyNeko</h1><p>Connexion AniList…</p></div><script>\
 (function(){{const h=new URLSearchParams(window.location.hash.slice(1));const p=new URLSearchParams();\
 const e=h.get('error');if(e){{p.set('error',h.get('error_description')||e);}}\
 else{{p.set('access_token',h.get('access_token')||'');}}\
+p.set('state',h.get('state')||'');\
 window.location.replace('{token_path}?'+p.toString());}})();</script></body></html>"
     )
 }
@@ -726,7 +803,7 @@ async fn write_response(
     socket.flush().await
 }
 
-fn parse_callback_line(line: &str, expected_path: &str) -> CallbackOutcome {
+fn parse_callback_line(line: &str, expected_path: &str, expected_state: &str) -> CallbackOutcome {
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or_default();
     let target = parts.next().unwrap_or_default();
@@ -745,6 +822,15 @@ fn parse_callback_line(line: &str, expected_path: &str) -> CallbackOutcome {
             text("Requête de callback invalide", "Invalid callback request").to_owned(),
         );
     };
+    if !state_matches(&url, expected_state) {
+        return CallbackOutcome::Error(
+            text(
+                "Réponse AniList rejetée : jeton d’état invalide ou absent",
+                "AniList response rejected: missing or invalid state token",
+            )
+            .to_owned(),
+        );
+    }
     for (key, value) in url.query_pairs() {
         match key.as_ref() {
             "code" if !value.is_empty() => return CallbackOutcome::Code(value.into_owned()),
@@ -915,15 +1001,41 @@ mod tests {
             parse_implicit_line(
                 "GET /anilist/callback HTTP/1.1",
                 "/anilist/callback",
-                "/anilist/callback/token"
+                "/anilist/callback/token",
+                "state-1"
             ),
             ImplicitOutcome::Bridge
         ));
         assert!(matches!(
             parse_implicit_line(
+                "GET /anilist/callback/token?access_token=abc123&state=state-1 HTTP/1.1",
+                "/anilist/callback",
+                "/anilist/callback/token",
+                "state-1"
+            ),
+            ImplicitOutcome::Token(token) if token == "abc123"
+        ));
+    }
+
+    #[test]
+    fn implicit_callback_rejects_a_foreign_state_and_allows_a_missing_one() {
+        assert!(matches!(
+            parse_implicit_line(
+                "GET /anilist/callback/token?access_token=abc123&state=other HTTP/1.1",
+                "/anilist/callback",
+                "/anilist/callback/token",
+                "state-1"
+            ),
+            ImplicitOutcome::Error(_)
+        ));
+        // AniList does not document echoing `state` for the implicit grant, so a
+        // missing value must not break the token retrieval.
+        assert!(matches!(
+            parse_implicit_line(
                 "GET /anilist/callback/token?access_token=abc123 HTTP/1.1",
                 "/anilist/callback",
-                "/anilist/callback/token"
+                "/anilist/callback/token",
+                "state-1"
             ),
             ImplicitOutcome::Token(token) if token == "abc123"
         ));
@@ -933,23 +1045,61 @@ mod tests {
     fn parses_callback_code_and_error() {
         assert!(matches!(
             parse_callback_line(
-                "GET /anilist/callback?code=abc123 HTTP/1.1",
-                "/anilist/callback"
+                "GET /anilist/callback?code=abc123&state=state-1 HTTP/1.1",
+                "/anilist/callback",
+                "state-1"
             ),
             CallbackOutcome::Code(code) if code == "abc123"
         ));
         assert!(matches!(
             parse_callback_line(
-                "GET /anilist/callback?error=access_denied&error_description=Nope HTTP/1.1",
-                "/anilist/callback"
+                "GET /anilist/callback?error=access_denied&error_description=Nope&state=state-1 HTTP/1.1",
+                "/anilist/callback",
+                "state-1"
             ),
             CallbackOutcome::Error(message) if message == "access_denied"
                 || message == "Nope"
         ));
         assert!(matches!(
-            parse_callback_line("GET /favicon.ico HTTP/1.1", "/anilist/callback"),
+            parse_callback_line("GET /favicon.ico HTTP/1.1", "/anilist/callback", "state-1"),
             CallbackOutcome::Ignore
         ));
+    }
+
+    #[test]
+    fn callback_rejects_an_injected_code() {
+        // A callback that carries someone else's code, or no state at all, must
+        // never be turned into a session for the local user.
+        for target in [
+            "GET /anilist/callback?code=attacker-code HTTP/1.1",
+            "GET /anilist/callback?code=attacker-code&state=guess HTTP/1.1",
+        ] {
+            assert!(matches!(
+                parse_callback_line(target, "/anilist/callback", "state-1"),
+                CallbackOutcome::Error(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn authorize_url_carries_a_state_when_provided() {
+        let config = AniListConfig {
+            client_id: "1234".to_owned(),
+            redirect_uri: DEFAULT_REDIRECT_URI.to_owned(),
+            ..AniListConfig::default()
+        };
+        let url = build_authorize_url(&config, "code", Some("state-abc")).unwrap();
+        assert!(url.contains("state=state-abc"));
+        assert!(!authorize_url(&config).unwrap().contains("state="));
+    }
+
+    #[test]
+    fn generated_state_tokens_are_32_hex_chars_and_unique() {
+        let first = random_state_token();
+        let second = random_state_token();
+        assert_eq!(first.len(), 32);
+        assert!(first.chars().all(|ch| ch.is_ascii_hexdigit()));
+        assert_ne!(first, second);
     }
 
     #[test]

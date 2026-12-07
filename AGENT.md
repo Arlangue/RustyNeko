@@ -58,11 +58,20 @@ with Docker. Use the JSON responses for agent workflows.
 | `GET /api/search?q=One%20Piece&provider=weebcentral` | Search a connector by title |
 | `GET /api/bookmarks` | List followed series |
 | `POST /api/bookmarks` | Follow a series with JSON fields `title`, `url`, and `provider` |
+| `POST /api/bookmarks/import`, `POST /api/bookmarks/import-tachibk` | Import HakuNeko bookmarks or a Mihon `.tachibk` backup |
+| `GET /api/mihon/extensions` | List Mihon extension repositories |
+| `GET /api/covers/:provider/:id` | Fetch a cached cover image |
 | `DELETE /api/bookmarks/:provider/:id` | Remove a followed series by provider and series ID |
-| `POST /api/check` | Check followed titles and download updates if enabled |
+| `POST /api/check`, `GET /api/check/progress` | Check followed titles / poll the running check |
 | `GET /api/activity` | Read recent check and download activity |
 | `GET /api/library` | List downloaded CBZ archives |
 | `GET /api/library/pages`, `GET /api/library/page` | Inspect an archive's pages using the series and chapter filenames |
+
+Set `RUSTYNEKO_AUTH_TOKEN` to require authentication on the dashboard and every
+route above. Accepted forms: `Authorization: Bearer <token>`, `X-Auth-Token`,
+the `rustyneko_token` cookie, or a one-time `?token=<token>` link that redirects
+to the same URL with an `HttpOnly` cookie. Without a token the API is open, so
+only bind it to loopback; the server prints a warning when bound elsewhere.
 
 See the [Docker guide](docs/DOCKER.md) for deployment and API access.
 
@@ -80,13 +89,17 @@ See the [Docker guide](docs/DOCKER.md) for deployment and API access.
 | `kagane.rs` | **Kagane** connector (`search`, `list_chapters`, `page_urls`), series/chapter UUID validation, verification response detection. |
 | `mangadot.rs` | **MangaDot** connector (`search`, `list_chapters`, `page_urls`), URL validation and chapter parsing. |
 | `archive.rs` | Atomic `.cbz` creation (`publish_cbz` via temporary file + `validate_generated_pages`, `ComicInfo.xml` generation), Windows/POSIX path sanitization (`safe_path_component`), existing download detection (RustyNeko + legacy HakuNeko `Series/Chapter X.cbz` layout). |
-| `downloader.rs` | Shared sequential page downloader (`download_pages`, `DownloadOptions`) with per-page pacing and HTML/empty-page validation, used by CLI, headless server, and desktop UI. |
+| `downloader.rs` | Shared sequential page downloader (`download_pages`, `DownloadOptions`) with per-page pacing and HTML/empty-page validation, used by CLI, headless server, and desktop UI. JPEG XL pages are transcoded to WebP before being written. |
+| `media.rs` | Image format policy shared by downloader, reader, PDF export and headless page serving: decodable/transcodable extension lists, `jxl-oxide` decoder registration, `transcode_page` (lossless WebP, 40 MP limit). |
+| `anilist.rs` | AniList connection: token-first credentials in `anilist.json`, implicit-grant token capture, authorization-code flow, `state` check on callbacks, loopback listener, `ShellExecuteW` URL opening. *(Gated by `#[cfg(feature = "gui")]`)* |
+| `logger.rs` | Optional file logging (`RUSTYNEKO_LOG_ENABLED`), size-capped log rotation. |
+| `locale.rs` | French/English UI strings and localized formatting helpers. |
 | `bookmark_import.rs` | Legacy `hakuneko.bookmarks` JSON import (10 MiB / 10,000-entry limits, deduplication, unsupported connector reporting). |
 | `mihon.rs` | Pure-Rust Protobuf wire decoder for Mihon repositories (`index.pb` Keiyoushi / `index.min.json`) and `.tachibk` (`.proto.gz`) backup import. |
-| `reader.rs` | Native reader state (`ReaderState` for folders and `.cbz` with current-page memory cache, `Contain`/`Width`/`Original` fit modes) and reading progress persistence (`ProgressStore`). *(Gated by `#[cfg(feature = "gui")]`)* |
+| `reader.rs` | Native reader state (`ReaderState` for folders and `.cbz` with current-page memory cache, `Contain`/`Width`/`Original` fit modes), on-demand JPEG XL transcoding, and reading progress persistence (`ProgressStore`). *(Gated by `#[cfg(feature = "gui")]`)* |
 | `theme.rs` | 6 dark presets + custom palette persisted in `theme.json`. *(Gated by `#[cfg(feature = "gui")]`)* |
 | `gui.rs` | Native `eframe`/`egui` desktop app: UI state, request workers, chapter/discovery caches, notifications, library/search/settings/reader views. *(Gated by `#[cfg(feature = "gui")]`)* |
-| `headless.rs` | Headless `axum` HTTP server: `/api/health`, `/api/bookmarks`, `/api/bookmarks/import`, `/api/bookmarks/import-tachibk`, `/api/mihon/extensions`, `/api/search`, `/api/activity`, `/api/check`, `/api/library`, `/api/library/pages`, `/api/library/page` + `tokio` scheduler. |
+| `headless.rs` | Headless `axum` HTTP server: `/api/health`, `/api/bookmarks`, `/api/bookmarks/import`, `/api/bookmarks/import-tachibk`, `/api/mihon/extensions`, `/api/search`, `/api/activity`, `/api/check`, `/api/library`, `/api/library/pages`, `/api/library/page`, optional `RUSTYNEKO_AUTH_TOKEN` middleware (Bearer/header/cookie/`?token=`), JPEG XL page transcoding + `tokio` scheduler. |
 | `headless.html` | Embedded web dashboard for library, search, activity, and administration. |
 
 ---
@@ -101,11 +114,14 @@ See the [Docker guide](docs/DOCKER.md) for deployment and API access.
 - **Headless service and Docker**:
   - `RUSTYNEKO_*` environment variables:
     - `RUSTYNEKO_DATA_DIR` (container default `/config`)
-    - `RUSTYNEKO_DOWNLOAD_DIR` (container default `/downloads`)
+    - `RUSTYNEKO_DOWNLOAD_DIR` (container default `/downloads` on Linux; the platform download folder under `RustyNeko/` elsewhere)
     - `RUSTYNEKO_POLL_SECONDS` (`900` in `Dockerfile`/`docker-compose.yml`, `21600` in `HeadlessConfig::from_env`, `0` disables the scheduler)
     - `RUSTYNEKO_AUTO_DOWNLOAD` (defaults to `false`)
     - `RUSTYNEKO_EXPORT_CBZ` (`true`/`false`)
     - `RUSTYNEKO_REQUEST_DELAY_MS` (enforced floor: `900` ms)
+    - `RUSTYNEKO_AUTH_TOKEN` (optional shared secret; when unset the API is open and should stay on loopback)
+    - `RUSTYNEKO_MANGADEX_LANG` (MangaDex chapter language, default `en`)
+    - `RUSTYNEKO_LOG_ENABLED` (`true`/`false`, file logging)
     - `RUSTYNEKO_NAMING_TEMPLATE` (optional download path, e.g. `{series}/Chapitre {number}`; `{number}` extracts the chapter number from its title)
   - Containerization: `Dockerfile` (multi-stage `rust:1-bookworm` → `debian:bookworm-slim`, non-root user `10001:10001`), `docker-compose.yml`, guide in `docs/DOCKER.md`.
 
@@ -120,7 +136,8 @@ See the [Docker guide](docs/DOCKER.md) for deployment and API access.
    - Always sanitize series/chapter names via `archive::safe_path_component` before touching disk.
    - In the headless CBZ API (`headless.rs`), `resolve_cbz_path` rejects `.`, `..`, `/`, `\`, and non-`.cbz` filenames to prevent path traversal outside `download_dir`.
 4. **MangaDex web policy**: Never expose or hotlink MangaDex cover URLs to the web dashboard (`cover_url = None`).
-5. **Atomic writes**: CBZ files are built outside the library (`tempfile`) and validated (`validate_generated_pages`) before `persist`; `bookmarks.json` writes via `.json.tmp` + `sync_all` + `rename`.
+5. **Atomic writes**: CBZ files are built outside the library (`tempfile`) and validated (`validate_generated_pages`) before `persist`; `bookmarks.json` writes via `.json.tmp` + `sync_all` + `rename`; JSON config/cache files go through `theme::write_config_file` (atomic rename, with a direct-write fallback when the folder denies temp files — e.g. sandboxed launches).
+6. **Decodable pages**: every page written by the downloader must be readable by the reader, the PDF exporter and a browser. JPEG XL (Kagane's default) is transcoded to lossless WebP in `media.rs`; extension whitelists must stay in sync with `media::DECODABLE_EXTENSIONS`.
 
 ---
 

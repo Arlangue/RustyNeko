@@ -175,26 +175,60 @@ impl ReaderState {
         &mut self,
         index: usize,
     ) -> std::io::Result<Option<(String, Arc<[u8]>)>> {
-        let Some(archive) = &self.archive else {
-            return Ok(None);
-        };
         let page = self.pages.get(index).ok_or(std::io::ErrorKind::NotFound)?;
+        let extension = page
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let needs_transcode = crate::media::page_needs_transcode(page);
+        if !needs_transcode && !crate::media::is_decodable(&extension) {
+            return Err(std::io::Error::other(format!(
+                "{} (.{extension})",
+                text(
+                    "Format d’image non pris en charge",
+                    "Unsupported image format"
+                )
+            )));
+        }
+        // Directory pages are normally streamed straight from disk by the
+        // image loader. Pages in a format the loader cannot decode have to be
+        // read and converted here instead.
+        if self.archive.is_none() && !needs_transcode {
+            return Ok(None);
+        }
         let name = page.to_string_lossy();
-        let uri = format!("bytes://{}/{}", archive.display(), name);
+        let uri = match &self.archive {
+            Some(archive) => format!("bytes://{}/{}", archive.display(), name),
+            None => format!("bytes://{}", page.display()),
+        };
         if let Some(bytes) = self.cached_pages.get(&index) {
             return Ok(Some((uri, bytes.clone())));
         }
-        let mut zip =
-            zip::ZipArchive::new(fs::File::open(archive)?).map_err(std::io::Error::other)?;
-        let entry = zip.by_name(&name).map_err(std::io::Error::other)?;
-        const MAX_PAGE_BYTES: u64 = 64 * 1024 * 1024;
         let mut bytes = Vec::new();
-        entry.take(MAX_PAGE_BYTES + 1).read_to_end(&mut bytes)?;
+        const MAX_PAGE_BYTES: u64 = 64 * 1024 * 1024;
+        if let Some(archive) = &self.archive {
+            let mut zip =
+                zip::ZipArchive::new(fs::File::open(archive)?).map_err(std::io::Error::other)?;
+            let entry = zip.by_name(&name).map_err(std::io::Error::other)?;
+            entry.take(MAX_PAGE_BYTES + 1).read_to_end(&mut bytes)?;
+        } else {
+            bytes = fs::read(page)?;
+        }
         if bytes.len() as u64 > MAX_PAGE_BYTES {
             return Err(std::io::Error::other(text(
                 "Page trop volumineuse",
                 "Page exceeds the size limit",
             )));
+        }
+        if needs_transcode {
+            let (transcoded, _) = crate::media::transcode_page(&bytes).map_err(|error| {
+                std::io::Error::other(format!(
+                    "{}: {error}",
+                    text("Conversion de page impossible", "Could not convert page")
+                ))
+            })?;
+            bytes = transcoded;
         }
         let bytes: Arc<[u8]> = bytes.into();
         self.cache_page(index, bytes.clone());
@@ -462,13 +496,9 @@ fn trim_leading_zeros(digits: &[u8]) -> &[u8] {
 }
 
 fn is_image(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|extension| extension.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("jpg" | "jpeg" | "png" | "webp" | "gif" | "avif" | "jxl")
-    )
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(crate::media::is_image_extension)
 }
 
 #[cfg(test)]

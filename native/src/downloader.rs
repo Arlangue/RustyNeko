@@ -137,8 +137,26 @@ pub async fn download_pages(
                     options.provider_label
                 )
             })?;
+        // Kagane serves JPEG XL by default, a format almost no CBZ consumer can
+        // display. Convert those pages so the archive works everywhere; a
+        // conversion failure keeps the original bytes instead of losing a page.
+        let mut transcoded = None;
+        if crate::media::needs_transcode(extension) {
+            match crate::media::transcode_page(&bytes) {
+                Ok(page) => transcoded = Some(page),
+                Err(error) => eprintln!(
+                    "{} page {} kept as .{extension}: conversion failed ({error})",
+                    options.provider_label,
+                    index + 1
+                ),
+            }
+        }
+        let (payload, extension): (&[u8], &str) = match transcoded.as_ref() {
+            Some((encoded, transcoded_extension)) => (encoded.as_slice(), *transcoded_extension),
+            None => (bytes.as_ref(), extension),
+        };
         let path = target_dir.join(format!("{:03}.{extension}", index + 1));
-        fs::write(&path, &bytes)
+        fs::write(&path, payload)
             .await
             .with_context(|| format!("write {}", path.display()))?;
         on_progress(index + 1, total, &path);

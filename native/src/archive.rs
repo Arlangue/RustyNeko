@@ -924,7 +924,8 @@ pub fn create_pdf_from_dir(source_dir: &Path, output_file: &Path) -> Result<()> 
     let mut pages = Vec::with_capacity(files.len());
     for path in files {
         let raw = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-        let img = image::load_from_memory(&raw)
+        let img = crate::media::decode_image_bytes(&raw)
+            .map_err(anyhow::Error::msg)
             .with_context(|| format!("decode image {}", path.display()))?;
         let rgb = img.to_rgb8();
         let (width, height) = rgb.dimensions();
@@ -1123,13 +1124,9 @@ fn comic_info_xml(
 }
 
 pub(crate) fn is_image(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("jpg" | "jpeg" | "png" | "webp" | "gif" | "avif" | "jxl" | "bmp" | "tiff")
-    )
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(crate::media::is_image_extension)
 }
 
 #[cfg(test)]

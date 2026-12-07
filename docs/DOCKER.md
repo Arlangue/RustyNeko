@@ -45,14 +45,18 @@ cached data, and downloads.
 | `RUSTYNEKO_AUTO_DOWNLOAD` | `false` | Set to `true` to download new chapters found during checks |
 | `RUSTYNEKO_EXPORT_CBZ` | `true` | Package downloaded chapters as CBZ archives |
 | `RUSTYNEKO_REQUEST_DELAY_MS` | `1200` | Delay between requests, subject to connector minimums |
+| `RUSTYNEKO_AUTH_TOKEN` | unset | Shared secret required by the dashboard and API |
 
 The headless server uses the same `RUSTYNEKO_*` environment settings when run
 directly. Set `RUSTYNEKO_DATA_DIR` and `RUSTYNEKO_DOWNLOAD_DIR` to the desired
 directories in that mode. Checks report updates in the web dashboard and
 `GET /api/activity`.
 
-The HTTP API has no built-in authentication. Keep the published port local or
-use an authenticated reverse proxy with TLS for remote access.
+Without `RUSTYNEKO_AUTH_TOKEN` the HTTP API has no authentication. Keep the
+published port on loopback or use an authenticated reverse proxy with TLS for
+remote access. With a token, open `http://127.0.0.1:8765/?token=<token>` once:
+the server stores an `HttpOnly` cookie and strips the token from the URL.
+Scripts can send `Authorization: Bearer <token>` or `X-Auth-Token: <token>`.
 
 ## Agent control
 

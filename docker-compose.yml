@@ -21,6 +21,7 @@ services:
       RUSTYNEKO_AUTO_DOWNLOAD: ${RUSTYNEKO_AUTO_DOWNLOAD:-false}
       RUSTYNEKO_EXPORT_CBZ: ${RUSTYNEKO_EXPORT_CBZ:-true}
       RUSTYNEKO_REQUEST_DELAY_MS: ${RUSTYNEKO_REQUEST_DELAY_MS:-1200}
+      RUSTYNEKO_AUTH_TOKEN: ${RUSTYNEKO_AUTH_TOKEN:-}
     volumes:
       - ${CONFIG_DIR:-./config}:/config
       - ${DOWNLOADS_DIR:-./downloads}:/downloads

@@ -10,6 +10,7 @@ use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
     http::{header, StatusCode},
+    middleware,
     response::{Html, IntoResponse},
     routing::{delete, get, post},
     Json, Router,
@@ -56,6 +57,50 @@ struct AppState {
     check_progress: Arc<Mutex<CheckProgress>>,
 }
 
+/// Shared secret guarding the dashboard and JSON API.
+///
+/// Unset means "no authentication", which is only safe on loopback. A set token
+/// is accepted through `Authorization: Bearer`, `X-Auth-Token`, the
+/// `rustyneko_token` cookie, or a `?token=` query parameter that is exchanged
+/// for the cookie and then stripped from the URL.
+#[derive(Clone, Default)]
+struct ApiAuth {
+    token: Option<Arc<str>>,
+}
+
+const AUTH_COOKIE: &str = "rustyneko_token";
+const AUTH_HEADER: &str = "x-auth-token";
+
+impl ApiAuth {
+    fn new(token: Option<String>) -> Self {
+        let token = token
+            .map(|token| token.trim().to_owned())
+            .filter(|token| !token.is_empty())
+            .map(Arc::from);
+        Self { token }
+    }
+
+    fn required(&self) -> bool {
+        self.token.is_some()
+    }
+
+    /// Compare in constant time so a wrong token cannot be guessed byte by byte.
+    fn matches(&self, candidate: &str) -> bool {
+        let Some(expected) = self.token.as_deref() else {
+            return false;
+        };
+        let (expected, candidate) = (expected.as_bytes(), candidate.as_bytes());
+        if expected.len() != candidate.len() {
+            return false;
+        }
+        let mut difference = 0u8;
+        for (left, right) in expected.iter().zip(candidate.iter()) {
+            difference |= left ^ right;
+        }
+        difference == 0
+    }
+}
+
 /// Live counters for the check running right now, polled by the dashboard so
 /// the check button can show how many chapters have been inspected.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -82,6 +127,8 @@ pub struct HeadlessConfig {
     pub request_delay: Duration,
     pub mangadex_language: Option<String>,
     pub log_enabled: bool,
+    /// Optional shared secret required by the dashboard and JSON API.
+    pub auth_token: Option<String>,
 }
 
 impl HeadlessConfig {
@@ -105,12 +152,25 @@ impl HeadlessConfig {
             auto_download: env_bool("RUSTYNEKO_AUTO_DOWNLOAD", false),
             download_dir: std::env::var_os("RUSTYNEKO_DOWNLOAD_DIR")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("/downloads")),
+                .unwrap_or_else(default_download_dir),
             export_cbz: env_bool("RUSTYNEKO_EXPORT_CBZ", true),
             request_delay: Duration::from_millis(delay_ms),
             mangadex_language,
             log_enabled: env_bool("RUSTYNEKO_LOG_ENABLED", false),
+            auth_token: std::env::var("RUSTYNEKO_AUTH_TOKEN").ok(),
         }
+    }
+}
+
+/// Container path on Linux, and a writable per-user folder elsewhere so a
+/// Windows or macOS run does not try to use `C:\downloads`.
+fn default_download_dir() -> PathBuf {
+    if cfg!(target_os = "linux") {
+        PathBuf::from("/downloads")
+    } else {
+        dirs_next::download_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("RustyNeko")
     }
 }
 
@@ -227,32 +287,21 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
         activity: Arc::new(Mutex::new(Vec::new())),
         check_progress: Arc::new(Mutex::new(CheckProgress::default())),
     };
-    let app = Router::new()
-        .route("/", get(index))
-        .route("/api/health", get(health))
-        .route("/api/bookmarks", get(get_bookmarks))
-        .route("/api/covers/:provider/:id", get(get_cover))
-        .route("/api/bookmarks", post(add_bookmark))
-        .route("/api/bookmarks/import", post(import_hakuneko_bookmarks))
-        .route(
-            "/api/bookmarks/import-tachibk",
-            post(import_mihon_tachibk_bookmarks).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
-        )
-        .route("/api/mihon/extensions", get(list_mihon_extensions))
-        .route("/api/bookmarks/:id", delete(remove_bookmark))
-        .route(
-            "/api/bookmarks/:provider/:id",
-            delete(remove_bookmark_by_provider),
-        )
-        .route("/api/search", get(search_manga))
-        .route("/api/activity", get(get_activity))
-        .route("/api/check", post(check_bookmarks))
-        .route("/api/check/progress", get(check_progress))
-        .route("/api/library", get(list_library))
-        .route("/api/library/pages", get(library_cbz_pages))
-        .route("/api/library/page", get(library_cbz_page))
-        .layer(DefaultBodyLimit::max(10 * 1024 * 1024))
-        .with_state(state.clone());
+    let auth = ApiAuth::new(state.config.auth_token.clone());
+    if auth.required() && !address.ip().is_loopback() {
+        crate::logger::info(format!(
+            "RustyNeko API on {address} requires the configured token"
+        ));
+    }
+    if !auth.required() && !address.ip().is_loopback() {
+        let warning = format!(
+            "RustyNeko is listening on {address} without authentication. \
+             Set RUSTYNEKO_AUTH_TOKEN or keep the bind address on loopback."
+        );
+        eprintln!("warning: {warning}");
+        crate::logger::info(&warning);
+    }
+    let app = build_router(state.clone(), auth);
     let listener = TcpListener::bind(address)
         .await
         .with_context(|| format!("bind local web dashboard at {address}"))?;
@@ -282,6 +331,127 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
     Ok(())
 }
 
+fn build_router(state: AppState, auth: ApiAuth) -> Router {
+    Router::new()
+        .route("/", get(index))
+        .route("/api/health", get(health))
+        .route("/api/bookmarks", get(get_bookmarks))
+        .route("/api/covers/:provider/:id", get(get_cover))
+        .route("/api/bookmarks", post(add_bookmark))
+        .route("/api/bookmarks/import", post(import_hakuneko_bookmarks))
+        .route(
+            "/api/bookmarks/import-tachibk",
+            post(import_mihon_tachibk_bookmarks).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route("/api/mihon/extensions", get(list_mihon_extensions))
+        .route("/api/bookmarks/:id", delete(remove_bookmark))
+        .route(
+            "/api/bookmarks/:provider/:id",
+            delete(remove_bookmark_by_provider),
+        )
+        .route("/api/search", get(search_manga))
+        .route("/api/activity", get(get_activity))
+        .route("/api/check", post(check_bookmarks))
+        .route("/api/check/progress", get(check_progress))
+        .route("/api/library", get(list_library))
+        .route("/api/library/pages", get(library_cbz_pages))
+        .route("/api/library/page", get(library_cbz_page))
+        .layer(DefaultBodyLimit::max(10 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(auth, require_auth))
+        .with_state(state)
+}
+
+/// Reject unauthenticated requests when a token is configured.
+async fn require_auth(
+    State(auth): State<ApiAuth>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    if !auth.required() {
+        return next.run(request).await;
+    }
+    if bearer_matches(&auth, &request) || cookie_matches(&auth, &request) {
+        return next.run(request).await;
+    }
+    // A browser cannot send a header on navigation, so a `?token=` link trades
+    // the secret for a cookie and redirects to the same URL without it.
+    if let Some((candidate, location)) = query_token(&request) {
+        if auth.matches(&candidate) {
+            let cookie = format!(
+                "{AUTH_COOKIE}={candidate}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000"
+            );
+            return (
+                StatusCode::SEE_OTHER,
+                [(header::LOCATION, location), (header::SET_COOKIE, cookie)],
+            )
+                .into_response();
+        }
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Bearer")],
+        "authentication required",
+    )
+        .into_response()
+}
+
+fn bearer_matches(auth: &ApiAuth, request: &axum::extract::Request) -> bool {
+    let header_token = request
+        .headers()
+        .get(AUTH_HEADER)
+        .and_then(|value| value.to_str().ok());
+    if header_token.is_some_and(|token| auth.matches(token)) {
+        return true;
+    }
+    let Some(bearer) = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    bearer
+        .strip_prefix("Bearer ")
+        .or_else(|| bearer.strip_prefix("bearer "))
+        .is_some_and(|token| auth.matches(token.trim()))
+}
+
+fn cookie_matches(auth: &ApiAuth, request: &axum::extract::Request) -> bool {
+    let Some(cookies) = request
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    cookies.split(';').any(|pair| {
+        pair.trim()
+            .split_once('=')
+            .is_some_and(|(name, value)| name.trim() == AUTH_COOKIE && auth.matches(value.trim()))
+    })
+}
+
+/// Extract `?token=…` and the URL that results from removing it.
+fn query_token(request: &axum::extract::Request) -> Option<(String, String)> {
+    let query = request.uri().query()?;
+    let mut token = None;
+    let mut kept = Vec::new();
+    for pair in query.split('&') {
+        match pair.split_once('=') {
+            Some(("token", value)) if !value.is_empty() => token = Some(value.to_owned()),
+            _ if !pair.is_empty() => kept.push(pair),
+            _ => {}
+        }
+    }
+    let token = token?;
+    let mut location = request.uri().path().to_owned();
+    if !kept.is_empty() {
+        location.push('?');
+        location.push_str(&kept.join("&"));
+    }
+    Some((token, location))
+}
+
 async fn index() -> Html<&'static str> {
     Html(HTML)
 }
@@ -301,6 +471,11 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "cached_covers": cached_covers,
         "cover_cache_bytes": cover_bytes,
         "request_delay_ms": state.config.request_delay.as_millis(),
+        "auth_required": state
+            .config
+            .auth_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty()),
     }))
 }
 
@@ -2154,6 +2329,12 @@ fn read_cbz_page_bytes(
     let mut bytes = Vec::new();
     entry.take(MAX_PAGE_BYTES + 1).read_to_end(&mut bytes)?;
     anyhow::ensure!(bytes.len() as u64 <= MAX_PAGE_BYTES, "page too large");
+    // Browsers mostly cannot display JPEG XL, so library pages in that format
+    // are converted before they leave the server.
+    if crate::media::page_needs_transcode(std::path::Path::new(name)) {
+        let (transcoded, _) = crate::media::transcode_page(&bytes).map_err(anyhow::Error::msg)?;
+        return Ok(Some((crate::media::TRANSCODED_MIME, transcoded)));
+    }
     Ok(Some((image_mime_type(name), bytes)))
 }
 
@@ -2303,6 +2484,7 @@ mod library_reader_tests {
             request_delay: Duration::from_secs(2),
             mangadex_language: Some("en".to_owned()),
             log_enabled: false,
+            auth_token: None,
         };
         assert_eq!(
             provider_delay(&config, Provider::Kagane),
@@ -2428,5 +2610,165 @@ mod library_reader_tests {
 
         let pages = list_cbz_image_names(&series_dir.join("Chapter 1.cbz")).unwrap();
         assert_eq!(pages, vec!["1.jpg", "2.jpg", "10.jpg"]);
+    }
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    fn test_state(auth_token: Option<&str>) -> AppState {
+        AppState {
+            client: Client::new(),
+            cover_client: Client::new(),
+            bookmarks: Arc::new(Mutex::new(Vec::new())),
+            storage_path: PathBuf::from("bookmarks.json"),
+            config: HeadlessConfig {
+                poll_interval: Duration::ZERO,
+                auto_download: false,
+                download_dir: PathBuf::new(),
+                export_cbz: true,
+                request_delay: Duration::from_millis(900),
+                mangadex_language: Some("en".to_owned()),
+                log_enabled: false,
+                auth_token: auth_token.map(str::to_owned),
+            },
+            request_gate: Arc::new(Mutex::new(())),
+            activity: Arc::new(Mutex::new(Vec::new())),
+            check_progress: Arc::new(Mutex::new(CheckProgress::default())),
+        }
+    }
+
+    fn router(auth_token: Option<&str>) -> Router {
+        let state = test_state(auth_token);
+        let auth = ApiAuth::new(state.config.auth_token.clone());
+        build_router(state, auth)
+    }
+
+    async fn status(app: Router, request: Request<Body>) -> StatusCode {
+        app.oneshot(request).await.unwrap().status()
+    }
+
+    #[test]
+    fn token_comparison_is_exact_and_constant_time_shaped() {
+        let auth = ApiAuth::new(Some("  s3cret  ".to_owned()));
+        assert!(auth.required());
+        assert!(auth.matches("s3cret"));
+        assert!(!auth.matches("s3cres"));
+        assert!(!auth.matches("s3cret "));
+        assert!(!auth.matches(""));
+        assert!(!ApiAuth::new(None).required());
+        assert!(!ApiAuth::new(Some("   ".to_owned())).required());
+    }
+
+    #[tokio::test]
+    async fn requests_are_open_when_no_token_is_configured() {
+        let app = router(None);
+        let response = app
+            .oneshot(Request::get("/api/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn missing_or_wrong_token_is_rejected() {
+        assert_eq!(
+            status(
+                router(Some("s3cret")),
+                Request::get("/api/health").body(Body::empty()).unwrap()
+            )
+            .await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status(
+                router(Some("s3cret")),
+                Request::get("/api/health")
+                    .header(header::AUTHORIZATION, "Bearer nope")
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status(
+                router(Some("s3cret")),
+                Request::get("/").body(Body::empty()).unwrap()
+            )
+            .await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn accepted_tokens_unlock_the_api() {
+        for request in [
+            Request::get("/api/health")
+                .header(header::AUTHORIZATION, "Bearer s3cret")
+                .body(Body::empty())
+                .unwrap(),
+            Request::get("/api/health")
+                .header(AUTH_HEADER, "s3cret")
+                .body(Body::empty())
+                .unwrap(),
+            Request::get("/api/health")
+                .header(header::COOKIE, "other=1; rustyneko_token=s3cret")
+                .body(Body::empty())
+                .unwrap(),
+        ] {
+            assert_eq!(
+                status(router(Some("s3cret")), request).await,
+                StatusCode::OK
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn query_token_is_traded_for_a_cookie_and_stripped() {
+        let response = router(Some("s3cret"))
+            .oneshot(
+                Request::get("/api/library?token=s3cret&page=2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers().get(header::LOCATION).unwrap(),
+            "/api/library?page=2"
+        );
+        let cookie = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(cookie.starts_with("rustyneko_token=s3cret;"));
+        assert!(cookie.contains("HttpOnly"));
+    }
+
+    #[test]
+    fn query_token_helper_filters_only_the_token_pair() {
+        fn parse(uri: &str) -> Option<(String, String)> {
+            let request = Request::get(uri).body(Body::empty()).unwrap();
+            query_token(&request)
+        }
+        assert_eq!(
+            parse("/?token=abc"),
+            Some(("abc".to_owned(), "/".to_owned()))
+        );
+        assert_eq!(
+            parse("/x?token=abc&q=1"),
+            Some(("abc".to_owned(), "/x?q=1".to_owned()))
+        );
+        assert_eq!(parse("/x?q=1"), None);
+        assert_eq!(parse("/x"), None);
+        assert_eq!(parse("/x?token="), None);
     }
 }
