@@ -9025,6 +9025,8 @@ mod download_detection_tests {
         app.preferences_path = config_dir.path().join("preferences.json");
         app.download_directory = library_dir.path().display().to_string();
         *app.output_dir.lock().unwrap() = library_dir.path().to_path_buf();
+        app.needs_setup = false;
+        app.setup_completed = true;
         app.export_cbz = true;
         app.cbz.store(true, Ordering::Relaxed);
         app.request_delays = ConnectorDelays::default();
