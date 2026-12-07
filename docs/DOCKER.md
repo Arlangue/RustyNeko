@@ -44,7 +44,12 @@ cached data, and downloads.
 | `RUSTYNEKO_POLL_SECONDS` | `900` | Seconds between update checks. Use `0` for manual checks only |
 | `RUSTYNEKO_AUTO_DOWNLOAD` | `false` | Set to `true` to download new chapters found during checks |
 | `RUSTYNEKO_EXPORT_CBZ` | `true` | Package downloaded chapters as CBZ archives |
-| `RUSTYNEKO_REQUEST_DELAY_MS` | `1200` | Delay between requests, subject to connector minimums |
+| `RUSTYNEKO_REQUEST_DELAY_MS` | `1200` | Legacy base delay; per-connector variables take precedence |
+| `RUSTYNEKO_WEEBCENTRAL_DELAY_MS` | `2500` | WeebCentral pacing (same default as the desktop app) |
+| `RUSTYNEKO_MANGADEX_DELAY_MS` | `1600` | MangaDex pacing, 1,600 ms floor |
+| `RUSTYNEKO_MANGAPILL_DELAY_MS` | `1200` | MangaPill pacing, 900 ms floor |
+| `RUSTYNEKO_KAGANE_DELAY_MS` | `20000` | Kagane pacing, 20 s floor |
+| `RUSTYNEKO_MANGADOT_DELAY_MS` | `1200` | MangaDot pacing, 900 ms floor |
 | `RUSTYNEKO_AUTH_TOKEN` | unset | Shared secret required by the dashboard and API |
 
 The headless server uses the same `RUSTYNEKO_*` environment settings when run
@@ -57,6 +62,20 @@ published port on loopback or use an authenticated reverse proxy with TLS for
 remote access. With a token, open `http://127.0.0.1:8765/?token=<token>` once:
 the server stores an `HttpOnly` cookie and strips the token from the URL.
 Scripts can send `Authorization: Bearer <token>` or `X-Auth-Token: <token>`.
+
+## Download destinations
+
+The web dashboard lets you add existing folders under **Admin → Download
+destinations**. You can select one when following a manga or change it on a
+followed manga's card. The choice applies to future downloads. Existing
+chapters stay in their current folders.
+
+`RUSTYNEKO_DOWNLOAD_DIR` is the default destination. To make other mounted
+folders available, set `RUSTYNEKO_DESTINATION_ROOTS` to their paths inside the
+container, separated by colons on Linux. For example,
+`/kavita/mangas:/kavita/mangas-vf:/kavita/degen`. The container user needs write
+access to each folder used for downloads. The web settings also accept
+existing subfolders of these roots and of the default destination.
 
 ## Agent control
 

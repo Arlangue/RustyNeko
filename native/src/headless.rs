@@ -12,7 +12,7 @@ use axum::{
     http::{header, StatusCode},
     middleware,
     response::{Html, IntoResponse},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use image::{codecs::webp::WebPEncoder, ExtendedColorType, ImageEncoder, ImageReader};
@@ -22,7 +22,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -46,6 +46,8 @@ struct Bookmark {
     latest_date: String,
     #[serde(default)]
     cover_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    destination: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -54,6 +56,8 @@ struct AppState {
     cover_client: Client,
     bookmarks: Arc<Mutex<Vec<Bookmark>>>,
     storage_path: PathBuf,
+    destination_roots: Arc<Vec<PathBuf>>,
+    extra_destinations: Arc<Mutex<Vec<PathBuf>>>,
     config: HeadlessConfig,
     request_gate: Arc<Mutex<()>>,
     activity: Arc<Mutex<Vec<ActivityItem>>>,
@@ -177,6 +181,61 @@ async fn finish_download(state: &AppState, series: &str, chapter: &str) {
         .retain(|job| job.series != series || job.chapter != chapter);
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ConnectorDelays {
+    pub weebcentral_ms: u64,
+    pub mangadex_ms: u64,
+    pub mangapill_ms: u64,
+    pub kagane_ms: u64,
+    pub mangadot_ms: u64,
+}
+
+impl Default for ConnectorDelays {
+    fn default() -> Self {
+        // Same defaults as the desktop ConnectorDelays.
+        Self {
+            weebcentral_ms: 2_500,
+            mangadex_ms: 1_600,
+            mangapill_ms: 1_200,
+            kagane_ms: 20_000,
+            mangadot_ms: 1_200,
+        }
+    }
+}
+
+impl ConnectorDelays {
+    /// Per-connector overrides. `RUSTYNEKO_REQUEST_DELAY_MS` keeps its legacy
+    /// meaning (one base delay for every connector); the dedicated variables
+    /// take precedence.
+    fn from_env() -> Self {
+        let defaults = Self::default();
+        let legacy = env_u64_opt("RUSTYNEKO_REQUEST_DELAY_MS");
+        let base = |fallback: u64| legacy.unwrap_or(fallback);
+        Self {
+            weebcentral_ms: env_u64_opt("RUSTYNEKO_WEEBCENTRAL_DELAY_MS")
+                .unwrap_or_else(|| base(defaults.weebcentral_ms)),
+            mangadex_ms: env_u64_opt("RUSTYNEKO_MANGADEX_DELAY_MS")
+                .unwrap_or_else(|| base(defaults.mangadex_ms)),
+            mangapill_ms: env_u64_opt("RUSTYNEKO_MANGAPILL_DELAY_MS")
+                .unwrap_or_else(|| base(defaults.mangapill_ms)),
+            kagane_ms: env_u64_opt("RUSTYNEKO_KAGANE_DELAY_MS")
+                .unwrap_or_else(|| base(defaults.kagane_ms)),
+            mangadot_ms: env_u64_opt("RUSTYNEKO_MANGADOT_DELAY_MS")
+                .unwrap_or_else(|| base(defaults.mangadot_ms)),
+        }
+    }
+
+    fn for_provider(self, provider: Provider) -> u64 {
+        match provider {
+            Provider::WeebCentral => self.weebcentral_ms,
+            Provider::MangaDex => self.mangadex_ms.max(1_600),
+            Provider::MangaPill => self.mangapill_ms.max(900),
+            Provider::Kagane => self.kagane_ms.max(20_000),
+            Provider::MangaDot => self.mangadot_ms.max(900),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HeadlessConfig {
     /// Polling interval. Zero disables the background scheduler.
@@ -185,6 +244,8 @@ pub struct HeadlessConfig {
     pub download_dir: PathBuf,
     pub export_cbz: bool,
     pub request_delay: Duration,
+    /// Per-connector pacing; defaults mirror the desktop preferences.
+    pub connector_delays: ConnectorDelays,
     pub mangadex_language: Option<String>,
     pub log_enabled: bool,
     /// Optional shared secret required by the dashboard and JSON API.
@@ -215,6 +276,7 @@ impl HeadlessConfig {
                 .unwrap_or_else(default_download_dir),
             export_cbz: env_bool("RUSTYNEKO_EXPORT_CBZ", true),
             request_delay: Duration::from_millis(delay_ms),
+            connector_delays: ConnectorDelays::from_env(),
             mangadex_language,
             log_enabled: env_bool("RUSTYNEKO_LOG_ENABLED", false),
             auth_token: std::env::var("RUSTYNEKO_AUTH_TOKEN").ok(),
@@ -269,6 +331,18 @@ struct AddBookmark {
     provider: Provider,
     #[serde(default)]
     cover_url: Option<String>,
+    #[serde(default)]
+    destination: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+struct DestinationInput {
+    path: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct BookmarkDestination {
+    destination: Option<PathBuf>,
 }
 
 #[derive(Serialize)]
@@ -325,6 +399,14 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
     let address = address.unwrap_or(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8765));
     let storage_path = bookmarks_path();
     let bookmarks = read_bookmarks(&storage_path)?;
+    let extra_destinations = read_list(&storage_path.with_file_name("destinations.json"))?;
+    let destination_roots = std::env::var_os("RUSTYNEKO_DESTINATION_ROOTS")
+        .map(|value| {
+            std::env::split_paths(&value)
+                .filter(|path| path.is_absolute())
+                .collect()
+        })
+        .unwrap_or_default();
     let client = Client::builder()
         .user_agent("Mozilla/5.0 (compatible; RustyNeko/0.1)")
         .timeout(Duration::from_secs(30))
@@ -343,6 +425,8 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
         cover_client,
         bookmarks: Arc::new(Mutex::new(bookmarks)),
         storage_path,
+        destination_roots: Arc::new(destination_roots),
+        extra_destinations: Arc::new(Mutex::new(extra_destinations)),
         config,
         request_gate: Arc::new(Mutex::new(())),
         activity: Arc::new(Mutex::new(Vec::new())),
@@ -400,6 +484,14 @@ fn build_router(state: AppState, auth: ApiAuth) -> Router {
         .route("/api/bookmarks", get(get_bookmarks))
         .route("/api/covers/:provider/:id", get(get_cover))
         .route("/api/bookmarks", post(add_bookmark))
+        .route(
+            "/api/destinations",
+            get(get_destinations).post(add_destination),
+        )
+        .route(
+            "/api/bookmarks/:provider/:id/destination",
+            put(update_bookmark_destination),
+        )
         .route("/api/bookmarks/import", post(import_hakuneko_bookmarks))
         .route(
             "/api/bookmarks/import-tachibk",
@@ -534,6 +626,13 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "cached_covers": cached_covers,
         "cover_cache_bytes": cover_bytes,
         "request_delay_ms": state.config.request_delay.as_millis(),
+        "provider_delays_ms": {
+            "weebcentral": state.config.connector_delays.for_provider(Provider::WeebCentral),
+            "mangadex": state.config.connector_delays.for_provider(Provider::MangaDex),
+            "mangapill": state.config.connector_delays.for_provider(Provider::MangaPill),
+            "kagane": state.config.connector_delays.for_provider(Provider::Kagane),
+            "mangadot": state.config.connector_delays.for_provider(Provider::MangaDot),
+        },
         "auth_required": state
             .config
             .auth_token
@@ -999,6 +1098,105 @@ async fn search_manga(
     (StatusCode::OK, Json(results)).into_response()
 }
 
+fn resolve_destination(state: &AppState, path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let target = path.canonicalize().ok()?;
+    if !target.is_dir() {
+        return None;
+    }
+    state
+        .destination_roots
+        .iter()
+        .chain(std::iter::once(&state.config.download_dir))
+        .filter_map(|root| root.canonicalize().ok())
+        .any(|root| target.starts_with(root))
+        .then_some(target)
+}
+
+async fn get_destinations(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let extras = state.extra_destinations.lock().await;
+    let mut paths = Vec::new();
+    for path in state.destination_roots.iter().chain(extras.iter()) {
+        if *path != state.config.download_dir
+            && !paths.contains(&path)
+            && resolve_destination(&state, path).is_some()
+        {
+            paths.push(path);
+        }
+    }
+    Json(serde_json::json!({"default": state.config.download_dir, "paths": paths}))
+}
+
+fn destination_error(status: StatusCode, error: &str) -> axum::response::Response {
+    (status, Json(serde_json::json!({"error": error}))).into_response()
+}
+
+async fn add_destination(
+    State(state): State<AppState>,
+    Json(input): Json<DestinationInput>,
+) -> axum::response::Response {
+    if resolve_destination(&state, &input.path).is_none() {
+        return destination_error(
+            StatusCode::BAD_REQUEST,
+            "Choisissez un dossier existant dans les emplacements de téléchargement autorisés.",
+        );
+    }
+    let mut extras = state.extra_destinations.lock().await;
+    if input.path == state.config.download_dir
+        || state.destination_roots.contains(&input.path)
+        || extras.contains(&input.path)
+    {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    extras.push(input.path);
+    if let Err(error) = write_list(
+        &state.storage_path.with_file_name("destinations.json"),
+        &extras,
+    ) {
+        extras.pop();
+        return destination_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+    }
+    StatusCode::CREATED.into_response()
+}
+
+async fn is_selectable_destination(state: &AppState, path: Option<&Path>) -> bool {
+    let Some(path) = path else { return true };
+    resolve_destination(state, path).is_some()
+        && (path == state.config.download_dir
+            || state.destination_roots.iter().any(|root| root == path)
+            || state
+                .extra_destinations
+                .lock()
+                .await
+                .iter()
+                .any(|extra| extra == path))
+}
+
+async fn update_bookmark_destination(
+    State(state): State<AppState>,
+    AxumPath((provider, id)): AxumPath<(Provider, String)>,
+    Json(input): Json<BookmarkDestination>,
+) -> axum::response::Response {
+    if !is_selectable_destination(&state, input.destination.as_deref()).await {
+        return destination_error(StatusCode::BAD_REQUEST, "Destination indisponible.");
+    }
+    let mut bookmarks = state.bookmarks.lock().await;
+    let Some(index) = bookmarks.iter().position(|bookmark| {
+        bookmark.provider == provider
+            && provider_series_id(provider, &bookmark.url).is_ok_and(|value| value == id)
+    }) else {
+        return destination_error(StatusCode::NOT_FOUND, "Manga introuvable.");
+    };
+    let previous = std::mem::replace(&mut bookmarks[index].destination, input.destination);
+    if let Err(error) = write_bookmarks(&state.storage_path, &bookmarks) {
+        bookmarks[index].destination = previous;
+        return destination_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
 async fn add_bookmark(
     State(state): State<AppState>,
     Json(input): Json<AddBookmark>,
@@ -1028,6 +1226,9 @@ async fn add_bookmark(
     let cover_url = input
         .cover_url
         .filter(|raw| validated_cover_url(input.provider, raw).is_some());
+    if !is_selectable_destination(&state, input.destination.as_deref()).await {
+        return destination_error(StatusCode::BAD_REQUEST, "Destination indisponible.");
+    }
     let mut bookmarks = state.bookmarks.lock().await;
     if bookmarks.iter().any(|bookmark| {
         bookmark.provider == input.provider
@@ -1050,6 +1251,7 @@ async fn add_bookmark(
         latest_id: String::new(),
         latest_date: String::new(),
         cover_url,
+        destination: input.destination,
     };
     bookmarks.push(bookmark.clone());
     if let Err(error) = write_bookmarks(&state.storage_path, &bookmarks) {
@@ -1105,6 +1307,7 @@ async fn import_hakuneko_bookmarks(
             latest_id: String::new(),
             latest_date: String::new(),
             cover_url: None,
+            destination: None,
         });
         imported += 1;
     }
@@ -1209,6 +1412,7 @@ async fn import_mihon_tachibk_bookmarks(
             latest_id: String::new(),
             latest_date: String::new(),
             cover_url: item.cover_url,
+            destination: None,
         });
         imported += 1;
     }
@@ -1460,9 +1664,21 @@ async fn perform_check(state: &AppState, auto_download: Option<bool>) -> CheckRe
         new_chapters.reverse(); // oldest first, preserving reading order
         let mut completed = true;
         if auto_download {
+            let mut download_state = state.clone();
+            if let Some(path) = &bookmark.destination {
+                let Some(root) = resolve_destination(state, path) else {
+                    report.errors.push(format!(
+                        "{} : destination indisponible ({})",
+                        bookmark.title,
+                        path.display()
+                    ));
+                    continue;
+                };
+                download_state.config.download_dir = root;
+            }
             for chapter in &new_chapters {
                 if crate::archive::has_downloaded_chapter(
-                    &state.config.download_dir,
+                    &download_state.config.download_dir,
                     bookmark.provider.id(),
                     &series_id,
                     &bookmark.title,
@@ -1487,7 +1703,9 @@ async fn perform_check(state: &AppState, auto_download: Option<bool>) -> CheckRe
                     "Téléchargement en cours",
                 )
                 .await;
-                match download_chapter(state, chapter, bookmark.provider, &bookmark.title).await {
+                match download_chapter(&download_state, chapter, bookmark.provider, &bookmark.title)
+                    .await
+                {
                     Ok(()) => {
                         report.downloaded += 1;
                         set_activity(
@@ -2035,17 +2253,9 @@ async fn download_resolved_pages(
     Ok(())
 }
 
-/// Per-connector pacing. The floors mirror the desktop defaults
-/// (WeebCentral 2.5 s, MangaDex 1.6 s, MangaPill/MangaDot 1.2 s, Kagane 20 s);
-/// `RUSTYNEKO_REQUEST_DELAY_MS` can only make them slower.
+/// Per-connector pacing, mirroring the desktop defaults and safety floors.
 fn provider_delay(config: &HeadlessConfig, provider: Provider) -> Duration {
-    let floor = match provider {
-        Provider::WeebCentral => Duration::from_millis(2_500),
-        Provider::MangaDex => Duration::from_millis(1_600),
-        Provider::MangaPill | Provider::MangaDot => Duration::from_millis(1_200),
-        Provider::Kagane => Duration::from_secs(20),
-    };
-    config.request_delay.max(floor)
+    Duration::from_millis(config.connector_delays.for_provider(provider))
 }
 
 async fn download_mangadex_chapter(
@@ -2134,10 +2344,10 @@ async fn download_mangadex_chapter(
 }
 
 fn env_u64(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
+    env_u64_opt(name).unwrap_or(default)
+}
+fn env_u64_opt(name: &str) -> Option<u64> {
+    std::env::var(name).ok()?.trim().parse().ok()
 }
 fn env_bool(name: &str, default: bool) -> bool {
     std::env::var(name)
@@ -2156,7 +2366,11 @@ fn bookmarks_path() -> PathBuf {
         .join("bookmarks.json")
 }
 
-fn read_bookmarks(path: &PathBuf) -> Result<Vec<Bookmark>> {
+fn read_bookmarks(path: &Path) -> Result<Vec<Bookmark>> {
+    read_list(path)
+}
+
+fn read_list<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -2165,18 +2379,22 @@ fn read_bookmarks(path: &PathBuf) -> Result<Vec<Bookmark>> {
     serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
 }
 
-fn write_bookmarks(path: &PathBuf, bookmarks: &[Bookmark]) -> Result<()> {
+fn write_bookmarks(path: &Path, bookmarks: &[Bookmark]) -> Result<()> {
+    write_list(path, bookmarks)
+}
+
+fn write_list<T: Serialize>(path: &Path, items: &[T]) -> Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
     fs::create_dir_all(parent)?;
-    let bytes = serde_json::to_vec_pretty(bookmarks)?;
+    let bytes = serde_json::to_vec_pretty(items)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("create temporary bookmarks file in {}", parent.display()))?;
+        .with_context(|| format!("create temporary file in {}", parent.display()))?;
     temporary
         .write_all(&bytes)
-        .with_context(|| format!("write temporary bookmarks for {}", path.display()))?;
+        .with_context(|| format!("write temporary file for {}", path.display()))?;
     temporary.as_file().sync_all()?;
     temporary
         .persist(path)
@@ -2606,6 +2824,7 @@ mod library_reader_tests {
             download_dir: PathBuf::new(),
             export_cbz: true,
             request_delay: Duration::from_secs(2),
+            connector_delays: ConnectorDelays::default(),
             mangadex_language: Some("en".to_owned()),
             log_enabled: false,
             auth_token: None,
@@ -2616,7 +2835,7 @@ mod library_reader_tests {
         );
         assert_eq!(
             provider_delay(&config, Provider::MangaDot),
-            Duration::from_secs(2)
+            Duration::from_millis(1_200)
         );
     }
 
@@ -2628,6 +2847,7 @@ mod library_reader_tests {
             download_dir: PathBuf::new(),
             export_cbz: true,
             request_delay: Duration::ZERO,
+            connector_delays: ConnectorDelays::default(),
             mangadex_language: Some("en".to_owned()),
             log_enabled: false,
             auth_token: None,
@@ -2780,12 +3000,15 @@ mod auth_tests {
             cover_client: Client::new(),
             bookmarks: Arc::new(Mutex::new(Vec::new())),
             storage_path: PathBuf::from("bookmarks.json"),
+            destination_roots: Arc::new(Vec::new()),
+            extra_destinations: Arc::new(Mutex::new(Vec::new())),
             config: HeadlessConfig {
                 poll_interval: Duration::ZERO,
                 auto_download: false,
                 download_dir: PathBuf::new(),
                 export_cbz: true,
                 request_delay: Duration::from_millis(900),
+                connector_delays: ConnectorDelays::default(),
                 mangadex_language: Some("en".to_owned()),
                 log_enabled: false,
                 auth_token: auth_token.map(str::to_owned),
@@ -2805,6 +3028,91 @@ mod auth_tests {
 
     async fn status(app: Router, request: Request<Body>) -> StatusCode {
         app.oneshot(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn destinations_persist_and_can_be_changed_on_existing_bookmarks() {
+        let temporary = tempfile::tempdir().unwrap();
+        let default = temporary.path().join("downloads");
+        let extra = default.join("French");
+        let outside = temporary.path().join("outside");
+        fs::create_dir_all(&extra).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let mut state = test_state(None);
+        state.config.download_dir = default;
+        state.storage_path = temporary.path().join("bookmarks.json");
+        assert!(resolve_destination(&state, &outside).is_none());
+        let app = build_router(state.clone(), ApiAuth::default());
+        let send = |uri: &str, method: &str, json: serde_json::Value| {
+            Request::builder()
+                .uri(uri)
+                .method(method)
+                .header("content-type", "application/json")
+                .body(Body::from(json.to_string()))
+                .unwrap()
+        };
+        let id = "801513ba-a712-498c-8f57-cae55b38cc92";
+        let endpoint = format!("/api/bookmarks/mangadex/{id}/destination");
+        assert_eq!(
+            status(
+                app.clone(),
+                send(
+                    "/api/destinations",
+                    "POST",
+                    serde_json::json!({"path": outside})
+                )
+            )
+            .await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status(
+                app.clone(),
+                send(
+                    "/api/destinations",
+                    "POST",
+                    serde_json::json!({"path": extra})
+                )
+            )
+            .await,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            status(
+                app.clone(),
+                send(
+                    "/api/bookmarks",
+                    "POST",
+                    serde_json::json!({
+                        "title": "Berserk", "url": format!("https://mangadex.org/title/{id}"),
+                        "provider": "mangadex", "destination": extra
+                    })
+                )
+            )
+            .await,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            read_bookmarks(&state.storage_path).unwrap()[0]
+                .destination
+                .as_ref(),
+            Some(&extra)
+        );
+        assert_eq!(
+            read_list::<PathBuf>(&state.storage_path.with_file_name("destinations.json")).unwrap(),
+            vec![extra]
+        );
+        assert_eq!(
+            status(
+                app,
+                send(&endpoint, "PUT", serde_json::json!({"destination": null}))
+            )
+            .await,
+            StatusCode::NO_CONTENT
+        );
+        assert!(read_bookmarks(&state.storage_path).unwrap()[0]
+            .destination
+            .is_none());
     }
 
     #[tokio::test]
