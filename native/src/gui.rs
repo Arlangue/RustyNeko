@@ -9338,6 +9338,7 @@ mod download_detection_tests {
         let blocker = directory.path().join("not-a-directory");
         std::fs::write(&blocker, b"blocked").unwrap();
         let mut app = App::new();
+        app.bookmarks.clear();
         app.bookmarks_path = blocker.join("bookmarks.json");
         app.status.clear();
 
@@ -10007,6 +10008,7 @@ mod download_detection_tests {
         );
         let mut app = App::new();
         let directory = tempfile::tempdir().unwrap();
+        app.bookmarks_path = directory.path().join("bookmarks.json");
         app.notifications_path = directory.path().join("new-chapters.json");
         app.pending_notifications_path = directory.path().join("pending-chapters.json");
         app.chapter_history.clear();
@@ -10059,6 +10061,7 @@ mod download_detection_tests {
     fn downloaded_chapters_stay_in_history_but_leave_pending_notifications() {
         let mut app = App::new();
         let directory = tempfile::tempdir().unwrap();
+        app.bookmarks_path = directory.path().join("bookmarks.json");
         app.notifications_path = directory.path().join("new-chapters.json");
         app.pending_notifications_path = directory.path().join("pending-chapters.json");
         app.chapter_history.clear();
