@@ -896,7 +896,9 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
     let saved_settings: Option<RuntimeSettings> =
         read_json(&storage_path.with_file_name("settings.json"))?;
     let runtime_settings = match saved_settings {
-        Some(saved) => saved.normalized().unwrap_or_else(|_| RuntimeSettings::from_config(&config)),
+        Some(saved) => saved
+            .normalized()
+            .unwrap_or_else(|_| RuntimeSettings::from_config(&config)),
         None => RuntimeSettings::from_config(&config),
     };
     runtime_settings.apply_side_effects(&config.staging_dir);
@@ -2927,12 +2929,9 @@ async fn load_remote_chapters(
                 let settings = state.settings.lock().await;
                 settings.mangadex_language_opt().map(str::to_owned)
             };
-            let chapters = mangadex::list_chapters(
-                &state.client,
-                series_id,
-                mangadex_language.as_deref(),
-            )
-            .await?;
+            let chapters =
+                mangadex::list_chapters(&state.client, series_id, mangadex_language.as_deref())
+                    .await?;
             Ok(chapters
                 .into_iter()
                 .map(|chapter| {
@@ -5369,7 +5368,11 @@ mod auth_tests {
     async fn logo_asset_is_served_as_png() {
         let app = router(None);
         let response = app
-            .oneshot(Request::get("/assets/logo.png").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/assets/logo.png")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -5422,10 +5425,9 @@ mod auth_tests {
         assert_eq!(saved.mangadex_delay_ms, 1600);
         assert_eq!(saved.mangapill_delay_ms, 1100);
         assert_eq!(saved.mangadot_delay_ms, 1200);
-        let persisted: RuntimeSettings =
-            read_json(&directory.path().join("settings.json"))
-                .unwrap()
-                .unwrap();
+        let persisted: RuntimeSettings = read_json(&directory.path().join("settings.json"))
+            .unwrap()
+            .unwrap();
         assert_eq!(persisted, saved);
     }
 
@@ -5434,11 +5436,17 @@ mod auth_tests {
         let directory = tempfile::tempdir().unwrap();
         let mut state = test_state(None);
         state.storage_path = directory.path().join("bookmarks.json");
-        set_activity(&state, "One Piece", "Ch. 1", "downloaded", "Chapitre téléchargé").await;
-        let saved: Vec<ActivityItem> =
-            read_json(&directory.path().join("activity.json"))
-                .unwrap()
-                .unwrap();
+        set_activity(
+            &state,
+            "One Piece",
+            "Ch. 1",
+            "downloaded",
+            "Chapitre téléchargé",
+        )
+        .await;
+        let saved: Vec<ActivityItem> = read_json(&directory.path().join("activity.json"))
+            .unwrap()
+            .unwrap();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].series, "One Piece");
         assert_eq!(saved[0].chapter, "Ch. 1");
