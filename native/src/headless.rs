@@ -1441,6 +1441,7 @@ async fn update_scheduler(
 
 async fn get_bookmarks(State(state): State<AppState>) -> Json<Vec<Bookmark>> {
     let mut bookmarks = state.bookmarks.lock().await.clone();
+    sort_bookmarks(&mut bookmarks);
     for bookmark in &mut bookmarks {
         if bookmark.provider != Provider::MangaDex
             && bookmark
@@ -2080,7 +2081,7 @@ async fn add_bookmark(
         return json_error(StatusCode::BAD_REQUEST, "Destination indisponible.");
     }
     let write_guard = state.write_lock.lock().await;
-    let (bookmark, snapshot) = {
+    let (bookmark, previous, snapshot) = {
         let mut bookmarks = state.bookmarks.lock().await;
         if bookmarks.iter().any(|bookmark| {
             bookmark.provider == input.provider
@@ -2106,11 +2107,13 @@ async fn add_bookmark(
             cover_url,
             destination: input.destination,
         };
+        let previous = bookmarks.clone();
         bookmarks.push(bookmark.clone());
-        (bookmark, bookmarks.clone())
+        sort_bookmarks(&mut bookmarks);
+        (bookmark, previous, bookmarks.clone())
     };
     if let Err(error) = persist_bookmarks(&state, snapshot).await {
-        state.bookmarks.lock().await.pop();
+        *state.bookmarks.lock().await = previous;
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error":error.to_string()})),
@@ -2134,9 +2137,9 @@ async fn merge_bookmarks(
     entries: impl IntoIterator<Item = Bookmark>,
 ) -> Result<BookmarkMerge> {
     let write_guard = state.write_lock.lock().await;
-    let (previous_len, mut report, snapshot) = {
+    let (previous, mut report, snapshot) = {
         let mut bookmarks = state.bookmarks.lock().await;
-        let previous_len = bookmarks.len();
+        let previous = bookmarks.clone();
         let mut known = bookmarks
             .iter()
             .filter_map(|bookmark| {
@@ -2168,14 +2171,15 @@ async fn merge_bookmarks(
             report.total = bookmarks.len();
             return Ok(report);
         }
-        (previous_len, report, bookmarks.clone())
+        sort_bookmarks(&mut bookmarks);
+        (previous, report, bookmarks.clone())
     };
     if let Err(error) = persist_bookmarks(state, snapshot).await {
-        state.bookmarks.lock().await.truncate(previous_len);
+        *state.bookmarks.lock().await = previous;
         return Err(error);
     }
     drop(write_guard);
-    report.total = previous_len + report.imported;
+    report.total = previous.len() + report.imported;
     Ok(report)
 }
 
@@ -3534,7 +3538,17 @@ fn read_bookmarks(path: &Path) -> Result<Vec<Bookmark>> {
     for bookmark in &mut bookmarks {
         migrate_bookmark_markers(bookmark);
     }
+    sort_bookmarks(&mut bookmarks);
     Ok(bookmarks)
+}
+
+/// Case-insensitive natural title order, matching the desktop favorites list
+/// and the order users expect when a new series is added.
+fn sort_bookmarks(bookmarks: &mut [Bookmark]) {
+    bookmarks.sort_by(|left, right| {
+        natural_cmp(&left.title.to_lowercase(), &right.title.to_lowercase())
+            .then_with(|| natural_cmp(&left.title, &right.title))
+    });
 }
 
 /// Older bookmarks only stored the last chapter seen. Treat it as already
@@ -5066,6 +5080,31 @@ mod auth_tests {
         };
         assert_eq!(gap.len(), 1);
         assert_eq!(gap[0].id, "c4");
+    }
+
+    #[test]
+    fn bookmark_list_is_loaded_in_case_insensitive_title_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bookmarks.json");
+        fs::write(
+            &path,
+            serde_json::json!([
+                {"title": "Zom 100", "url": "https://weebcentral.com/series/01TEST/Zom-100", "provider": "weebcentral"},
+                {"title": "Berserk", "url": "https://weebcentral.com/series/01TEST/Berserk", "provider": "weebcentral"},
+                {"title": "after God", "url": "https://weebcentral.com/series/01TEST/After-God", "provider": "weebcentral"}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+
+        let saved = read_bookmarks(&path).unwrap();
+        assert_eq!(
+            saved
+                .iter()
+                .map(|bookmark| bookmark.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["after God", "Berserk", "Zom 100"]
+        );
     }
 
     #[test]

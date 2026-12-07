@@ -935,7 +935,7 @@ impl App {
         if !bookmarks.is_empty()
             && std::fs::read_to_string(&bookmarks_path).is_ok_and(|raw| !raw.contains('\n'))
         {
-            save_bookmarks(&bookmarks_path, &bookmarks);
+            let _ = save_bookmarks(&bookmarks_path, &bookmarks);
         }
         let mut chapter_history = load_notifications(&notifications_path());
         retain_followed_notifications(&mut chapter_history, &bookmarks);
@@ -1395,14 +1395,43 @@ impl App {
         };
     }
 
+    fn queue_missing_chapters(&mut self) -> usize {
+        let Some(series) = self.selected.clone() else {
+            return 0;
+        };
+        let mut missing: Vec<&Chapter> = self
+            .chapters
+            .iter()
+            .filter(|chapter| !chapter.downloaded)
+            .collect();
+        self.chapter_order.apply(&mut missing);
+        let queued = Self::queue_chapters(
+            &self.download_jobs,
+            &mut self.queue,
+            &series,
+            missing.into_iter(),
+        );
+        self.show_queued_status(queued);
+        queued
+    }
+
     fn queue_new_chapters<'a>(
         jobs: &Sender<Job>,
         queue: &mut Vec<DownloadEntry>,
         series: &Series,
         chapters: impl DoubleEndedIterator<Item = &'a Chapter>,
     ) -> usize {
+        Self::queue_chapters(jobs, queue, series, chapters.rev())
+    }
+
+    fn queue_chapters<'a>(
+        jobs: &Sender<Job>,
+        queue: &mut Vec<DownloadEntry>,
+        series: &Series,
+        chapters: impl Iterator<Item = &'a Chapter>,
+    ) -> usize {
         let mut queued_count = 0;
-        for chapter in chapters.rev() {
+        for chapter in chapters {
             let already_active = queue
                 .iter()
                 .any(|entry| entry.url == chapter.url && entry.state.active());
@@ -1522,8 +1551,7 @@ impl App {
                     .painter()
                     .layout_no_wrap(text_str, font.clone(), text_color);
                 let y = rect.center().y - galley.size().y * 0.5;
-                ui.painter()
-                    .galley(egui::pos2(x, y), galley, text_color);
+                ui.painter().galley(egui::pos2(x, y), galley, text_color);
             };
 
             let label_x = rect.left() + pad.x;
@@ -1669,7 +1697,7 @@ impl App {
             );
         }
         if bookmark_changed {
-            save_bookmarks(&self.bookmarks_path, &self.bookmarks);
+            let _ = save_bookmarks(&self.bookmarks_path, &self.bookmarks);
         }
         if notification_added {
             self.scan_found_new_count += 1;
@@ -2684,7 +2712,7 @@ impl App {
                                 bookmark.cover_url = Some(cover_path);
                             }
                         }
-                        save_bookmarks(&self.bookmarks_path, &self.bookmarks);
+                        let _ = save_bookmarks(&self.bookmarks_path, &self.bookmarks);
                     }
                     self.status = localized_format!(
                         "Covers mises à jour : {updated} téléchargée(s), {skipped} introuvable(s), {errors} erreur(s)",
@@ -2720,8 +2748,16 @@ impl App {
         let mut b = item.clone();
         b.latest = text("À vérifier", "Not yet checked").into();
         self.bookmarks.push(b);
-        save_bookmarks(&self.bookmarks_path, &self.bookmarks);
-        self.status = text("Série ajoutée aux favoris", "Series added to favorites").into();
+        sort_bookmarks(&mut self.bookmarks);
+        match save_bookmarks(&self.bookmarks_path, &self.bookmarks) {
+            Ok(()) => {
+                self.status = text("Série ajoutée aux favoris", "Series added to favorites").into();
+            }
+            Err(error) => {
+                self.bookmarks.retain(|entry| entry.url != item.url);
+                self.status = error;
+            }
+        }
     }
 
     fn import_hakuneko_bookmarks(&mut self) {
@@ -2786,7 +2822,11 @@ impl App {
             });
             imported += 1;
         }
-        save_bookmarks(&self.bookmarks_path, &self.bookmarks);
+        sort_bookmarks(&mut self.bookmarks);
+        if let Err(error) = save_bookmarks(&self.bookmarks_path, &self.bookmarks) {
+            self.status = error;
+            return;
+        }
         let unsupported_connectors = report
             .unsupported_connectors
             .into_iter()
@@ -3899,6 +3939,13 @@ fn collect_local_chapters_cached(
                                     .extension()
                                     .is_some_and(|ext| ext.eq_ignore_ascii_case("cbz"));
                             if !path.is_dir() && !is_archive {
+                                return None;
+                            }
+                            if path
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .is_some_and(|name| name.starts_with('.'))
+                            {
                                 return None;
                             }
                             let name = if is_archive {
@@ -6317,7 +6364,8 @@ impl eframe::App for App {
                                 self.results.clone()
                             } else {
                                 let needle = self.bookmark_filter.trim().to_lowercase();
-                                self.bookmarks
+                                let mut items = self
+                                    .bookmarks
                                     .iter()
                                     .filter(|series| {
                                         self.bookmark_source_filter
@@ -6326,7 +6374,9 @@ impl eframe::App for App {
                                                 || series.title.to_lowercase().contains(&needle))
                                     })
                                     .cloned()
-                                    .collect()
+                                    .collect::<Vec<_>>();
+                                sort_bookmarks(&mut items);
+                                items
                             };
                             if items.is_empty() {
                                 ui.add_space(22.0);
@@ -6415,9 +6465,17 @@ impl eframe::App for App {
                                     self.select_series(item.clone());
                                 }
                                 if action.remove {
+                                    let removed = item.clone();
                                     self.bookmarks.retain(|entry| entry.url != item.url);
-                                    save_bookmarks(&self.bookmarks_path, &self.bookmarks);
-                                    self.forget_series_notifications(&item.url);
+                                    if let Err(error) =
+                                        save_bookmarks(&self.bookmarks_path, &self.bookmarks)
+                                    {
+                                        self.bookmarks.push(removed);
+                                        sort_bookmarks(&mut self.bookmarks);
+                                        self.status = error;
+                                    } else {
+                                        self.forget_series_notifications(&item.url);
+                                    }
                                 }
                                 if action.change_folder {
                                     let initial_dir = self.effective_output_directory(&item.url);
@@ -6543,6 +6601,10 @@ impl eframe::App for App {
                         );
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                             if self.selected.is_some() {
+                                let dl_response = download_missing_button(ui, missing);
+                                if dl_response.clicked() {
+                                    self.queue_missing_chapters();
+                                }
                                 let order = self.chapter_order;
                                 let next = order.next();
                                 let label = localized_format!(
@@ -6957,6 +7019,47 @@ struct ChapterListContext<'a> {
     series_id: &'a str,
 }
 
+fn download_missing_button(ui: &mut egui::Ui, missing: usize) -> egui::Response {
+    let enabled = missing > 0;
+    let tooltip = if enabled {
+        localized_format!(
+            "Télécharger tous les chapitres non téléchargés ({missing})",
+            "Download all undownloaded chapters ({missing})"
+        )
+    } else {
+        text(
+            "Tous les chapitres sont déjà téléchargés",
+            "All chapters are already downloaded",
+        )
+        .to_string()
+    };
+    let response = ui
+        .add_enabled_ui(enabled, |ui| {
+            ui.add_sized([28.0, 24.0], egui::Button::new(""))
+        })
+        .inner
+        .on_hover_text(&tooltip)
+        .on_disabled_hover_text(&tooltip);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, &tooltip));
+    let center = response.rect.center();
+    let color = ui.style().interact(&response).fg_stroke.color;
+    let stroke = Stroke::new(1.5_f32, color);
+    let painter = ui.painter();
+    let top = center + Vec2::new(0.0, -5.5);
+    let tip = center + Vec2::new(0.0, 2.0);
+    painter.line_segment([top, tip], stroke);
+    painter.line_segment([center + Vec2::new(-3.5, -1.5), tip], stroke);
+    painter.line_segment([center + Vec2::new(3.5, -1.5), tip], stroke);
+    let tray_left_top = center + Vec2::new(-5.5, 2.5);
+    let tray_left_bottom = center + Vec2::new(-5.5, 5.5);
+    let tray_right_bottom = center + Vec2::new(5.5, 5.5);
+    let tray_right_top = center + Vec2::new(5.5, 2.5);
+    painter.line_segment([tray_left_top, tray_left_bottom], stroke);
+    painter.line_segment([tray_left_bottom, tray_right_bottom], stroke);
+    painter.line_segment([tray_right_bottom, tray_right_top], stroke);
+    response
+}
+
 fn open_directory_in_file_manager(path: &Path) {
     #[cfg(target_os = "windows")]
     let _ = std::process::Command::new("explorer").arg(path).spawn();
@@ -7306,6 +7409,22 @@ fn data_path() -> PathBuf {
     app_data_root().join("bookmarks.json")
 }
 
+fn staging_tempdir(
+    export_cbz: bool,
+    output_directory: &Path,
+) -> Result<Option<tempfile::TempDir>, String> {
+    if !export_cbz {
+        return Ok(None);
+    }
+    let staging_root = output_directory.join(".staging");
+    std::fs::create_dir_all(&staging_root).map_err(|error| error.to_string())?;
+    tempfile::Builder::new()
+        .prefix(".rustyneko-")
+        .tempdir_in(&staging_root)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
 fn begin_chapter_download(directory: &Path) -> Result<(), String> {
     std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
     let marker = directory.join(".in-progress");
@@ -7353,24 +7472,36 @@ fn is_page_file(path: &Path) -> bool {
     numbered && image
 }
 
+/// Keep favorite titles in the same case-insensitive alphabetical order as the
+/// rest of the library so a newly added series lands in its place instead of at
+/// the bottom of the list.
+fn sort_bookmarks(bookmarks: &mut [Series]) {
+    bookmarks.sort_by(|left, right| {
+        natural_cmp(&left.title.to_lowercase(), &right.title.to_lowercase())
+            .then_with(|| natural_cmp(&left.title, &right.title))
+    });
+}
+
 fn load_bookmarks(path: &Path) -> Vec<Series> {
-    std::fs::read(path)
+    let mut bookmarks = std::fs::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .and_then(|entries| decode_saved_series(entries, "/provider").ok())
         .map(|(bookmarks, _)| bookmarks)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    sort_bookmarks(&mut bookmarks);
+    bookmarks
 }
-fn save_bookmarks(path: &Path, items: &[Series]) {
-    if let Err(error) = write_pretty_json(path, items) {
-        eprintln!(
-            "{}",
-            localized_format!(
-                "Impossible d’enregistrer les favoris : {error}",
-                "Could not save bookmarks: {error}"
-            )
+fn save_bookmarks(path: &Path, items: &[Series]) -> Result<(), String> {
+    write_pretty_json(path, items).map_err(|error| {
+        let message = localized_format!(
+            "Impossible d’enregistrer les favoris : {error}",
+            "Could not save bookmarks: {error}"
         );
-    }
+        crate::logger::error(&message);
+        eprintln!("{message}");
+        message
+    })
 }
 
 fn normalized_bookmarks_path(raw: &str) -> Result<PathBuf, String> {
@@ -7437,6 +7568,7 @@ fn save_bookmarks_to_new_path(current: &[Series], path: &Path) -> Result<Vec<Ser
             merged.push(series.clone());
         }
     }
+    sort_bookmarks(&mut merged);
     write_pretty_json(path, &merged).map_err(|error| {
         localized_format!(
             "Impossible d’enregistrer les favoris au nouvel emplacement : {error}",
@@ -7485,10 +7617,7 @@ async fn download_image_pages(
         chapter_title,
         chapter_id,
     );
-    let staging = export_cbz
-        .then(tempfile::tempdir)
-        .transpose()
-        .map_err(|error| error.to_string())?;
+    let staging = staging_tempdir(export_cbz, output_directory)?;
     let directory = staging
         .as_ref()
         .map(|temporary| temporary.path().to_owned())
@@ -8446,10 +8575,7 @@ async fn run_job(
                             &chapter_title,
                             &chapter_id,
                         );
-                        let staging = export_cbz
-                            .then(tempfile::tempdir)
-                            .transpose()
-                            .map_err(|error| error.to_string())?;
+                        let staging = staging_tempdir(export_cbz, &output_directory)?;
                         let dir = staging
                             .as_ref()
                             .map(|directory| directory.path().to_owned())
@@ -8515,10 +8641,7 @@ async fn run_job(
                             &chapter_title,
                             &chapter_id,
                         );
-                        let staging = export_cbz
-                            .then(tempfile::tempdir)
-                            .transpose()
-                            .map_err(|error| error.to_string())?;
+                        let staging = staging_tempdir(export_cbz, &output_directory)?;
                         let dir = staging
                             .as_ref()
                             .map(|directory| directory.path().to_owned())
@@ -9158,6 +9281,78 @@ mod download_detection_tests {
         assert_eq!(std::fs::read(path).unwrap(), b"not json");
     }
 
+    fn bookmark_series(title: &str) -> Series {
+        Series {
+            title: title.into(),
+            url: format!("https://weebcentral.com/series/01{}/{}", title.len(), title),
+            latest: String::new(),
+            provider: Provider::WeebCentral,
+            cover_url: None,
+            latest_id: String::new(),
+        }
+    }
+
+    fn bookmark_titles(items: &[Series]) -> Vec<&str> {
+        items.iter().map(|item| item.title.as_str()).collect()
+    }
+
+    #[test]
+    fn favorites_are_loaded_and_kept_in_alphabetical_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bookmarks.json");
+        write_cache_json(
+            &path,
+            &[
+                bookmark_series("Zom 100"),
+                bookmark_series("Berserk"),
+                bookmark_series("after God"),
+            ],
+        )
+        .unwrap();
+
+        let loaded = load_bookmarks(&path);
+        assert_eq!(
+            bookmark_titles(&loaded),
+            vec!["after God", "Berserk", "Zom 100"]
+        );
+
+        let mut app = App::new();
+        app.bookmarks_path = path.clone();
+        app.bookmarks = loaded;
+        app.bookmark(&bookmark_series("Chainsaw Man"));
+
+        assert_eq!(
+            bookmark_titles(&app.bookmarks),
+            vec!["after God", "Berserk", "Chainsaw Man", "Zom 100"]
+        );
+        assert_eq!(
+            bookmark_titles(&load_bookmarks(&path)),
+            vec!["after God", "Berserk", "Chainsaw Man", "Zom 100"],
+            "the alphabetical order must be persisted to disk"
+        );
+    }
+
+    #[test]
+    fn failed_bookmark_save_rolls_back_and_reports_an_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let blocker = directory.path().join("not-a-directory");
+        std::fs::write(&blocker, b"blocked").unwrap();
+        let mut app = App::new();
+        app.bookmarks_path = blocker.join("bookmarks.json");
+        app.status.clear();
+
+        app.bookmark(&bookmark_series("Berserk"));
+
+        assert!(
+            app.bookmarks.is_empty(),
+            "a failed save must be rolled back"
+        );
+        assert!(
+            !app.status.is_empty(),
+            "the user must see that the favorites could not be saved"
+        );
+    }
+
     #[test]
     fn successful_discovery_cache_expires_after_24_hours() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
@@ -9544,7 +9739,10 @@ mod download_detection_tests {
         for delta in [Vec2::new(0.0, -60.0), Vec2::new(-60.0, 0.0)] {
             let normal = run_scroll(false, delta);
             let boosted = run_scroll(true, delta);
-            assert!(normal > 0.0, "expected normal carousel scroll to move for {delta:?}");
+            assert!(
+                normal > 0.0,
+                "expected normal carousel scroll to move for {delta:?}"
+            );
             assert!(
                 boosted >= normal * 1.75,
                 "expected boosted carousel scroll ({boosted}) to be faster than normal ({normal}) for {delta:?}"
@@ -10896,8 +11094,9 @@ mod download_detection_tests {
             let mut suffix_xs = Vec::new();
             let mut seen_dots = Vec::new();
 
-            for (step, (time, pending)) in
-                [(0.0, 25), (0.25, 24), (0.5, 15), (0.75, 1)].into_iter().enumerate()
+            for (step, (time, pending)) in [(0.0, 25), (0.25, 24), (0.5, 15), (0.75, 1)]
+                .into_iter()
+                .enumerate()
             {
                 app.scan_pending = pending;
                 let output = ctx.run(
@@ -10975,6 +11174,140 @@ mod download_detection_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn staging_tempdir_lives_under_output_directory_and_is_ignored_by_library_scan() {
+        let output = tempfile::tempdir().unwrap();
+        assert!(staging_tempdir(false, output.path()).unwrap().is_none());
+
+        let staging = staging_tempdir(true, output.path())
+            .unwrap()
+            .expect("CBZ mode must stage under output directory");
+        let staging_path = staging.path().to_path_buf();
+        assert_eq!(
+            staging_path.parent().unwrap(),
+            output.path().join(".staging")
+        );
+        assert!(staging_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".rustyneko-"));
+        std::fs::write(staging_path.join("001.png"), b"png").unwrap();
+        assert!(collect_local_chapters(output.path()).is_empty());
+
+        drop(staging);
+        assert!(!staging_path.exists());
+    }
+
+    #[test]
+    fn queue_missing_chapters_queues_only_undownloaded_in_displayed_order() {
+        let mut app = App::new();
+        app.selected = Some(Series {
+            title: "Demo Manga".into(),
+            url: "https://weebcentral.com/series/01J/demo".into(),
+            cover_url: None,
+            provider: Provider::WeebCentral,
+            latest: String::new(),
+            latest_id: String::new(),
+        });
+        app.chapters = vec![
+            Chapter {
+                title: "Chapter 10".into(),
+                url: "https://weebcentral.com/chapters/10".into(),
+                provider: Provider::WeebCentral,
+                downloaded: false,
+                publication_date: None,
+                scanlation_group_id: None,
+                scanlation_group_name: None,
+            },
+            Chapter {
+                title: "Chapter 3".into(),
+                url: "https://weebcentral.com/chapters/3".into(),
+                provider: Provider::WeebCentral,
+                downloaded: false,
+                publication_date: None,
+                scanlation_group_id: None,
+                scanlation_group_name: None,
+            },
+            Chapter {
+                title: "Chapter 2".into(),
+                url: "https://weebcentral.com/chapters/2".into(),
+                provider: Provider::WeebCentral,
+                downloaded: true,
+                publication_date: None,
+                scanlation_group_id: None,
+                scanlation_group_name: None,
+            },
+            Chapter {
+                title: "Chapter 1".into(),
+                url: "https://weebcentral.com/chapters/1".into(),
+                provider: Provider::WeebCentral,
+                downloaded: false,
+                publication_date: None,
+                scanlation_group_id: None,
+                scanlation_group_name: None,
+            },
+        ];
+
+        // Default Connector order: [Chapter 10, Chapter 3, Chapter 1].
+        let queued = app.queue_missing_chapters();
+        assert_eq!(queued, 3);
+        let queued_urls: Vec<_> = app.queue.iter().map(|entry| entry.url.as_str()).collect();
+        assert_eq!(
+            queued_urls,
+            vec![
+                "https://weebcentral.com/chapters/10",
+                "https://weebcentral.com/chapters/3",
+                "https://weebcentral.com/chapters/1",
+            ]
+        );
+
+        // Clicking again while those chapters are still queued/active must not re-queue them.
+        assert_eq!(app.queue_missing_chapters(), 0);
+
+        // ReverseConnector order: [Chapter 1, Chapter 3, Chapter 10].
+        app.queue.clear();
+        app.chapter_order = ChapterOrder::ReverseConnector;
+        assert_eq!(app.queue_missing_chapters(), 3);
+        let queued_urls: Vec<_> = app.queue.iter().map(|entry| entry.url.as_str()).collect();
+        assert_eq!(
+            queued_urls,
+            vec![
+                "https://weebcentral.com/chapters/1",
+                "https://weebcentral.com/chapters/3",
+                "https://weebcentral.com/chapters/10",
+            ]
+        );
+
+        // Alphabetical (natural) order: [Chapter 1, Chapter 3, Chapter 10].
+        app.queue.clear();
+        app.chapter_order = ChapterOrder::Alphabetical;
+        assert_eq!(app.queue_missing_chapters(), 3);
+        let queued_urls: Vec<_> = app.queue.iter().map(|entry| entry.url.as_str()).collect();
+        assert_eq!(
+            queued_urls,
+            vec![
+                "https://weebcentral.com/chapters/1",
+                "https://weebcentral.com/chapters/3",
+                "https://weebcentral.com/chapters/10",
+            ]
+        );
+
+        // ReverseAlphabetical (natural) order: [Chapter 10, Chapter 3, Chapter 1].
+        app.queue.clear();
+        app.chapter_order = ChapterOrder::ReverseAlphabetical;
+        assert_eq!(app.queue_missing_chapters(), 3);
+        let queued_urls: Vec<_> = app.queue.iter().map(|entry| entry.url.as_str()).collect();
+        assert_eq!(
+            queued_urls,
+            vec![
+                "https://weebcentral.com/chapters/10",
+                "https://weebcentral.com/chapters/3",
+                "https://weebcentral.com/chapters/1",
+            ]
+        );
     }
 }
 
