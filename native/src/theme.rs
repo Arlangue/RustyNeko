@@ -29,6 +29,20 @@ pub struct ThemeColors {
 }
 
 impl ThemeColors {
+    pub const fn rustyneko() -> Self {
+        Self {
+            background: 0x091124,
+            surface: 0x101C38,
+            surface_alt: 0x18284D,
+            border: 0x283E70,
+            text: 0xF7F2EC,
+            muted_text: 0x98A8CC,
+            accent: 0xF96E11,
+            accent_hover: 0xFFA24D,
+            success: 0x73D0A6,
+        }
+    }
+
     pub const fn midnight() -> Self {
         Self {
             background: 0x11151D,
@@ -314,7 +328,7 @@ impl ThemeColors {
 /// How strongly muted/secondary text is blended toward the panel background.
 /// Stored as the bits of an `f32` in `0.0..=1.0` (default: 0.6).
 static SMALL_TEXT_CONTRAST: AtomicU32 = AtomicU32::new(0.6_f32.to_bits());
-static SUCCESS_COLOR: AtomicU32 = AtomicU32::new(0x76D5AE);
+static SUCCESS_COLOR: AtomicU32 = AtomicU32::new(0x73D0A6);
 
 fn set_small_text_contrast(value: f32) {
     SMALL_TEXT_CONTRAST.store(value.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
@@ -340,6 +354,7 @@ pub fn weak_text(visuals: &Visuals) -> Color32 {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ThemeChoice {
     #[default]
+    RustyNeko,
     Midnight,
     Inkstone,
     Plum,
@@ -358,6 +373,7 @@ pub enum ThemeChoice {
 impl ThemeChoice {
     pub fn colors(&self, custom: &ThemeColors) -> ThemeColors {
         match self {
+            Self::RustyNeko => ThemeColors::rustyneko(),
             Self::Midnight => ThemeColors::midnight(),
             Self::Inkstone => ThemeColors::inkstone(),
             Self::Plum => ThemeColors::plum(),
@@ -374,7 +390,8 @@ impl ThemeChoice {
         }
     }
 
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
+        Self::RustyNeko,
         Self::Midnight,
         Self::Inkstone,
         Self::Plum,
@@ -392,6 +409,7 @@ impl ThemeChoice {
 
     pub fn label(&self) -> &'static str {
         match self {
+            Self::RustyNeko => "RustyNeko",
             Self::Midnight => "Midnight",
             Self::Inkstone => "Inkstone",
             Self::Plum => "Plum",
@@ -421,6 +439,12 @@ fn default_small_text_contrast() -> f32 {
     0.6
 }
 
+const CURRENT_DEFAULT_VERSION: u8 = 1;
+
+fn legacy_default_version() -> u8 {
+    0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeConfig {
@@ -434,16 +458,20 @@ pub struct ThemeConfig {
     /// 0.0 = very muted, 1.0 = same color as regular text.
     #[serde(default = "default_small_text_contrast")]
     pub small_text_contrast: f32,
+    /// Tracks whether the one-time switch from Midnight to RustyNeko default has been applied.
+    #[serde(default = "legacy_default_version")]
+    pub default_version: u8,
 }
 
 impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
-            choice: ThemeChoice::Midnight,
-            custom: ThemeColors::midnight(),
+            choice: ThemeChoice::RustyNeko,
+            custom: ThemeColors::rustyneko(),
             ui_scale: 1.0,
             small_text_size: default_small_text_size(),
             small_text_contrast: default_small_text_contrast(),
+            default_version: CURRENT_DEFAULT_VERSION,
         }
     }
 }
@@ -486,10 +514,25 @@ impl ThemeConfig {
     }
 
     pub fn load() -> Self {
-        fs::read(config_path())
+        Self::load_from(&config_path())
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let Some(mut config) = fs::read(path)
             .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
+        else {
+            return Self::default();
+        };
+        if config.default_version < CURRENT_DEFAULT_VERSION {
+            config.default_version = CURRENT_DEFAULT_VERSION;
+            if config.choice == ThemeChoice::Midnight {
+                config.choice = ThemeChoice::RustyNeko;
+                config.custom = ThemeColors::rustyneko();
+            }
+            let _ = config.save_to(path);
+        }
+        config
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -574,7 +617,7 @@ pub fn parse_theme_json(bytes: &[u8]) -> Result<ThemeColors, String> {
             "Invalid theme JSON: {error}"
         )
     })?;
-    let defaults = ThemeColors::midnight();
+    let defaults = ThemeColors::rustyneko();
 
     if let Some(items) = value.as_array() {
         if items.is_empty() || items.len() > 9 {
@@ -682,7 +725,7 @@ mod tests {
         assert_eq!(parsed.background, 0x101214);
         assert_eq!(parsed.accent, 0x38BDF8);
         assert_eq!(parsed.success, 65280);
-        assert_eq!(parsed.surface, ThemeColors::midnight().surface);
+        assert_eq!(parsed.surface, ThemeColors::rustyneko().surface);
 
         let wrapped = br##"{
             "choice": "Custom",
@@ -719,6 +762,39 @@ mod tests {
         let parsed_partial = parse_theme_json(partial).unwrap();
         assert_eq!(parsed_partial.background, 0x101214);
         assert_eq!(parsed_partial.surface, 0x1B2230);
-        assert_eq!(parsed_partial.accent, ThemeColors::midnight().accent);
+        assert_eq!(parsed_partial.accent, ThemeColors::rustyneko().accent);
+    }
+
+    #[test]
+    fn rustyneko_is_the_default_theme() {
+        let config = ThemeConfig::default();
+        assert_eq!(config.choice, ThemeChoice::RustyNeko);
+        assert_eq!(config.colors(), ThemeColors::rustyneko());
+        assert_eq!(ThemeChoice::ALL[0], ThemeChoice::RustyNeko);
+    }
+
+    #[test]
+    fn load_from_migrates_legacy_midnight_default_once_and_preserves_explicit_choices() {
+        let directory = tempfile::tempdir().unwrap();
+        let legacy_midnight = directory.path().join("legacy-midnight.json");
+        fs::write(&legacy_midnight, br#"{"choice":"Midnight","ui_scale":1.1}"#).unwrap();
+        let migrated = ThemeConfig::load_from(&legacy_midnight);
+        assert_eq!(migrated.choice, ThemeChoice::RustyNeko);
+        assert_eq!(migrated.default_version, CURRENT_DEFAULT_VERSION);
+        assert!((migrated.ui_scale - 1.1).abs() < f32::EPSILON);
+
+        // Once migrated, explicitly choosing Midnight again is preserved.
+        let mut explicit_midnight = migrated;
+        explicit_midnight.choice = ThemeChoice::Midnight;
+        explicit_midnight.save_to(&legacy_midnight).unwrap();
+        let reloaded = ThemeConfig::load_from(&legacy_midnight);
+        assert_eq!(reloaded.choice, ThemeChoice::Midnight);
+
+        // Legacy files with a non-default preset keep that preset.
+        let legacy_sakura = directory.path().join("legacy-sakura.json");
+        fs::write(&legacy_sakura, br#"{"choice":"Sakura"}"#).unwrap();
+        let kept = ThemeConfig::load_from(&legacy_sakura);
+        assert_eq!(kept.choice, ThemeChoice::Sakura);
+        assert_eq!(kept.default_version, CURRENT_DEFAULT_VERSION);
     }
 }

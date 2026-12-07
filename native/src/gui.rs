@@ -582,15 +582,8 @@ fn app_version_label() -> &'static str {
 }
 
 fn style(ctx: &egui::Context) {
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = Color32::from_rgb(15, 18, 27);
-    v.window_fill = Color32::from_rgb(22, 26, 37);
-    v.extreme_bg_color = Color32::from_rgb(10, 12, 19);
-    v.widgets.noninteractive.bg_fill = Color32::from_rgb(23, 28, 40);
-    v.widgets.inactive.bg_fill = Color32::from_rgb(31, 37, 52);
-    v.widgets.hovered.bg_fill = Color32::from_rgb(45, 54, 75);
-    v.widgets.active.bg_fill = Color32::from_rgb(84, 76, 222);
-    v.selection.bg_fill = Color32::from_rgb(103, 91, 246);
+    let mut v = ThemeColors::rustyneko().to_egui();
+    v.widgets.active.bg_stroke = Stroke::NONE;
     ctx.set_visuals(v);
     let mut s = (*ctx.style()).clone();
     s.spacing.item_spacing = Vec2::new(9.0, 7.0);
@@ -5159,11 +5152,7 @@ impl eframe::App for App {
                                         let export = ThemeConfig {
                                             choice: ThemeChoice::Custom,
                                             custom: self.theme_config.colors(),
-                                            ui_scale: self.theme_config.ui_scale,
-                                            small_text_size: self.theme_config.small_text_size,
-                                            small_text_contrast: self
-                                                .theme_config
-                                                .small_text_contrast,
+                                            ..self.theme_config.clone()
                                         };
                                         match export.save_to(&path) {
                                             Ok(()) => {
@@ -5416,7 +5405,7 @@ impl eframe::App for App {
                                             });
 
                                         if ui.button(text("Réinitialiser la palette", "Reset palette")).clicked() {
-                                            self.theme_config.custom = ThemeColors::midnight();
+                                            self.theme_config.custom = ThemeColors::rustyneko();
                                             self.theme_config.apply(ctx);
                                             self.theme_json_input = self.theme_config.colors().to_tagged_json();
                                             self.theme_save_deadline = None;
