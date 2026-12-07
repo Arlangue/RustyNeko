@@ -3,7 +3,7 @@
 use crate::provider::Provider;
 use anyhow::{ensure, Context, Result};
 use reqwest::Url;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
 const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
@@ -24,22 +24,59 @@ pub struct ImportReport {
     pub duplicates: usize,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct LegacyBookmark {
     title: LegacyTitle,
     key: LegacyKey,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct LegacyTitle {
     connector: String,
     manga: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct LegacyKey {
     connector: String,
     manga: String,
+}
+
+#[allow(dead_code)]
+pub fn export_hakuneko_bookmarks(bookmarks: &[ImportedBookmark]) -> Result<Vec<u8>> {
+    let rows: Vec<LegacyBookmark> = bookmarks
+        .iter()
+        .map(|entry| {
+            let connector_id = match entry.provider {
+                Provider::WeebCentral => "weebcentral",
+                Provider::MangaDex => "mangadex",
+                Provider::MangaPill => "mangapill",
+                Provider::Kagane => "kagane",
+                Provider::MangaDot => "mangadot",
+            };
+            let manga_key = Url::parse(&entry.url)
+                .ok()
+                .and_then(|url| {
+                    if entry.provider == Provider::MangaDex {
+                        entry.provider.series_id_from_url(&url)
+                    } else {
+                        Some(url.path().to_owned())
+                    }
+                })
+                .unwrap_or_else(|| entry.url.clone());
+            LegacyBookmark {
+                title: LegacyTitle {
+                    connector: entry.provider.label().to_owned(),
+                    manga: entry.title.clone(),
+                },
+                key: LegacyKey {
+                    connector: connector_id.to_owned(),
+                    manga: manga_key,
+                },
+            }
+        })
+        .collect();
+    serde_json::to_vec_pretty(&rows).context("serialize HakuNeko bookmarks")
 }
 
 pub fn parse_hakuneko_bookmarks(bytes: &[u8]) -> Result<ImportReport> {
@@ -201,5 +238,26 @@ mod tests {
         let report = parse_hakuneko_bookmarks(input).unwrap();
         assert!(report.bookmarks.is_empty());
         assert_eq!(report.unsupported, 2);
+    }
+
+    #[test]
+    fn exports_and_reimports_hakuneko_bookmarks_roundtrip() {
+        let items = vec![
+            ImportedBookmark {
+                title: "GALAXIAS".into(),
+                provider: Provider::WeebCentral,
+                url: "https://weebcentral.com/series/01J76XYHG2EQ1BDMECZRFSKAY6/GALAXIAS".into(),
+            },
+            ImportedBookmark {
+                title: "Made in Abyss".into(),
+                provider: Provider::MangaDex,
+                url: "https://mangadex.org/title/123e4567-e89b-12d3-a456-426614174000".into(),
+            },
+        ];
+        let exported = export_hakuneko_bookmarks(&items).unwrap();
+        let report = parse_hakuneko_bookmarks(&exported).unwrap();
+        assert_eq!(report.bookmarks.len(), 2);
+        assert_eq!(report.bookmarks[0].title, "GALAXIAS");
+        assert_eq!(report.bookmarks[1].provider, Provider::MangaDex);
     }
 }

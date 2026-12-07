@@ -112,6 +112,34 @@ impl ThemeColors {
         }
     }
 
+    pub const fn daylight() -> Self {
+        Self {
+            background: 0xF5F6FA,
+            surface: 0xFFFFFF,
+            surface_alt: 0xE8ECF4,
+            border: 0xCBD3E1,
+            text: 0x1A202C,
+            muted_text: 0x5A6578,
+            accent: 0x5B4CE6,
+            accent_hover: 0x4536CC,
+            success: 0x1D8F5A,
+        }
+    }
+
+    pub const fn paper() -> Self {
+        Self {
+            background: 0xF4EFE6,
+            surface: 0xFCF9F2,
+            surface_alt: 0xEAE2D3,
+            border: 0xD2C7B4,
+            text: 0x2B241B,
+            muted_text: 0x6E6254,
+            accent: 0xB85C38,
+            accent_hover: 0x9B4625,
+            success: 0x2E7D5B,
+        }
+    }
+
     pub(crate) fn color(value: u32) -> Color32 {
         Color32::from_rgb(
             ((value >> 16) & 0xFF) as u8,
@@ -131,11 +159,25 @@ impl ThemeColors {
         let hover_fill = surface_alt.lerp_to_gamma(accent, 0.16);
         let selected_fill = surface_alt.lerp_to_gamma(accent, 0.28);
 
-        let mut visuals = Visuals::dark();
+        let is_light = {
+            let r = f32::from(background.r());
+            let g = f32::from(background.g());
+            let b = f32::from(background.b());
+            (0.299 * r + 0.587 * g + 0.114 * b) > 128.0
+        };
+        let mut visuals = if is_light {
+            Visuals::light()
+        } else {
+            Visuals::dark()
+        };
         visuals.panel_fill = background;
         visuals.window_fill = surface;
         visuals.window_stroke = Stroke::new(1.0_f32, border);
-        visuals.extreme_bg_color = background.lerp_to_gamma(Color32::BLACK, 0.32);
+        visuals.extreme_bg_color = if is_light {
+            background.lerp_to_gamma(Color32::WHITE, 0.32)
+        } else {
+            background.lerp_to_gamma(Color32::BLACK, 0.32)
+        };
         visuals.faint_bg_color = surface;
         visuals.widgets.noninteractive.bg_fill = surface;
         visuals.widgets.noninteractive.weak_bg_fill = surface;
@@ -173,17 +215,21 @@ pub enum ThemeChoice {
     Canopy,
     DeepSea,
     Ember,
+    Daylight,
+    Paper,
     Custom,
 }
 
 impl ThemeChoice {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Midnight,
         Self::Inkstone,
         Self::Plum,
         Self::Canopy,
         Self::DeepSea,
         Self::Ember,
+        Self::Daylight,
+        Self::Paper,
         Self::Custom,
     ];
 
@@ -195,9 +241,15 @@ impl ThemeChoice {
             Self::Canopy => text("Canopée", "Canopy"),
             Self::DeepSea => text("Océan", "Deep Sea"),
             Self::Ember => text("Braise", "Ember"),
+            Self::Daylight => text("Clair", "Daylight"),
+            Self::Paper => text("Papier", "Paper"),
             Self::Custom => text("Personnalisé", "Custom"),
         }
     }
+}
+
+fn default_ui_scale() -> f32 {
+    1.0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -205,6 +257,8 @@ impl ThemeChoice {
 pub struct ThemeConfig {
     pub choice: ThemeChoice,
     pub custom: ThemeColors,
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
 }
 
 impl Default for ThemeConfig {
@@ -212,6 +266,7 @@ impl Default for ThemeConfig {
         Self {
             choice: ThemeChoice::Midnight,
             custom: ThemeColors::midnight(),
+            ui_scale: 1.0,
         }
     }
 }
@@ -225,12 +280,15 @@ impl ThemeConfig {
             ThemeChoice::Canopy => ThemeColors::canopy(),
             ThemeChoice::DeepSea => ThemeColors::deep_sea(),
             ThemeChoice::Ember => ThemeColors::ember(),
+            ThemeChoice::Daylight => ThemeColors::daylight(),
+            ThemeChoice::Paper => ThemeColors::paper(),
             ThemeChoice::Custom => self.custom.clone(),
         }
     }
 
     pub fn apply(&self, ctx: &egui::Context) {
         ctx.set_visuals(self.colors().to_egui());
+        ctx.set_zoom_factor(self.ui_scale.clamp(0.8, 1.5));
     }
 
     pub fn load() -> Self {
@@ -260,7 +318,17 @@ impl ThemeConfig {
     }
 }
 
+pub fn portable_userdata_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("userdata")))
+        .filter(|dir| dir.is_dir())
+}
+
 pub fn config_path() -> PathBuf {
+    if let Some(userdata) = portable_userdata_dir() {
+        return userdata.join(CONFIG_FILE);
+    }
     dirs_next::config_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("RustyNeko")

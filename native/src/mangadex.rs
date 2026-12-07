@@ -441,7 +441,7 @@ fn safe_filename(filename: &str) -> bool {
         })
 }
 
-fn retry_after_delay(headers: &header::HeaderMap) -> Duration {
+pub(crate) fn retry_after_delay(headers: &header::HeaderMap) -> Duration {
     let Some(value) = headers
         .get(header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())

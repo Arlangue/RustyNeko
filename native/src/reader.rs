@@ -20,8 +20,25 @@ pub enum FitMode {
     Contain,
     /// Use the available width and preserve the page aspect ratio.
     Width,
+    /// Fit the page height inside the reader viewport.
+    Height,
     /// Display the image at its native pixel size.
     Original,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReadingMode {
+    #[default]
+    SinglePage,
+    DoublePage,
+    Webtoon,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReadingDirection {
+    #[default]
+    LeftToRight,
+    RightToLeft,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -30,9 +47,27 @@ pub struct ReaderState {
     pub pages: Vec<PathBuf>,
     pub current_page: usize,
     pub fit_mode: FitMode,
+    #[serde(default)]
+    pub reading_mode: ReadingMode,
+    #[serde(default)]
+    pub direction: ReadingDirection,
+    #[serde(default = "default_zoom")]
+    pub zoom: f32,
+    #[serde(default)]
+    pub double_page_cover_offset: bool,
+    #[serde(default = "default_webtoon_gap")]
+    pub webtoon_gap_px: f32,
     archive: Option<PathBuf>,
     #[serde(skip)]
-    cached_page: Option<(usize, Arc<[u8]>)>,
+    cached_pages: HashMap<usize, Arc<[u8]>>,
+}
+
+fn default_zoom() -> f32 {
+    1.0
+}
+
+fn default_webtoon_gap() -> f32 {
+    8.0
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,8 +101,13 @@ impl ReaderState {
             pages,
             current_page: 0,
             fit_mode: FitMode::Contain,
+            reading_mode: ReadingMode::SinglePage,
+            direction: ReadingDirection::LeftToRight,
+            zoom: 1.0,
+            double_page_cover_offset: false,
+            webtoon_gap_px: 8.0,
             archive,
-            cached_page: None,
+            cached_pages: HashMap::new(),
         })
     }
 
@@ -79,32 +119,42 @@ impl ReaderState {
         self.pages.is_empty()
     }
 
+    #[allow(dead_code)]
     pub fn current_image(&self) -> Option<&Path> {
         self.pages.get(self.current_page).map(PathBuf::as_path)
     }
 
-    /// File URI suitable for `egui::Image::from_uri`, when egui's file loader
-    /// is enabled by the application.
-    pub fn current_image_uri(&self) -> Option<String> {
-        self.current_image()
+    pub fn image_uri_at(&self, index: usize) -> Option<String> {
+        self.pages
+            .get(index)
             .and_then(|path| Url::from_file_path(path).ok())
             .map(|url| url.to_string())
     }
 
+    /// File URI suitable for `egui::Image::from_uri`, when egui's file loader
+    /// is enabled by the application.
+    #[allow(dead_code)]
+    pub fn current_image_uri(&self) -> Option<String> {
+        self.image_uri_at(self.current_page)
+    }
+
+    #[allow(dead_code)]
     pub fn archive_page(&mut self) -> std::io::Result<Option<(String, Arc<[u8]>)>> {
+        self.archive_page_at(self.current_page)
+    }
+
+    pub fn archive_page_at(
+        &mut self,
+        index: usize,
+    ) -> std::io::Result<Option<(String, Arc<[u8]>)>> {
         let Some(archive) = &self.archive else {
             return Ok(None);
         };
-        let page = self
-            .pages
-            .get(self.current_page)
-            .ok_or(std::io::ErrorKind::NotFound)?;
+        let page = self.pages.get(index).ok_or(std::io::ErrorKind::NotFound)?;
         let name = page.to_string_lossy();
         let uri = format!("bytes://{}/{}", archive.display(), name);
-        if let Some((index, bytes)) = &self.cached_page {
-            if *index == self.current_page {
-                return Ok(Some((uri, bytes.clone())));
-            }
+        if let Some(bytes) = self.cached_pages.get(&index) {
+            return Ok(Some((uri, bytes.clone())));
         }
         let mut zip =
             zip::ZipArchive::new(fs::File::open(archive)?).map_err(std::io::Error::other)?;
@@ -119,8 +169,93 @@ impl ReaderState {
             )));
         }
         let bytes: Arc<[u8]> = bytes.into();
-        self.cached_page = Some((self.current_page, bytes.clone()));
+        if self.cached_pages.len() >= 16 {
+            self.cached_pages.clear();
+        }
+        self.cached_pages.insert(index, bytes.clone());
         Ok(Some((uri, bytes)))
+    }
+
+    /// Returns the ordered page indices currently visible in SinglePage or DoublePage mode.
+    pub fn visible_page_indices(&self) -> Vec<usize> {
+        if self.pages.is_empty() {
+            return Vec::new();
+        }
+        let cur = self.current_page.min(self.pages.len() - 1);
+        match self.reading_mode {
+            ReadingMode::SinglePage => vec![cur],
+            ReadingMode::DoublePage => {
+                if self.double_page_cover_offset && cur == 0 {
+                    return vec![0];
+                }
+                let start = if self.double_page_cover_offset {
+                    if cur % 2 == 1 {
+                        cur
+                    } else {
+                        cur.saturating_sub(1)
+                    }
+                } else {
+                    cur - (cur % 2)
+                };
+                let mut indices = vec![start];
+                if start + 1 < self.pages.len() {
+                    indices.push(start + 1);
+                }
+                if self.direction == ReadingDirection::RightToLeft {
+                    indices.reverse();
+                }
+                indices
+            }
+            ReadingMode::Webtoon => (0..self.pages.len()).collect(),
+        }
+    }
+
+    pub fn step_forward(&mut self) -> bool {
+        if self.pages.is_empty() {
+            return false;
+        }
+        match self.reading_mode {
+            ReadingMode::DoublePage => {
+                let step = if self.double_page_cover_offset && self.current_page == 0 {
+                    1
+                } else {
+                    if self.current_page + 2 >= self.pages.len() {
+                        return false;
+                    }
+                    2
+                };
+                let target = (self.current_page + step).min(self.pages.len() - 1);
+                if target != self.current_page {
+                    self.current_page = target;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => self.next_page(),
+        }
+    }
+
+    pub fn step_backward(&mut self) -> bool {
+        if self.current_page == 0 || self.pages.is_empty() {
+            return false;
+        }
+        match self.reading_mode {
+            ReadingMode::DoublePage => {
+                let target = if self.double_page_cover_offset && self.current_page <= 1 {
+                    0
+                } else {
+                    self.current_page.saturating_sub(2)
+                };
+                if target != self.current_page {
+                    self.current_page = target;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => self.previous_page(),
+        }
     }
 
     pub fn next_page(&mut self) -> bool {
@@ -179,7 +314,6 @@ impl ProgressStore {
         self.chapters.get(chapter_id).copied()
     }
 
-    #[cfg(test)]
     pub fn is_read(&self, chapter_id: &str) -> bool {
         self.read_overrides
             .get(chapter_id)
@@ -192,7 +326,6 @@ impl ProgressStore {
             })
     }
 
-    #[cfg(test)]
     pub fn set_read(&mut self, chapter_id: impl Into<String>, read: bool) {
         self.read_overrides.insert(chapter_id.into(), read);
     }
@@ -404,5 +537,35 @@ mod tests {
                 "page_20.png",
             ]
         );
+    }
+
+    #[test]
+    fn double_page_mode_handles_rtl_and_cover_offset() {
+        let mut reader = ReaderState {
+            chapter_id: "test/1".into(),
+            pages: (1..=5).map(|i| PathBuf::from(format!("{i}.jpg"))).collect(),
+            current_page: 0,
+            fit_mode: FitMode::Contain,
+            reading_mode: ReadingMode::DoublePage,
+            direction: ReadingDirection::RightToLeft,
+            zoom: 1.0,
+            double_page_cover_offset: true,
+            webtoon_gap_px: 8.0,
+            archive: None,
+            cached_pages: HashMap::new(),
+        };
+        assert_eq!(reader.visible_page_indices(), vec![0]);
+        assert!(reader.step_forward());
+        assert_eq!(reader.current_page, 1);
+        assert_eq!(reader.visible_page_indices(), vec![2, 1]);
+        assert!(reader.step_forward());
+        assert_eq!(reader.current_page, 3);
+        assert_eq!(reader.visible_page_indices(), vec![4, 3]);
+        assert!(!reader.step_forward());
+        assert!(reader.step_backward());
+        assert_eq!(reader.current_page, 1);
+        assert!(reader.step_backward());
+        assert_eq!(reader.current_page, 0);
+        assert!(!reader.step_backward());
     }
 }

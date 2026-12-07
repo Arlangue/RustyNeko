@@ -4,6 +4,7 @@
 //! `001.png` and `002.webp` remain in the intended reading order.
 
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
     io::{Read, Write},
@@ -615,6 +616,171 @@ pub struct ComicMetadata<'a> {
     pub language: Option<&'a str>,
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OutputFormat {
+    Folder,
+    #[default]
+    Cbz,
+    Pdf,
+}
+
+#[allow(dead_code)]
+pub fn format_chapter_relative_path(
+    template: &str,
+    series: &str,
+    chapter: &str,
+    provider: &str,
+    group: Option<&str>,
+) -> PathBuf {
+    let raw = if template.trim().is_empty() {
+        "{series}/{chapter}"
+    } else {
+        template.trim()
+    };
+    let group_val = group.filter(|g| !g.trim().is_empty()).unwrap_or("Unknown");
+    let mut out = PathBuf::new();
+    for segment in raw.split(['/', '\\']) {
+        let trimmed = segment.trim();
+        if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+            continue;
+        }
+        let replaced = trimmed
+            .replace("{series}", series)
+            .replace("{chapter}", chapter)
+            .replace("{provider}", provider)
+            .replace("{group}", group_val);
+        out.push(safe_path_component(&replaced, "item"));
+    }
+    if out.as_os_str().is_empty() {
+        out.push(safe_path_component(series, "series"));
+        out.push(safe_path_component(chapter, "chapter"));
+    }
+    out
+}
+
+/// Create a PDF 1.4 from the image files in `source_dir`, encoding each page
+/// as a JPEG XObject (`/DCTDecode`).
+#[allow(dead_code)]
+pub fn create_pdf_from_dir(source_dir: &Path, output_file: &Path) -> Result<()> {
+    let mut files = fs::read_dir(source_dir)
+        .with_context(|| format!("read chapter image directory {}", source_dir.display()))?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.is_file() && is_image(path))
+        .collect::<Vec<_>>();
+    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    anyhow::ensure!(!files.is_empty(), "no image files to put in PDF");
+
+    if let Some(parent) = output_file.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+
+    struct PdfPage {
+        width: u32,
+        height: u32,
+        jpeg: Vec<u8>,
+    }
+    let mut pages = Vec::with_capacity(files.len());
+    for path in files {
+        let raw = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        let img = image::load_from_memory(&raw)
+            .with_context(|| format!("decode image {}", path.display()))?;
+        let rgb = img.to_rgb8();
+        let (width, height) = rgb.dimensions();
+        let mut jpeg = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90);
+        encoder
+            .encode(rgb.as_raw(), width, height, image::ExtendedColorType::Rgb8)
+            .with_context(|| format!("encode JPEG for {}", path.display()))?;
+        pages.push(PdfPage {
+            width,
+            height,
+            jpeg,
+        });
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+    let mut offsets: Vec<usize> = Vec::new();
+    let page_count = pages.len();
+    offsets.push(out.len());
+    out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+    offsets.push(out.len());
+    let kids: Vec<String> = (0..page_count)
+        .map(|i| format!("{} 0 R", 3 + i * 3))
+        .collect();
+    out.extend_from_slice(
+        format!(
+            "2 0 obj\n<< /Type /Pages /Kids [{}] /Count {} >>\nendobj\n",
+            kids.join(" "),
+            page_count
+        )
+        .as_bytes(),
+    );
+
+    for (i, page) in pages.iter().enumerate() {
+        let page_id = 3 + i * 3;
+        let content_id = 4 + i * 3;
+        let image_id = 5 + i * 3;
+
+        offsets.push(out.len());
+        out.extend_from_slice(
+            format!(
+                "{page_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /XObject << /Im0 {image_id} 0 R >> >> /Contents {content_id} 0 R >>\nendobj\n",
+                page.width, page.height
+            )
+            .as_bytes(),
+        );
+
+        let stream = format!("q {} 0 0 {} 0 0 cm /Im0 Do Q", page.width, page.height);
+        offsets.push(out.len());
+        out.extend_from_slice(
+            format!(
+                "{content_id} 0 obj\n<< /Length {} >>\nstream\n{}\nendstream\nendobj\n",
+                stream.len(),
+                stream
+            )
+            .as_bytes(),
+        );
+
+        offsets.push(out.len());
+        out.extend_from_slice(
+            format!(
+                "{image_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+                page.width,
+                page.height,
+                page.jpeg.len()
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&page.jpeg);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+    }
+
+    let xref_offset = out.len();
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes(),
+    );
+    for offset in &offsets {
+        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+            offsets.len() + 1,
+            xref_offset
+        )
+        .as_bytes(),
+    );
+
+    let mut file = File::create(output_file)
+        .with_context(|| format!("create PDF {}", output_file.display()))?;
+    file.write_all(&out)
+        .with_context(|| format!("write PDF {}", output_file.display()))?;
+    Ok(())
+}
+
 /// Create a CBZ from the image files in `source_dir`.
 ///
 /// Only common image formats are included. Names (including their original
@@ -923,5 +1089,31 @@ mod tests {
             "Chapter 57.5",
             "c57-5",
         ));
+    }
+
+    #[test]
+    fn creates_valid_pdf_from_images_and_formats_templates() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = image::RgbImage::from_pixel(4, 4, image::Rgb([255, 0, 0]));
+        img.save(dir.path().join("001.png")).unwrap();
+        let pdf_path = dir.path().join("chapter.pdf");
+        create_pdf_from_dir(dir.path(), &pdf_path).unwrap();
+        let bytes = std::fs::read(&pdf_path).unwrap();
+        assert!(bytes.starts_with(b"%PDF-1.4"));
+        assert!(bytes.ends_with(b"%%EOF\n"));
+
+        let rel = format_chapter_relative_path(
+            "{provider}/{series}/{chapter} [{group}]",
+            "GALAXIAS",
+            "Chapter 1",
+            "MangaDex",
+            Some("Alpha"),
+        );
+        assert_eq!(
+            rel,
+            PathBuf::from("MangaDex")
+                .join("GALAXIAS")
+                .join("Chapter 1 [Alpha]")
+        );
     }
 }
