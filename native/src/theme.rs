@@ -469,6 +469,12 @@ impl ThemeConfig {
         ctx.set_visuals(colors.to_egui());
         let small_size = self.small_text_size.clamp(8.0, 16.0);
         ctx.style_mut(|style| {
+            // egui keeps a separate Style for light and dark themes. Apply the
+            // layout metrics shared by both, otherwise switching palettes
+            // changes spacing/alignment (and loses the small-text size).
+            style.spacing.item_spacing = egui::vec2(9.0, 7.0);
+            style.spacing.scroll = egui::style::ScrollStyle::solid();
+            style.visuals.widgets.active.bg_stroke = Stroke::NONE;
             style.text_styles.insert(
                 egui::TextStyle::Small,
                 egui::FontId::proportional(small_size),

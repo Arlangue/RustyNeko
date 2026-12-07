@@ -3199,6 +3199,9 @@ impl App {
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 ui.horizontal_centered(|ui| {
+                                    // Pages must touch: no gap (which reads as a
+                                    // separator line) between the two pages.
+                                    ui.spacing_mut().item_spacing.x = 0.0;
                                     for img in images {
                                         ui.add(img.fit_to_exact_size(Vec2::new(cell_w, cell_h)));
                                     }
