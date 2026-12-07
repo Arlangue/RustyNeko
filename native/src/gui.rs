@@ -27,7 +27,7 @@ const BASE: &str = "https://weebcentral.com";
 const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const DISCOVERY_CARD_LIMIT: usize = 20;
 const SETTINGS_SCROLL_MULTIPLIER: f32 = 3.0;
-const CAROUSEL_CLIP_MARGIN: f32 = 0.5;
+const CAROUSEL_CLIP_MARGIN: f32 = 0.0;
 const SEARCH_PROVIDERS: [Provider; 4] = [
     Provider::WeebCentral,
     Provider::MangaDex,
@@ -9337,7 +9337,7 @@ mod download_detection_tests {
         assert!(!carousel_clips.is_empty());
         for clip in carousel_clips {
             assert!(
-                (clip.max.x - (header_box.max.x + CAROUSEL_CLIP_MARGIN)).abs() < 0.01,
+                (clip.max.x - header_box.max.x).abs() < 0.01,
                 "carousel clip right {} should align with header box right {}",
                 clip.max.x,
                 header_box.max.x
