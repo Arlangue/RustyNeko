@@ -4755,10 +4755,17 @@ impl eframe::App for App {
                                                             ThemeColors::color(palette.muted_text),
                                                         );
                                                         ui.add_space(5.0);
+                                                        // Use the preview palette's
+                                                        // text color, not the active
+                                                        // theme's (which would be
+                                                        // invisible on light cards).
                                                         ui.add(
                                                             egui::Label::new(
                                                                 RichText::new(choice.label())
-                                                                    .strong(),
+                                                                    .strong()
+                                                                    .color(ThemeColors::color(
+                                                                        palette.text,
+                                                                    )),
                                                             )
                                                             .truncate(),
                                                         );
