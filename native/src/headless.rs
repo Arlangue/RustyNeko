@@ -3525,10 +3525,7 @@ fn bookmarks_path() -> PathBuf {
     if let Some(path) = std::env::var_os("RUSTYNEKO_DATA_DIR") {
         return PathBuf::from(path).join("bookmarks.json");
     }
-    dirs_next::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("RustyNeko")
-        .join("bookmarks.json")
+    crate::storage::data_root().join("bookmarks.json")
 }
 
 fn read_bookmarks(path: &Path) -> Result<Vec<Bookmark>> {

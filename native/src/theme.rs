@@ -531,28 +531,8 @@ pub fn write_config_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
-#[cfg_attr(test, allow(dead_code))]
-pub fn portable_userdata_dir() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("userdata")))
-        .filter(|dir| dir.is_dir())
-}
-
 fn config_root() -> PathBuf {
-    #[cfg(test)]
-    {
-        crate::test_support::data_root()
-    }
-    #[cfg(not(test))]
-    {
-        if let Some(userdata) = portable_userdata_dir() {
-            return userdata;
-        }
-        dirs_next::config_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("RustyNeko")
-    }
+    crate::storage::config_root()
 }
 
 pub fn config_path() -> PathBuf {

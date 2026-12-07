@@ -33,6 +33,7 @@ mod provider;
 use provider::Provider;
 #[cfg(feature = "gui")]
 mod reader;
+mod storage;
 #[cfg(test)]
 mod test_support;
 #[cfg(feature = "gui")]

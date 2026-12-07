@@ -139,11 +139,11 @@ pub async fn download_pages(
         if crate::media::needs_transcode(extension) {
             match crate::media::transcode_page(&bytes) {
                 Ok(page) => transcoded = Some(page),
-                Err(error) => eprintln!(
+                Err(error) => crate::logger::write_stderr(format!(
                     "{} page {} kept as .{extension}: conversion failed ({error})",
                     options.provider_label,
                     index + 1
-                ),
+                )),
             }
         }
         let (payload, extension): (&[u8], &str) = match transcoded.as_ref() {

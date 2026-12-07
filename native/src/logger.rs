@@ -21,25 +21,18 @@ fn log_lock() -> &'static Mutex<()> {
     LOG_LOCK.get_or_init(|| Mutex::new(()))
 }
 
-/// Returns `$RUSTYNEKO_DATA_DIR/rustyneko.log` in containers, otherwise
-/// `%LOCALAPPDATA%\RustyNeko\rustyneko.log` on Windows (or the platform's local
-/// data directory equivalent).
+/// Returns `$RUSTYNEKO_DATA_DIR/rustyneko.log` in containers, otherwise the
+/// writable application data folder (usually
+/// `%LOCALAPPDATA%\RustyNeko\rustyneko.log` on Windows, or a `userdata`
+/// fallback when the profile is read-only).
 pub fn log_file_path() -> PathBuf {
     LOG_PATH
         .get_or_init(|| {
-            #[cfg(test)]
-            let path = crate::test_support::data_root().join("rustyneko.log");
             #[cfg(not(test))]
-            let path = std::env::var_os("RUSTYNEKO_DATA_DIR")
-                .map(PathBuf::from)
-                .map(|directory| directory.join("rustyneko.log"))
-                .unwrap_or_else(|| {
-                    dirs_next::data_local_dir()
-                        .unwrap_or_else(std::env::temp_dir)
-                        .join("RustyNeko")
-                        .join("rustyneko.log")
-                });
-            path
+            if let Some(directory) = std::env::var_os("RUSTYNEKO_DATA_DIR") {
+                return PathBuf::from(directory).join("rustyneko.log");
+            }
+            crate::storage::data_root().join("rustyneko.log")
         })
         .clone()
 }
@@ -89,6 +82,13 @@ pub fn info(message: impl AsRef<str>) {
 
 pub fn error(message: impl AsRef<str>) {
     write_record("ERROR", message.as_ref());
+}
+
+/// Writes a line to stderr without panicking if the handle is detached or denied
+/// (for example in Windows GUI subsystem builds or restricted environments).
+pub fn write_stderr(message: impl AsRef<str>) {
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(stderr, "{}", message.as_ref());
 }
 
 fn write_record(level: &str, message: &str) {

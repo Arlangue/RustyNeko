@@ -925,11 +925,7 @@ impl App {
                 }
             });
         }
-        let bookmarks_path = if preferences.bookmarks_file.trim().is_empty() {
-            data_path()
-        } else {
-            PathBuf::from(&preferences.bookmarks_file)
-        };
+        let bookmarks_path = crate::storage::resolve_bookmarks_path(&preferences.bookmarks_file);
         let bookmarks_file = bookmarks_path.display().to_string();
         let bookmarks = load_bookmarks(&bookmarks_path);
         if !bookmarks.is_empty()
@@ -1661,8 +1657,7 @@ impl App {
                         "Impossible d’enregistrer les nouveautés : {error}",
                         "Could not save new chapters: {error}"
                     );
-                    eprintln!("{msg}");
-                    crate::logger::error(&msg);
+                    log_error_message(&msg);
                 }
             }
             if history_changed {
@@ -1673,8 +1668,7 @@ impl App {
                         "Impossible d’enregistrer l’historique des chapitres : {error}",
                         "Could not save chapter history: {error}"
                     );
-                    eprintln!("{msg}");
-                    crate::logger::error(&msg);
+                    log_error_message(&msg);
                 }
             }
             if (bookmark.latest_id.is_empty() || missing.is_empty())
@@ -1716,8 +1710,7 @@ impl App {
                 "Impossible d’enregistrer les nouveautés : {error}",
                 "Could not save new chapters: {error}"
             );
-            eprintln!("{msg}");
-            crate::logger::error(&msg);
+            log_error_message(&msg);
         }
         if self.new_chapters.is_empty() {
             self.set_notifications_unread(false);
@@ -1734,8 +1727,7 @@ impl App {
                 "Impossible d’enregistrer l’historique des chapitres : {error}",
                 "Could not save chapter history: {error}"
             );
-            eprintln!("{msg}");
-            crate::logger::error(&msg);
+            log_error_message(&msg);
         }
     }
 
@@ -1749,8 +1741,7 @@ impl App {
                 "Impossible d’enregistrer l’état de la cloche : {error}",
                 "Could not save notification state: {error}"
             );
-            eprintln!("{msg}");
-            crate::logger::error(&msg);
+            log_error_message(&msg);
         }
     }
 
@@ -1790,8 +1781,7 @@ impl App {
                 "Impossible d’enregistrer la date du dernier contrôle : {error}",
                 "Could not save the last check date: {error}"
             );
-            eprintln!("{msg}");
-            crate::logger::error(&msg);
+            log_error_message(&msg);
         }
         self.status = if self.new_chapters.is_empty() {
             text(
@@ -2595,13 +2585,10 @@ impl App {
                     } else if error.contains("429") || error.contains("Rate limit") {
                         self.status = error.clone();
                     }
-                    eprintln!(
-                        "{}",
-                        localized_format!(
-                            "Contrôle des favoris : {error}",
-                            "Could not check favorites: {error}"
-                        )
-                    );
+                    crate::logger::write_stderr(localized_format!(
+                        "Contrôle des favoris : {error}",
+                        "Could not check favorites: {error}"
+                    ));
                 }
                 Message::DownloadStarted(url) => {
                     if let Some(entry) = self.queue.iter_mut().find(|entry| entry.url == url) {
@@ -4895,7 +4882,7 @@ impl eframe::App for App {
                             ui.label(text("La file est vide.", "The queue is empty."));
                         }
                         egui::ScrollArea::vertical().show(ui, |ui| {
-                            for entry in self.queue.iter().rev() {
+                            for entry in &self.queue {
                                 ui.group(|ui| {
                                     ui.set_min_width(ui.available_width());
                                     ui.horizontal(|ui| {
@@ -7390,19 +7377,7 @@ fn default_download_directory() -> PathBuf {
 /// it is constructed, so a test that runs without redirecting every path could
 /// wipe a user's favorites.
 fn app_data_root() -> PathBuf {
-    #[cfg(test)]
-    {
-        crate::test_support::data_root()
-    }
-    #[cfg(not(test))]
-    {
-        if let Some(userdata) = crate::theme::portable_userdata_dir() {
-            return userdata;
-        }
-        dirs_next::data_local_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("RustyNeko")
-    }
+    crate::storage::data_root()
 }
 
 fn data_path() -> PathBuf {
@@ -7492,14 +7467,18 @@ fn load_bookmarks(path: &Path) -> Vec<Series> {
     sort_bookmarks(&mut bookmarks);
     bookmarks
 }
+fn log_error_message(message: &str) {
+    crate::logger::error(message);
+    crate::logger::write_stderr(message);
+}
+
 fn save_bookmarks(path: &Path, items: &[Series]) -> Result<(), String> {
     write_pretty_json(path, items).map_err(|error| {
         let message = localized_format!(
             "Impossible d’enregistrer les favoris : {error}",
             "Could not save bookmarks: {error}"
         );
-        crate::logger::error(&message);
-        eprintln!("{message}");
+        log_error_message(&message);
         message
     })
 }
@@ -7692,20 +7671,7 @@ fn resolve_download_directory(preferences: &Preferences) -> PathBuf {
 }
 
 fn preferences_path() -> PathBuf {
-    #[cfg(test)]
-    {
-        crate::test_support::data_root().join("preferences.json")
-    }
-    #[cfg(not(test))]
-    {
-        if let Some(userdata) = crate::theme::portable_userdata_dir() {
-            return userdata.join("preferences.json");
-        }
-        dirs_next::config_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("RustyNeko")
-            .join("preferences.json")
-    }
+    crate::storage::config_root().join("preferences.json")
 }
 
 fn needs_first_run_setup(prefs_path: &Path, prefs: &Preferences) -> bool {
@@ -7783,8 +7749,12 @@ fn send_desktop_notification(title: &str, body: &str) {
             .status()
         {
             Ok(status) if status.success() => {}
-            Ok(status) => eprintln!("notify-send exited with {status}"),
-            Err(error) => eprintln!("Could not send desktop notification: {error}"),
+            Ok(status) => {
+                crate::logger::write_stderr(format!("notify-send exited with {status}"));
+            }
+            Err(error) => {
+                crate::logger::write_stderr(format!("Could not send desktop notification: {error}"));
+            }
         }
     });
 }
@@ -8109,8 +8079,7 @@ async fn cache_discovery_covers(client: &Client, series_list: &mut [Series], del
     let cover_dir = local_cover_directory();
     if let Err(error) = std::fs::create_dir_all(&cover_dir) {
         let msg = format!("Impossible de créer le dossier cover : {error}");
-        eprintln!("{msg}");
-        crate::logger::error(&msg);
+        log_error_message(&msg);
         return;
     }
     let mut fetched_any = false;
@@ -8131,8 +8100,7 @@ async fn cache_discovery_covers(client: &Client, series_list: &mut [Series], del
                     }
                     Err(error) => {
                         let msg = format!("Cover {} ({cover_url}) : {error}", series.title);
-                        eprintln!("{msg}");
-                        crate::logger::error(&msg);
+                        log_error_message(&msg);
                     }
                 }
             }
@@ -8144,8 +8112,7 @@ async fn cache_discovery_covers(client: &Client, series_list: &mut [Series], del
             }
             Err(error) => {
                 let msg = format!("Recherche cover {} : {error}", series.title);
-                eprintln!("{msg}");
-                crate::logger::error(&msg);
+                log_error_message(&msg);
             }
         }
     }
@@ -8460,8 +8427,7 @@ async fn run_job(
                             Err(error) => {
                                 errors += 1;
                                 let msg = format!("Copie cover {} : {error}", series.title);
-                                eprintln!("{msg}");
-                                crate::logger::error(&msg);
+                                log_error_message(&msg);
                             }
                         }
                         let _ = tx.send(Message::CoverProgress(index + 1, total));
@@ -8483,8 +8449,7 @@ async fn run_job(
                                         copy_cover_to_series_folder(&dest, &series_directory)
                                     {
                                         let msg = format!("Copie cover {} : {error}", series.title);
-                                        eprintln!("{msg}");
-                                        crate::logger::error(&msg);
+                                        log_error_message(&msg);
                                     }
                                     updated += 1;
                                     crate::logger::info(format!(
@@ -8497,8 +8462,7 @@ async fn run_job(
                                 Err(error) => {
                                     errors += 1;
                                     let msg = format!("Cover {} ({cover_url}) : {error}", series.title);
-                                    eprintln!("{msg}");
-                                    crate::logger::error(&msg);
+                                    log_error_message(&msg);
                                 }
                             }
                         }
@@ -8514,8 +8478,7 @@ async fn run_job(
                         Err(error) => {
                             errors += 1;
                             let msg = format!("Recherche cover {} : {error}", series.title);
-                            eprintln!("{msg}");
-                            crate::logger::error(&msg);
+                            log_error_message(&msg);
                         }
                     }
                     let _ = tx.send(Message::CoverProgress(index + 1, total));
