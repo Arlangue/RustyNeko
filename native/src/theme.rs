@@ -497,19 +497,38 @@ impl ThemeConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|error| std::io::Error::other(error.to_string()))?;
+        write_config_file(path, &bytes)
+    }
+}
+
+/// Write a configuration file atomically when possible, and fall back to a
+/// direct rewrite when the OS/security software refuses to create a temporary
+/// file in the target folder (observed under some sandboxed launches).
+pub fn write_config_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let atomic = (|| -> std::io::Result<()> {
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        temp.write_all(&bytes)?;
-        temp.flush()?;
+        temp.write_all(bytes)?;
+        temp.as_file().sync_all()?;
         temp.persist(path).map_err(|error| error.error)?;
         Ok(())
+    })();
+    if atomic.is_ok() {
+        return Ok(());
     }
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 pub fn portable_userdata_dir() -> Option<PathBuf> {

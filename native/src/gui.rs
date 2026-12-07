@@ -4068,20 +4068,14 @@ impl DiscoveryCache {
 }
 
 fn write_cache_json(path: &Path, value: &(impl Serialize + ?Sized)) -> anyhow::Result<()> {
-    let parent = path.parent().expect("cache path has a parent");
-    std::fs::create_dir_all(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(temporary.as_file_mut(), value)?;
-    temporary.persist(path)?;
+    let bytes = serde_json::to_vec(value)?;
+    crate::theme::write_config_file(path, &bytes)?;
     Ok(())
 }
 
 fn write_pretty_json(path: &Path, value: &(impl Serialize + ?Sized)) -> anyhow::Result<()> {
-    let parent = path.parent().expect("cache path has a parent");
-    std::fs::create_dir_all(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(temporary.as_file_mut(), value)?;
-    temporary.persist(path)?;
+    let bytes = serde_json::to_vec_pretty(value)?;
+    crate::theme::write_config_file(path, &bytes)?;
     Ok(())
 }
 
@@ -7358,50 +7352,18 @@ fn load_preferences_from(path: &Path) -> Preferences {
 }
 
 fn save_preferences_to(path: &Path, value: &Preferences) -> Result<(), String> {
-    use std::io::Write as _;
-
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent).map_err(|error| {
-        localized_format!(
-            "Impossible d’enregistrer les préférences : {error}",
-            "Could not save settings: {error}"
-        )
-    })?;
     let bytes = serde_json::to_vec_pretty(value).map_err(|error| {
         localized_format!(
             "Impossible d’enregistrer les préférences : {error}",
             "Could not save settings: {error}"
         )
     })?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|error| {
+    crate::theme::write_config_file(path, &bytes).map_err(|error| {
         localized_format!(
             "Impossible d’enregistrer les préférences : {error}",
             "Could not save settings: {error}"
         )
-    })?;
-    temp.write_all(&bytes).map_err(|error| {
-        localized_format!(
-            "Impossible d’enregistrer les préférences : {error}",
-            "Could not save settings: {error}"
-        )
-    })?;
-    temp.flush().map_err(|error| {
-        localized_format!(
-            "Impossible d’enregistrer les préférences : {error}",
-            "Could not save settings: {error}"
-        )
-    })?;
-    temp.persist(path).map_err(|error| {
-        localized_format!(
-            "Impossible d’enregistrer les préférences : {}",
-            "Could not save settings: {}",
-            error.error
-        )
-    })?;
-    Ok(())
+    })
 }
 #[cfg(target_os = "windows")]
 fn send_desktop_notification(title: &str, body: &str) {

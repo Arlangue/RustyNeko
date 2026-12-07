@@ -8,7 +8,7 @@ use std::{
     cmp::Ordering,
     collections::{HashMap, VecDeque},
     fs,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -384,17 +384,8 @@ impl ProgressStore {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
         let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        temp.write_all(&bytes)?;
-        temp.flush()?;
-        temp.persist(path).map_err(|error| error.error)?;
-        Ok(())
+        crate::theme::write_config_file(path, &bytes)
     }
 }
 
