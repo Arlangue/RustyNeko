@@ -41,30 +41,83 @@ cached data, and downloads.
 | Compose setting | Default | Effect |
 | --- | --- | --- |
 | `HOST_BIND_ADDRESS` | `127.0.0.1` | Host address that publishes the web port |
-| `RUSTYNEKO_POLL_SECONDS` | `21600` | Initial interval, in seconds. Use `0` for manual checks only. The interval saved under Admin takes precedence. |
-| `RUSTYNEKO_AUTO_DOWNLOAD` | `false` | Set to `true` to download new chapters found during checks |
+| `RUSTYNEKO_POLL_SECONDS` | `21600` | Initial interval, in seconds. Use `0` for manual checks only, or `60` to `31536000` (one year). An invalid value prevents startup. An interval saved under Admin (`scheduler.json`) takes precedence at startup. |
+| `RUSTYNEKO_AUTO_DOWNLOAD` | `false` | Set to `true` to download new chapters found during checks, including scheduled checks |
 | `RUSTYNEKO_EXPORT_CBZ` | `true` | Package downloaded chapters as CBZ archives |
-| `RUSTYNEKO_REQUEST_DELAY_MS` | `1200` | Legacy base delay; per-connector variables take precedence |
-| `RUSTYNEKO_WEEBCENTRAL_DELAY_MS` | `2500` | WeebCentral pacing (same default as the desktop app) |
-| `RUSTYNEKO_MANGADEX_DELAY_MS` | `1600` | MangaDex pacing, 1,600 ms floor |
-| `RUSTYNEKO_MANGAPILL_DELAY_MS` | `1200` | MangaPill pacing, 900 ms floor |
-| `RUSTYNEKO_MANGADOT_DELAY_MS` | `1200` | MangaDot pacing, 900 ms floor |
+| `RUSTYNEKO_STAGING_DIR` | `<RUSTYNEKO_DOWNLOAD_DIR>/.staging` | Directory for temporary chapter folders before a CBZ is published. Keep it on the downloads volume so the final rename stays atomic; a different mount makes publication copy the archive and can fail if that mount is read-only. |
+| `RUSTYNEKO_REQUEST_DELAY_MS` | unset | Optional legacy base delay for every connector without a dedicated value. When empty or unset, each connector keeps its desktop default below. Enforced floors still apply (900 ms for WeebCentral, 1,600 ms for MangaDex, 900 ms for MangaPill and MangaDot). |
+| `RUSTYNEKO_WEEBCENTRAL_DELAY_MS` | `2500` | WeebCentral pacing (same default as the desktop app). Empty falls back to the base delay or 2,500 ms; the 900 ms floor still applies. |
+| `RUSTYNEKO_MANGADEX_DELAY_MS` | `1600` | MangaDex pacing; the code enforces a 1,600 ms floor. Empty falls back to the base delay or 1,600 ms. |
+| `RUSTYNEKO_MANGAPILL_DELAY_MS` | `1200` | MangaPill pacing; the code enforces a 900 ms floor. Empty falls back to the base delay or 1,200 ms. |
+| `RUSTYNEKO_MANGADOT_DELAY_MS` | `1200` | MangaDot pacing; the code enforces a 900 ms floor. Empty falls back to the base delay or 1,200 ms. |
+| `RUSTYNEKO_MANGADEX_LANG` | `en` | MangaDex translated-language filter. `all` or an empty value includes every language. |
+| `RUSTYNEKO_LOG_ENABLED` | `false` | Write `rustyneko.log` under the data directory (`/config` in the container) |
+| `RUSTYNEKO_NAMING_TEMPLATE` | unset | Optional download path template, e.g. `{series}/Chapitre {number}`. Placeholders: `{series}`, `{chapter}`, `{number}`, `{provider}`, `{group}`. |
 | `RUSTYNEKO_AUTH_TOKEN` | unset | Shared secret required by the dashboard and API |
 | `RUSTYNEKO_AUTH_TOKEN_FILE` | unset | Read the token from a file (Docker secret); takes precedence over the variable |
 | `RUSTYNEKO_ALLOWED_HOSTS` | unset | Extra comma-separated `Host` values for a reverse proxy |
 | `RUSTYNEKO_COOKIE_SECURE` | `false` | Add `Secure` to the auth cookie when served over TLS |
+
+The dedicated `RUSTYNEKO_*_DELAY_MS` variables always win over
+`RUSTYNEKO_REQUEST_DELAY_MS`. A per-connector value that is empty or unset
+inherits the base delay when it is set, otherwise the desktop default shown
+above.
 
 The headless server uses the same `RUSTYNEKO_*` environment settings when run
 directly. Set `RUSTYNEKO_DATA_DIR` and `RUSTYNEKO_DOWNLOAD_DIR` to the desired
 directories in that mode. Checks report updates in the web dashboard and
 `GET /api/activity`.
 
+## Automatic downloads and current limits
+
+- The dashboard's **Téléchargement automatique** checkbox is a browser
+  preference saved in `localStorage`. It applies to every manual check started
+  from that browser; scheduled checks keep following
+  `RUSTYNEKO_AUTO_DOWNLOAD`.
+- `GET /api/library` scans `RUSTYNEKO_DOWNLOAD_DIR` only and lists `.cbz`
+  archives. The dashboard's library page lists followed series, not CBZ files,
+  and folder-mode downloads (`RUSTYNEKO_EXPORT_CBZ=false`) are not listed by
+  `/api/library`. CBZ archives stored in per-manga destinations are not listed
+  yet.
+- After a check without auto-download, new chapters are recorded as seen: the
+  series marker moves to the newest chapter, but no file is written. The
+  download marker stays behind. Enabling auto-download and running a later
+  check downloads the pending gap, so there is no need to enable it before the
+  first check. A partial download failure keeps the same resume marker for the
+  next check. Bookmarks created before the two-marker migration are sealed to
+  their last seen chapter, so their historical gap is not recovered.
+- The dashboard footer shows the RustyNeko version and build date.
+- Scheduled checks start about 10 seconds after startup; later runs use a
+  start-to-start cadence with a small jitter.
+
+## Staging and cover cache
+
+- With `RUSTYNEKO_EXPORT_CBZ=true`, pages are written to a temporary
+  `.rustyneko-*` folder under `RUSTYNEKO_STAGING_DIR` (default
+  `/downloads/.staging`), then published as a CBZ. Staging on the downloads
+  volume keeps the publication rename atomic and avoids the small `/tmp`
+  tmpfs, which overflows on large chapters. Folders abandoned by a crash are
+  removed at the next startup once they are more than a day old; a staging
+  folder in active use by another process is left alone.
+- If `RUSTYNEKO_STAGING_DIR` points to a different mount, the final rename can
+  degrade to a full copy and may fail on a read-only target. Prefer the
+  default unless the downloads volume is too small.
+- Covers are cached as WebP files under `/config/covers`. The cache key
+  includes the cover URL, so a changed source image is fetched again. Cover
+  responses carry an `ETag` and honour `If-None-Match` with `304 Not
+  Modified`.
+- The cover cache is not evicted automatically. Its size is reported by
+  `GET /api/health` (`cover_cache_bytes`); delete `/config/covers` while the
+  service is stopped to reclaim the space.
+
 Without `RUSTYNEKO_AUTH_TOKEN` the HTTP API has no authentication. Keep the
 published port on loopback or use an authenticated reverse proxy with TLS for
-remote access. With a token, open `http://127.0.0.1:8765/?token=<token>` once:
-the server stores an `HttpOnly; SameSite=Strict` cookie and strips the token
-from the URL. Scripts can send `Authorization: Bearer <token>` or
-`X-Auth-Token: <token>`.
+remote access. With a token, open `http://127.0.0.1:8765/?token=<token>`: when
+no valid cookie is present, the server exchanges the token for an
+`HttpOnly; SameSite=Strict` cookie and redirects to the same URL without it. If
+the browser already has a valid cookie, the request is served directly and the
+token can stay in the address bar. Scripts can send
+`Authorization: Bearer <token>` or `X-Auth-Token: <token>`.
 
 Use a long random token (`openssl rand -base64 32`); short values are accepted
 for compatibility but produce a warning. The server rejects `Host` values other
@@ -85,7 +138,10 @@ commented `secrets:` block in `docker-compose.yml`, and set
 root filesystem, a writable 512 MiB `/tmp` tmpfs, all Linux capabilities dropped
 and `no-new-privileges` enabled. Keep `/config` and `/downloads` writable through
 their volume mounts. The image exposes a public `GET /healthz` endpoint and a
-`HEALTHCHECK`; it does not require the API token.
+`HEALTHCHECK`; it does not require the API token. The service handles
+`SIGTERM`/Ctrl+C: it stops accepting HTTP requests, aborts a chapter between
+pages, and leaves its `.in-progress` marker for the next check. The Compose
+`stop_grace_period` of 30 seconds gives it time to finish the current page.
 
 Base images are pinned by digest. Refresh them with Dependabot or
 `docker buildx imagetools inspect` instead of editing tags by hand.
@@ -113,6 +169,9 @@ example, check the service and inspect the download activity:
 curl -fsS http://127.0.0.1:8765/api/health
 curl -fsS http://127.0.0.1:8765/api/activity
 ```
+
+When `RUSTYNEKO_AUTH_TOKEN` is configured, add
+`-H "X-Auth-Token: $RUSTYNEKO_AUTH_TOKEN"` (or use a Bearer token).
 
 Use the [agent guide](../AGENT.md#3-operating-rustyneko-from-an-agent) for more
 operations. `docker compose exec rustyneko rustyneko --help` also lists the CLI

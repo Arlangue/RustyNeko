@@ -21,10 +21,14 @@ use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    future::Future,
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -34,11 +38,128 @@ use tokio::{
 use tower_http::compression::CompressionLayer;
 
 const HTML: &str = include_str!("headless.html");
+const LOGO_PNG: &[u8] = include_bytes!("../assets/rustyneko-icon-256.png");
 const MAX_POLL_INTERVAL_SECONDS: u64 = 365 * 24 * 60 * 60;
+const MIN_POLL_INTERVAL_SECONDS: u64 = 60;
+/// First scheduled check after boot. Short enough to catch up quickly, long
+/// enough to let the HTTP server accept dashboard requests first.
+const SCHEDULER_STARTUP_DELAY: Duration = Duration::from_secs(10);
+/// When a check overruns its interval, wait this long before starting again
+/// instead of hammering the sources in a tight loop.
+const SCHEDULER_MIN_GAP: Duration = Duration::from_secs(30);
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct SchedulerSettings {
     poll_interval_seconds: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct RuntimeSettings {
+    auto_download: bool,
+    export_cbz: bool,
+    mangadex_language: String,
+    naming_template: String,
+    log_enabled: bool,
+    weebcentral_delay_ms: u64,
+    mangadex_delay_ms: u64,
+    mangapill_delay_ms: u64,
+    mangadot_delay_ms: u64,
+}
+
+impl Default for RuntimeSettings {
+    fn default() -> Self {
+        let delays = ConnectorDelays::default();
+        Self {
+            auto_download: false,
+            export_cbz: true,
+            mangadex_language: "en".to_owned(),
+            naming_template: "{series}/{chapter}".to_owned(),
+            log_enabled: false,
+            weebcentral_delay_ms: delays.for_provider(Provider::WeebCentral),
+            mangadex_delay_ms: delays.for_provider(Provider::MangaDex),
+            mangapill_delay_ms: delays.for_provider(Provider::MangaPill),
+            mangadot_delay_ms: delays.for_provider(Provider::MangaDot),
+        }
+    }
+}
+
+impl RuntimeSettings {
+    fn from_config(config: &HeadlessConfig) -> Self {
+        let env_template = std::env::var("RUSTYNEKO_NAMING_TEMPLATE")
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let naming_template = if env_template.is_empty() {
+            "{series}/{chapter}".to_owned()
+        } else {
+            env_template
+        };
+        Self {
+            auto_download: config.auto_download,
+            export_cbz: config.export_cbz,
+            mangadex_language: config
+                .mangadex_language
+                .clone()
+                .unwrap_or_else(|| "all".to_owned()),
+            naming_template,
+            log_enabled: config.log_enabled,
+            weebcentral_delay_ms: config.connector_delays.for_provider(Provider::WeebCentral),
+            mangadex_delay_ms: config.connector_delays.for_provider(Provider::MangaDex),
+            mangapill_delay_ms: config.connector_delays.for_provider(Provider::MangaPill),
+            mangadot_delay_ms: config.connector_delays.for_provider(Provider::MangaDot),
+        }
+    }
+
+    fn normalized(mut self) -> Result<Self> {
+        self.mangadex_language = self.mangadex_language.trim().to_ascii_lowercase();
+        if self.mangadex_language.is_empty() {
+            self.mangadex_language = "all".to_owned();
+        }
+        self.naming_template = self.naming_template.trim().to_owned();
+        if self.naming_template.is_empty() {
+            self.naming_template = "{series}/{chapter}".to_owned();
+        }
+        if self.naming_template.contains("..") {
+            bail!("naming template cannot contain '..'");
+        }
+        self.weebcentral_delay_ms = self.weebcentral_delay_ms.clamp(900, 60_000);
+        self.mangadex_delay_ms = self.mangadex_delay_ms.clamp(1_600, 60_000);
+        self.mangapill_delay_ms = self.mangapill_delay_ms.clamp(900, 60_000);
+        self.mangadot_delay_ms = self.mangadot_delay_ms.clamp(900, 60_000);
+        Ok(self)
+    }
+
+    fn mangadex_language_opt(&self) -> Option<&str> {
+        let trimmed = self.mangadex_language.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+            None
+        } else {
+            Some(trimmed)
+        }
+    }
+
+    fn delay_for(&self, provider: Provider) -> u64 {
+        match provider {
+            Provider::WeebCentral => self.weebcentral_delay_ms.max(900),
+            Provider::MangaDex => self.mangadex_delay_ms.max(1_600),
+            Provider::MangaPill => self.mangapill_delay_ms.max(900),
+            Provider::MangaDot => self.mangadot_delay_ms.max(900),
+        }
+    }
+
+    fn apply_side_effects(&self, staging_dir: &Path) {
+        crate::logger::set_enabled(self.log_enabled);
+        crate::archive::set_naming_template(self.naming_template.clone());
+        if self.export_cbz {
+            if let Err(error) = fs::create_dir_all(staging_dir) {
+                crate::logger::error(format!(
+                    "could not create staging directory {}: {error}",
+                    staging_dir.display()
+                ));
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -52,6 +173,11 @@ struct Bookmark {
     latest: String,
     #[serde(default)]
     latest_id: String,
+    /// Last chapter actually handled by a download-enabled check. It lags
+    /// `latest_id` while auto-download is disabled so enabling it later still
+    /// downloads the chapters found in the meantime.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    latest_downloaded_id: String,
     /// Publication date of the latest chapter, when the connector exposes one.
     #[serde(default)]
     latest_date: String,
@@ -66,15 +192,52 @@ struct AppState {
     client: Client,
     cover_client: Client,
     bookmarks: Arc<Mutex<Vec<Bookmark>>>,
+    /// Serializes bookmark mutations and their JSON persistence. Readers only
+    /// take `bookmarks`, so a slow fsync never blocks the dashboard.
+    write_lock: Arc<Mutex<()>>,
     storage_path: PathBuf,
     poll_interval: Arc<Mutex<watch::Sender<u64>>>,
     destination_roots: Arc<Vec<PathBuf>>,
     extra_destinations: Arc<Mutex<Vec<PathBuf>>>,
     config: HeadlessConfig,
+    settings: Arc<Mutex<RuntimeSettings>>,
     request_gate: Arc<Mutex<()>>,
     activity: Arc<Mutex<Vec<ActivityItem>>>,
     check_progress: Arc<Mutex<CheckProgress>>,
+    check_slot: CheckSlot,
     downloads: Arc<Mutex<Vec<ActiveDownload>>>,
+    next_check_at: Arc<Mutex<Option<u64>>>,
+    shutdown: Arc<AtomicBool>,
+}
+
+/// Single-flight slot shared by the dashboard button and the background
+/// scheduler. The lease is released by `Drop`, so even a panic inside a check
+/// cannot leave the service thinking a check is still running.
+#[derive(Clone, Default)]
+struct CheckSlot {
+    running: Arc<AtomicBool>,
+}
+
+struct CheckLease {
+    running: Arc<AtomicBool>,
+}
+
+impl CheckSlot {
+    /// Take the slot without waiting. `None` means another check owns it.
+    fn try_acquire(&self) -> Option<CheckLease> {
+        self.running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| CheckLease {
+                running: self.running.clone(),
+            })
+    }
+}
+
+impl Drop for CheckLease {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Release);
+    }
 }
 
 /// A chapter download in progress, shown on the web dashboard.
@@ -298,7 +461,7 @@ impl ConnectorDelays {
 
     fn for_provider(self, provider: Provider) -> u64 {
         match provider {
-            Provider::WeebCentral => self.weebcentral_ms,
+            Provider::WeebCentral => self.weebcentral_ms.max(900),
             Provider::MangaDex => self.mangadex_ms.max(1_600),
             Provider::MangaPill => self.mangapill_ms.max(900),
             Provider::MangaDot => self.mangadot_ms.max(900),
@@ -312,6 +475,10 @@ pub struct HeadlessConfig {
     pub poll_interval: Duration,
     pub auto_download: bool,
     pub download_dir: PathBuf,
+    /// Directory holding temporary chapter staging folders before a CBZ is
+    /// published. Defaults to `<download_dir>/.staging` so the rename stays on
+    /// the same volume.
+    pub staging_dir: PathBuf,
     pub export_cbz: bool,
     pub request_delay: Duration,
     /// Per-connector pacing; defaults mirror the desktop preferences.
@@ -330,6 +497,7 @@ impl HeadlessConfig {
     /// Read container-friendly settings from `RUSTYNEKO_*` environment values.
     pub fn from_env() -> Result<Self> {
         let seconds = env_u64("RUSTYNEKO_POLL_SECONDS", 6 * 60 * 60);
+        validate_poll_seconds(seconds)?;
         let delay_ms = env_u64("RUSTYNEKO_REQUEST_DELAY_MS", 1200).max(900);
         let mangadex_language = match std::env::var("RUSTYNEKO_MANGADEX_LANG") {
             Ok(value) => {
@@ -347,12 +515,16 @@ impl HeadlessConfig {
             .split(',')
             .filter_map(normalize_allowed_host)
             .collect();
+        let download_dir = std::env::var_os("RUSTYNEKO_DOWNLOAD_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(default_download_dir);
         Ok(Self {
             poll_interval: Duration::from_secs(seconds),
             auto_download: env_bool("RUSTYNEKO_AUTO_DOWNLOAD", false),
-            download_dir: std::env::var_os("RUSTYNEKO_DOWNLOAD_DIR")
+            download_dir: download_dir.clone(),
+            staging_dir: std::env::var_os("RUSTYNEKO_STAGING_DIR")
                 .map(PathBuf::from)
-                .unwrap_or_else(default_download_dir),
+                .unwrap_or_else(|| default_staging_dir(&download_dir)),
             export_cbz: env_bool("RUSTYNEKO_EXPORT_CBZ", true),
             request_delay: Duration::from_millis(delay_ms),
             connector_delays: ConnectorDelays::from_env(),
@@ -362,6 +534,64 @@ impl HeadlessConfig {
             allowed_hosts,
             cookie_secure: env_bool("RUSTYNEKO_COOKIE_SECURE", false),
         })
+    }
+}
+
+/// Shared validation for the environment variable and the dashboard API:
+/// zero disables polling, anything else must be at least one minute.
+fn validate_poll_seconds(seconds: u64) -> Result<()> {
+    if seconds != 0 && !(MIN_POLL_INTERVAL_SECONDS..=MAX_POLL_INTERVAL_SECONDS).contains(&seconds) {
+        bail!(
+            "poll interval must be 0 (disabled) or between {MIN_POLL_INTERVAL_SECONDS} and \
+             {MAX_POLL_INTERVAL_SECONDS} seconds"
+        );
+    }
+    Ok(())
+}
+
+/// Add up to ±5 % jitter so several containers started together do not hit the
+/// same source at the same instant. The seed mixes the clock and the interval;
+/// no random-number dependency is needed for a coarse spread.
+fn jittered_interval(seconds: u64) -> Duration {
+    if seconds == 0 {
+        return Duration::ZERO;
+    }
+    let jitter = seconds / 20;
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64 ^ elapsed.as_secs())
+        .unwrap_or_default()
+        ^ seconds.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let delta = if jitter == 0 {
+        0
+    } else {
+        (seed % (jitter.saturating_mul(2).saturating_add(1))) as i64 - jitter as i64
+    };
+    // Keep the API/env minimum of one minute even when the negative jitter
+    // would otherwise shorten a 60 s interval.
+    let floor = if seconds >= MIN_POLL_INTERVAL_SECONDS {
+        MIN_POLL_INTERVAL_SECONDS
+    } else {
+        1
+    };
+    Duration::from_secs((seconds as i64 + delta).max(floor as i64) as u64)
+}
+
+/// The scheduler waits for `None` when polling is disabled, otherwise for the
+/// jittered interval.
+fn scheduler_wait(seconds: u64) -> Option<Duration> {
+    (seconds > 0).then(|| jittered_interval(seconds))
+}
+
+/// Next run measured from the start of the previous check (start-to-start
+/// cadence). An overrunning check gets a small floor instead of a busy loop.
+fn next_run_start(started: tokio::time::Instant, interval: Duration) -> tokio::time::Instant {
+    let deadline = started + interval;
+    let now = tokio::time::Instant::now();
+    if deadline <= now {
+        now + SCHEDULER_MIN_GAP
+    } else {
+        deadline
     }
 }
 
@@ -475,6 +705,66 @@ fn default_download_dir() -> PathBuf {
     }
 }
 
+/// Chapter staging defaults to the downloads volume so publishing a CBZ is a
+/// same-filesystem rename instead of a cross-device copy.
+fn default_staging_dir(download_dir: &Path) -> PathBuf {
+    download_dir.join(".staging")
+}
+
+/// Create a uniquely named chapter staging folder. Keeping it under
+/// `RUSTYNEKO_STAGING_DIR` (by default `/downloads/.staging`) avoids filling the
+/// container's small `/tmp` tmpfs with page images.
+fn staging_tempdir_for(export_cbz: bool, staging_dir: &Path) -> Result<Option<tempfile::TempDir>> {
+    if !export_cbz {
+        return Ok(None);
+    }
+    fs::create_dir_all(staging_dir)
+        .with_context(|| format!("create staging directory {}", staging_dir.display()))?;
+    tempfile::Builder::new()
+        .prefix(".rustyneko-")
+        .tempdir_in(staging_dir)
+        .map(Some)
+        .with_context(|| {
+            format!(
+                "create chapter staging directory in {}",
+                staging_dir.display()
+            )
+        })
+}
+
+#[cfg(test)]
+fn staging_tempdir(config: &HeadlessConfig) -> Result<Option<tempfile::TempDir>> {
+    staging_tempdir_for(config.export_cbz, &config.staging_dir)
+}
+
+/// Remove staging folders abandoned by a previous crash. Only entries older
+/// than a day are removed, so a concurrent process staging a chapter is never
+/// disturbed.
+fn cleanup_stale_staging(staging_dir: &Path) {
+    const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+    let Ok(entries) = fs::read_dir(staging_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".rustyneko-")
+        {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > MAX_AGE);
+        if stale {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 struct CheckReport {
     updated: usize,
@@ -484,7 +774,7 @@ struct CheckReport {
     errors: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct ActivityItem {
     series: String,
     chapter: String,
@@ -581,9 +871,9 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
     let saved_schedule: Option<SchedulerSettings> =
         read_json(&storage_path.with_file_name("scheduler.json"))?;
     let initial_interval = saved_schedule
-        .map_or(config.poll_interval.as_secs(), |settings| {
-            settings.poll_interval_seconds
-        })
+        .map(|settings| settings.poll_interval_seconds)
+        .filter(|seconds| validate_poll_seconds(*seconds).is_ok())
+        .unwrap_or(config.poll_interval.as_secs())
         .min(MAX_POLL_INTERVAL_SECONDS);
     let (poll_interval, schedule) = watch::channel(initial_interval);
     let extra_destinations = read_list(&storage_path.with_file_name("destinations.json"))?;
@@ -603,23 +893,42 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    crate::logger::set_enabled(config.log_enabled);
-    crate::archive::set_naming_template(
-        std::env::var("RUSTYNEKO_NAMING_TEMPLATE").unwrap_or_default(),
-    );
+    let saved_settings: Option<RuntimeSettings> =
+        read_json(&storage_path.with_file_name("settings.json"))?;
+    let runtime_settings = match saved_settings {
+        Some(saved) => saved.normalized().unwrap_or_else(|_| RuntimeSettings::from_config(&config)),
+        None => RuntimeSettings::from_config(&config),
+    };
+    runtime_settings.apply_side_effects(&config.staging_dir);
+    let mut initial_activity: Vec<ActivityItem> =
+        read_json(&storage_path.with_file_name("activity.json"))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+    initial_activity.truncate(80);
+    if runtime_settings.export_cbz {
+        if fs::create_dir_all(&config.staging_dir).is_ok() {
+            cleanup_stale_staging(&config.staging_dir);
+        }
+    }
     let state = AppState {
         client,
         cover_client,
         bookmarks: Arc::new(Mutex::new(bookmarks)),
+        write_lock: Arc::new(Mutex::new(())),
         storage_path,
         poll_interval: Arc::new(Mutex::new(poll_interval)),
         destination_roots: Arc::new(destination_roots),
         extra_destinations: Arc::new(Mutex::new(extra_destinations)),
         config,
+        settings: Arc::new(Mutex::new(runtime_settings)),
         request_gate: Arc::new(Mutex::new(())),
-        activity: Arc::new(Mutex::new(Vec::new())),
+        activity: Arc::new(Mutex::new(initial_activity)),
         check_progress: Arc::new(Mutex::new(CheckProgress::default())),
+        check_slot: CheckSlot::default(),
         downloads: Arc::new(Mutex::new(Vec::new())),
+        next_check_at: Arc::new(Mutex::new(None)),
+        shutdown: Arc::new(AtomicBool::new(false)),
     };
     let auth = ApiAuth::new(state.config.auth_token.clone(), state.config.cookie_secure);
     if !state.config.allowed_hosts.is_empty() {
@@ -649,40 +958,131 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
     crate::logger::info(format!("RustyNeko web dashboard: http://{address}/"));
     tokio::spawn(run_scheduler(state.clone(), schedule));
     axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal(state.shutdown.clone()))
         .await
         .context("serve local dashboard")?;
+    // Give an in-flight check a bounded chance to notice the shutdown flag and
+    // release its lease before the runtime drops the remaining tasks.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while tokio::time::Instant::now() < deadline {
+        if state.check_slot.try_acquire().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     Ok(())
 }
 
+async fn shutdown_signal(shutdown: Arc<AtomicBool>) {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+    shutdown.store(true, Ordering::Release);
+}
+
+async fn set_next_check_at(state: &AppState, instant: Option<tokio::time::Instant>) {
+    let next = instant.map(|target| {
+        let remaining = target.saturating_duration_since(tokio::time::Instant::now());
+        unix_now().saturating_add(remaining.as_secs())
+    });
+    *state.next_check_at.lock().await = next;
+}
+
 async fn run_scheduler(state: AppState, mut schedule: watch::Receiver<u64>) {
+    // Do not wait a full interval for the first run after a restart.
+    let mut next_start = tokio::time::Instant::now() + SCHEDULER_STARTUP_DELAY;
     loop {
+        if state.shutdown.load(Ordering::Acquire) {
+            set_next_check_at(&state, None).await;
+            return;
+        }
         let seconds = *schedule.borrow_and_update();
         if seconds == 0 {
+            set_next_check_at(&state, None).await;
+            // Polling is disabled; block until the operator enables it again.
             if schedule.changed().await.is_err() {
                 return;
             }
+            let seconds = *schedule.borrow_and_update();
+            if scheduler_wait(seconds).is_some() {
+                // Re-enabling polling from the dashboard should not wait a full
+                // interval before the first check.
+                next_start = tokio::time::Instant::now() + SCHEDULER_STARTUP_DELAY;
+            }
             continue;
         }
+
+        set_next_check_at(&state, Some(next_start)).await;
         tokio::select! {
             biased;
             changed = schedule.changed() => {
                 if changed.is_err() {
+                    set_next_check_at(&state, None).await;
                     return;
+                }
+                let seconds = *schedule.borrow_and_update();
+                if let Some(interval) = scheduler_wait(seconds) {
+                    // An interval change takes effect for the next start,
+                    // without waiting for the current check (if any).
+                    next_start = tokio::time::Instant::now() + interval;
                 }
                 continue;
             }
-            _ = tokio::time::sleep(Duration::from_secs(seconds)) => {}
+            _ = tokio::time::sleep_until(next_start) => {}
         }
-        let report = perform_check(&state, None).await;
-        let summary = format!(
-            "Scheduled manga check: {} updated, {} unchanged, {} downloaded, {} errors",
-            report.updated,
-            report.unchanged,
-            report.downloaded,
-            report.errors.len()
-        );
-        println!("{summary}");
-        crate::logger::info(&summary);
+
+        set_next_check_at(&state, None).await;
+        let started = tokio::time::Instant::now();
+        // Same entry point as the dashboard button: a check already running
+        // (manual or scheduled) simply skips this turn.
+        let check = run_check_once(&state, None);
+        tokio::pin!(check);
+        // Keep reacting to settings changes while the check runs, so a new
+        // interval already applies to the next start.
+        let mut interval = scheduler_wait(seconds).unwrap_or_default();
+        loop {
+            tokio::select! {
+                biased;
+                changed = schedule.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    let seconds = *schedule.borrow_and_update();
+                    interval = scheduler_wait(seconds).unwrap_or_default();
+                }
+                report = &mut check => {
+                    if let Some(report) = report {
+                        let summary = format!(
+                            "Scheduled manga check: {} updated, {} unchanged, {} downloaded, {} errors",
+                            report.updated,
+                            report.unchanged,
+                            report.downloaded,
+                            report.errors.len()
+                        );
+                        println!("{summary}");
+                        crate::logger::info(&summary);
+                    }
+                    break;
+                }
+            }
+        }
+        // Start-to-start cadence: a slow check does not push every later run.
+        next_start = next_run_start(started, interval);
     }
 }
 
@@ -691,6 +1091,7 @@ fn build_router(state: AppState, auth: ApiAuth) -> Router {
     let protected = Router::new()
         .route("/", get(index))
         .route("/api/health", get(health))
+        .route("/api/settings", get(get_settings).put(update_settings))
         .route("/api/settings/scheduler", put(update_scheduler))
         .route("/api/bookmarks", get(get_bookmarks))
         .route("/api/covers/:provider/:id", get(get_cover))
@@ -731,6 +1132,7 @@ fn build_router(state: AppState, auth: ApiAuth) -> Router {
 
     Router::new()
         .route("/healthz", get(liveness))
+        .route("/assets/logo.png", get(logo_png))
         .merge(protected)
         .layer(middleware::from_fn_with_state(
             allowed_hosts,
@@ -743,6 +1145,16 @@ fn build_router(state: AppState, auth: ApiAuth) -> Router {
 
 async fn liveness() -> &'static str {
     "ok"
+}
+
+async fn logo_png() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        LOGO_PNG,
+    )
 }
 
 async fn logout(State(state): State<AppState>) -> impl IntoResponse {
@@ -930,24 +1342,29 @@ async fn index() -> Html<&'static str> {
 async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     let (cached_covers, cover_bytes) = cover_cache_stats(&state.storage_path);
     let poll_interval = *state.poll_interval.lock().await.borrow();
+    let settings = state.settings.lock().await.clone();
+    let next_check_at = *state.next_check_at.lock().await;
     Json(serde_json::json!({
         "ok": true,
         "product": "RustyNeko",
         "connector": "weebcentral, mangadex, mangapill, mangadot",
-        "scope": "manga",
         "poll_interval_seconds": poll_interval,
-        "auto_download": state.config.auto_download,
-        "export_cbz": state.config.export_cbz,
+        "next_check_at": next_check_at,
+        "auto_download": settings.auto_download,
+        "export_cbz": settings.export_cbz,
+        "mangadex_language": settings.mangadex_language,
+        "naming_template": settings.naming_template,
+        "log_enabled": settings.log_enabled,
         "download_directory": state.config.download_dir,
         "data_directory": state.storage_path.parent(),
         "cached_covers": cached_covers,
         "cover_cache_bytes": cover_bytes,
         "request_delay_ms": state.config.request_delay.as_millis(),
         "provider_delays_ms": {
-            "weebcentral": state.config.connector_delays.for_provider(Provider::WeebCentral),
-            "mangadex": state.config.connector_delays.for_provider(Provider::MangaDex),
-            "mangapill": state.config.connector_delays.for_provider(Provider::MangaPill),
-            "mangadot": state.config.connector_delays.for_provider(Provider::MangaDot),
+            "weebcentral": settings.delay_for(Provider::WeebCentral),
+            "mangadex": settings.delay_for(Provider::MangaDex),
+            "mangapill": settings.delay_for(Provider::MangaPill),
+            "mangadot": settings.delay_for(Provider::MangaDot),
         },
         "auth_required": state
             .config
@@ -957,24 +1374,59 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     }))
 }
 
+async fn get_settings(State(state): State<AppState>) -> Json<RuntimeSettings> {
+    Json(state.settings.lock().await.clone())
+}
+
+async fn update_settings(
+    State(state): State<AppState>,
+    Json(incoming): Json<RuntimeSettings>,
+) -> axum::response::Response {
+    let normalized = match incoming.normalized() {
+        Ok(settings) => settings,
+        Err(error) => return json_error(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    let write_guard = state.write_lock.lock().await;
+    let path = state.storage_path.with_file_name("settings.json");
+    let to_write = normalized.clone();
+    let saved = tokio::task::spawn_blocking(move || write_json(&path, &to_write))
+        .await
+        .unwrap_or_else(|error| Err(anyhow::anyhow!("join settings write task: {error}")));
+    if let Err(error) = saved {
+        drop(write_guard);
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+    }
+    normalized.apply_side_effects(&state.config.staging_dir);
+    *state.settings.lock().await = normalized.clone();
+    drop(write_guard);
+    Json(normalized).into_response()
+}
+
 async fn update_scheduler(
     State(state): State<AppState>,
     Json(settings): Json<SchedulerSettings>,
 ) -> axum::response::Response {
     let seconds = settings.poll_interval_seconds;
-    if seconds != 0 && !(60..=MAX_POLL_INTERVAL_SECONDS).contains(&seconds) {
+    if let Err(error) = validate_poll_seconds(seconds) {
+        crate::logger::error(format!("invalid scheduler interval: {error}"));
         return json_error(
             StatusCode::BAD_REQUEST,
             "Indiquez zéro ou un intervalle entre une minute et un an.",
         );
     }
-    let schedule = state.poll_interval.lock().await;
-    if let Err(error) = write_json(
-        &state.storage_path.with_file_name("scheduler.json"),
-        &settings,
-    ) {
+    // Serialize writers and keep the scheduler watcher lock out of the fsync so
+    // a slow data volume cannot stall the background checks or the dashboard.
+    let write_guard = state.write_lock.lock().await;
+    let path = state.storage_path.with_file_name("scheduler.json");
+    let to_write = settings.clone();
+    let saved = tokio::task::spawn_blocking(move || write_json(&path, &to_write))
+        .await
+        .unwrap_or_else(|error| Err(anyhow::anyhow!("join scheduler write task: {error}")));
+    if let Err(error) = saved {
+        drop(write_guard);
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
     }
+    let schedule = state.poll_interval.lock().await;
     schedule.send_if_modified(|current| {
         if *current == seconds {
             return false;
@@ -982,6 +1434,8 @@ async fn update_scheduler(
         *current = seconds;
         true
     });
+    drop(schedule);
+    drop(write_guard);
     Json(settings).into_response()
 }
 
@@ -1010,7 +1464,12 @@ async fn get_bookmarks(State(state): State<AppState>) -> Json<Vec<Bookmark>> {
 async fn get_cover(
     State(state): State<AppState>,
     AxumPath((provider, id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
+    let if_none_match = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let Some(provider) = parse_provider(&provider) else {
         return (StatusCode::NOT_FOUND, "cover not found").into_response();
     };
@@ -1031,12 +1490,15 @@ async fn get_cover(
         let Some(url) = validated_cover_url(provider, raw_url) else {
             return (StatusCode::NOT_FOUND, "cover not found").into_response();
         };
-        (cover_cache_path(&state.storage_path, provider, &id), url)
+        (
+            cover_cache_path(&state.storage_path, provider, &id, url.as_str()),
+            url,
+        )
     };
 
     let read_path = cache_path.clone();
     if let Ok(Ok(bytes)) = tokio::task::spawn_blocking(move || fs::read(&read_path)).await {
-        return cover_response(bytes);
+        return cover_response(bytes, if_none_match.as_deref());
     }
 
     // Cover requests use the same gate as source searches and scans. Once the
@@ -1044,9 +1506,9 @@ async fn get_cover(
     let gate = state.request_gate.lock().await;
     let read_path = cache_path.clone();
     if let Ok(Ok(bytes)) = tokio::task::spawn_blocking(move || fs::read(&read_path)).await {
-        return cover_response(bytes);
+        return cover_response(bytes, if_none_match.as_deref());
     }
-    tokio::time::sleep(provider_delay(&state.config, provider)).await;
+    tokio::time::sleep(provider_delay(&state, provider).await).await;
     let response = match state.cover_client.get(cover_url).send().await {
         Ok(response) if response.status().is_success() => response,
         _ => return (StatusCode::BAD_GATEWAY, "cover source unavailable").into_response(),
@@ -1096,7 +1558,7 @@ async fn get_cover(
     )
     .await;
     match result {
-        Ok(Ok(encoded)) => cover_response(encoded),
+        Ok(Ok(encoded)) => cover_response(encoded, if_none_match.as_deref()),
         Ok(Err((status, message))) => (status, message).into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "cover cache unavailable").into_response(),
     }
@@ -1142,17 +1604,33 @@ fn encode_cover_webp(source: &[u8]) -> Result<Vec<u8>> {
     Ok(encoded)
 }
 
-fn cover_response(bytes: Vec<u8>) -> axum::response::Response {
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "image/webp"),
-            (header::CACHE_CONTROL, "private, max-age=3600"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        ],
-        bytes,
-    )
-        .into_response()
+fn cover_response(bytes: Vec<u8>, if_none_match: Option<&str>) -> axum::response::Response {
+    let etag = cover_etag(&bytes);
+    let not_modified = if_none_match.is_some_and(|value| etag_matches(value, &etag));
+    let body = if not_modified { Vec::new() } else { bytes };
+    axum::response::Response::builder()
+        .status(if not_modified {
+            StatusCode::NOT_MODIFIED
+        } else {
+            StatusCode::OK
+        })
+        .header(header::CONTENT_TYPE, "image/webp")
+        .header(header::CACHE_CONTROL, "private, max-age=3600")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::ETAG, etag)
+        .body(axum::body::Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn cover_etag(bytes: &[u8]) -> String {
+    format!("\"{:016x}-{:x}\"", fnv1a_64(bytes), bytes.len())
+}
+
+/// RFC 7232 comparison accepts `*`, a comma-separated list, and weak tags.
+fn etag_matches(header_value: &str, etag: &str) -> bool {
+    header_value.split(',').map(str::trim).any(|candidate| {
+        candidate == "*" || candidate == etag || candidate.strip_prefix("W/") == Some(etag)
+    })
 }
 
 fn parse_provider(raw: &str) -> Option<Provider> {
@@ -1185,7 +1663,12 @@ fn validated_cover_url(provider: Provider, raw: &str) -> Option<Url> {
     allowed_host.then_some(cover)
 }
 
-fn cover_cache_path(storage_path: &std::path::Path, provider: Provider, id: &str) -> PathBuf {
+fn cover_cache_path(
+    storage_path: &std::path::Path,
+    provider: Provider,
+    id: &str,
+    cover_url: &str,
+) -> PathBuf {
     let safe_id = id
         .chars()
         .map(|ch| {
@@ -1196,11 +1679,25 @@ fn cover_cache_path(storage_path: &std::path::Path, provider: Provider, id: &str
             }
         })
         .collect::<String>();
+    // The source URL is part of the cache key: when a connector rotates its
+    // artwork the old file is simply no longer requested.
+    let url_hash = fnv1a_64(cover_url.as_bytes());
     storage_path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("covers")
-        .join(format!("{}-{safe_id}.webp", provider.id()))
+        .join(format!("{}-{safe_id}-{url_hash:016x}.webp", provider.id()))
+}
+
+/// Stable FNV-1a hash. Used for cache keys and ETags; a crate dependency would
+/// be overkill for a non-cryptographic 64-bit digest.
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 fn cover_cache_stats(storage_path: &std::path::Path) -> (usize, u64) {
@@ -1254,7 +1751,7 @@ async fn search_manga(
     }
     let _gate = state.request_gate.lock().await;
     if params.provider == Provider::WeebCentral {
-        tokio::time::sleep(provider_delay(&state.config, params.provider)).await;
+        tokio::time::sleep(provider_delay(&state, params.provider).await).await;
         let url = match Url::parse_with_params(
             "https://weebcentral.com/search/data",
             &[
@@ -1323,7 +1820,7 @@ async fn search_manga(
     }
 
     if params.provider == Provider::MangaPill {
-        tokio::time::sleep(provider_delay(&state.config, params.provider)).await;
+        tokio::time::sleep(provider_delay(&state, params.provider).await).await;
         let manga = match crate::mangapill::search(&state.client, query, 32).await {
             Ok(results) => results,
             Err(error) => {
@@ -1361,7 +1858,7 @@ async fn search_manga(
     }
 
     if params.provider == Provider::MangaDot {
-        tokio::time::sleep(provider_delay(&state.config, params.provider)).await;
+        tokio::time::sleep(provider_delay(&state, params.provider).await).await;
         let mangas = match mangadot::search(&state.client, query, 32).await {
             Ok(results) => results,
             Err(error) => {
@@ -1396,6 +1893,7 @@ async fn search_manga(
     }
 
     // MangaDex cover artwork is intentionally not returned to the browser.
+    tokio::time::sleep(provider_delay(&state, Provider::MangaDex).await).await;
     let manga = match mangadex::search(&state.client, query, 32).await {
         Ok(results) => results,
         Err(error) => {
@@ -1527,18 +2025,25 @@ async fn update_bookmark_destination(
     if !is_selectable_destination(&state, input.destination.as_deref()).await {
         return json_error(StatusCode::BAD_REQUEST, "Destination indisponible.");
     }
-    let mut bookmarks = state.bookmarks.lock().await;
-    let Some(index) = bookmarks.iter().position(|bookmark| {
-        bookmark.provider == provider
-            && provider_series_id(provider, &bookmark.url).is_ok_and(|value| value == id)
-    }) else {
-        return json_error(StatusCode::NOT_FOUND, "Manga introuvable.");
+    let write_guard = state.write_lock.lock().await;
+    let (index, previous, snapshot) = {
+        let mut bookmarks = state.bookmarks.lock().await;
+        let Some(index) = bookmarks.iter().position(|bookmark| {
+            bookmark.provider == provider
+                && provider_series_id(provider, &bookmark.url).is_ok_and(|value| value == id)
+        }) else {
+            return json_error(StatusCode::NOT_FOUND, "Manga introuvable.");
+        };
+        let previous = std::mem::replace(&mut bookmarks[index].destination, input.destination);
+        (index, previous, bookmarks.clone())
     };
-    let previous = std::mem::replace(&mut bookmarks[index].destination, input.destination);
-    if let Err(error) = write_bookmarks(&state.storage_path, &bookmarks) {
-        bookmarks[index].destination = previous;
+    if let Err(error) = persist_bookmarks(&state, snapshot).await {
+        if let Some(bookmark) = state.bookmarks.lock().await.get_mut(index) {
+            bookmark.destination = previous;
+        }
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
     }
+    drop(write_guard);
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -1574,39 +2079,45 @@ async fn add_bookmark(
     if !is_selectable_destination(&state, input.destination.as_deref()).await {
         return json_error(StatusCode::BAD_REQUEST, "Destination indisponible.");
     }
-    let mut bookmarks = state.bookmarks.lock().await;
-    if bookmarks.iter().any(|bookmark| {
-        bookmark.provider == input.provider
-            && provider_series_id(bookmark.provider, &bookmark.url)
-                .ok()
-                .as_deref()
-                == Some(id.as_str())
-    }) {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"error":"manga déjà suivi"})),
-        )
-            .into_response();
-    }
-    let bookmark = Bookmark {
-        title: title.to_owned(),
-        url: url.to_string(),
-        provider: input.provider,
-        latest: String::new(),
-        latest_id: String::new(),
-        latest_date: String::new(),
-        cover_url,
-        destination: input.destination,
+    let write_guard = state.write_lock.lock().await;
+    let (bookmark, snapshot) = {
+        let mut bookmarks = state.bookmarks.lock().await;
+        if bookmarks.iter().any(|bookmark| {
+            bookmark.provider == input.provider
+                && provider_series_id(bookmark.provider, &bookmark.url)
+                    .ok()
+                    .as_deref()
+                    == Some(id.as_str())
+        }) {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"error":"manga déjà suivi"})),
+            )
+                .into_response();
+        }
+        let bookmark = Bookmark {
+            title: title.to_owned(),
+            url: url.to_string(),
+            provider: input.provider,
+            latest: String::new(),
+            latest_id: String::new(),
+            latest_downloaded_id: String::new(),
+            latest_date: String::new(),
+            cover_url,
+            destination: input.destination,
+        };
+        bookmarks.push(bookmark.clone());
+        (bookmark, bookmarks.clone())
     };
-    bookmarks.push(bookmark.clone());
-    if let Err(error) = write_bookmarks(&state.storage_path, &bookmarks) {
-        bookmarks.pop();
+    if let Err(error) = persist_bookmarks(&state, snapshot).await {
+        state.bookmarks.lock().await.pop();
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error":error.to_string()})),
         )
             .into_response();
     }
+    drop(write_guard);
     (StatusCode::CREATED, Json(bookmark)).into_response()
 }
 
@@ -1622,41 +2133,49 @@ async fn merge_bookmarks(
     state: &AppState,
     entries: impl IntoIterator<Item = Bookmark>,
 ) -> Result<BookmarkMerge> {
-    let mut bookmarks = state.bookmarks.lock().await;
-    let previous_len = bookmarks.len();
-    let mut known = bookmarks
-        .iter()
-        .filter_map(|bookmark| {
-            let id = provider_series_id(bookmark.provider, &bookmark.url).ok()?;
-            Some((bookmark.provider, id))
-        })
-        .collect::<std::collections::HashSet<_>>();
-    let mut report = BookmarkMerge::default();
-    for mut bookmark in entries {
-        let Ok(id) = provider_series_id(bookmark.provider, &bookmark.url) else {
-            report.invalid += 1;
-            continue;
-        };
-        let title = bookmark.title.trim();
-        if title.is_empty() || title.len() > 500 {
-            report.invalid += 1;
-            continue;
+    let write_guard = state.write_lock.lock().await;
+    let (previous_len, mut report, snapshot) = {
+        let mut bookmarks = state.bookmarks.lock().await;
+        let previous_len = bookmarks.len();
+        let mut known = bookmarks
+            .iter()
+            .filter_map(|bookmark| {
+                let id = provider_series_id(bookmark.provider, &bookmark.url).ok()?;
+                Some((bookmark.provider, id))
+            })
+            .collect::<std::collections::HashSet<_>>();
+        let mut report = BookmarkMerge::default();
+        for mut bookmark in entries {
+            let Ok(id) = provider_series_id(bookmark.provider, &bookmark.url) else {
+                report.invalid += 1;
+                continue;
+            };
+            let title = bookmark.title.trim();
+            if title.is_empty() || title.len() > 500 {
+                report.invalid += 1;
+                continue;
+            }
+            if !known.insert((bookmark.provider, id)) {
+                report.duplicates += 1;
+                continue;
+            }
+            bookmark.title = title.to_owned();
+            migrate_bookmark_markers(&mut bookmark);
+            bookmarks.push(bookmark);
+            report.imported += 1;
         }
-        if !known.insert((bookmark.provider, id)) {
-            report.duplicates += 1;
-            continue;
+        if report.imported == 0 {
+            report.total = bookmarks.len();
+            return Ok(report);
         }
-        bookmark.title = title.to_owned();
-        bookmarks.push(bookmark);
-        report.imported += 1;
+        (previous_len, report, bookmarks.clone())
+    };
+    if let Err(error) = persist_bookmarks(state, snapshot).await {
+        state.bookmarks.lock().await.truncate(previous_len);
+        return Err(error);
     }
-    if report.imported > 0 {
-        if let Err(error) = write_bookmarks(&state.storage_path, &bookmarks) {
-            bookmarks.truncate(previous_len);
-            return Err(error);
-        }
-    }
-    report.total = bookmarks.len();
+    drop(write_guard);
+    report.total = previous_len + report.imported;
     Ok(report)
 }
 
@@ -1839,24 +2358,29 @@ async fn remove_bookmark_inner(state: &AppState, provider: Provider, id: &str) -
     } else {
         return StatusCode::BAD_REQUEST;
     };
-    let mut bookmarks = state.bookmarks.lock().await;
-    let previous = bookmarks.clone();
-    let before = bookmarks.len();
-    bookmarks.retain(|bookmark| {
-        bookmark.provider != provider
-            || provider_series_id(bookmark.provider, &bookmark.url)
-                .ok()
-                .as_deref()
-                != Some(id.as_str())
-    });
-    if before == bookmarks.len() {
-        return StatusCode::NOT_FOUND;
-    }
-    if let Err(error) = write_bookmarks(&state.storage_path, &bookmarks) {
-        *bookmarks = previous;
+    let write_guard = state.write_lock.lock().await;
+    let (previous, snapshot) = {
+        let mut bookmarks = state.bookmarks.lock().await;
+        let previous = bookmarks.clone();
+        let before = bookmarks.len();
+        bookmarks.retain(|bookmark| {
+            bookmark.provider != provider
+                || provider_series_id(bookmark.provider, &bookmark.url)
+                    .ok()
+                    .as_deref()
+                    != Some(id.as_str())
+        });
+        if before == bookmarks.len() {
+            return StatusCode::NOT_FOUND;
+        }
+        (previous, bookmarks.clone())
+    };
+    if let Err(error) = persist_bookmarks(state, snapshot).await {
+        *state.bookmarks.lock().await = previous;
         eprintln!("could not save removed bookmark: {error:#}");
         return StatusCode::INTERNAL_SERVER_ERROR;
     }
+    drop(write_guard);
     StatusCode::NO_CONTENT
 }
 
@@ -1889,8 +2413,8 @@ fn normalize_uuid(value: &str) -> Result<String> {
 }
 
 /// A dashboard request can opt into downloading found chapters for this run.
-/// The server setting or an explicit `download: true` enables it; `download: false`
-/// can scope a check down but never silently overrides `RUSTYNEKO_AUTO_DOWNLOAD`.
+/// The server setting enables it by default; an explicit `download: false`
+/// disables it for this check only, while `download: true` opts in.
 #[derive(Deserialize, Default)]
 struct CheckRequest {
     #[serde(default)]
@@ -1919,26 +2443,83 @@ async fn check_bookmarks(
             }
         }
     };
-    let snapshot = {
-        let mut progress = state.check_progress.lock().await;
-        if progress.active {
-            return (StatusCode::ACCEPTED, Json(progress.clone())).into_response();
-        }
-        let series_total = state.bookmarks.lock().await.len();
-        *progress = CheckProgress {
-            active: true,
-            series_checked: 0,
-            series_total,
-            chapters_checked: 0,
-            last_report: None,
-        };
-        progress.clone()
+    // Claim the single-flight slot before publishing progress so a second
+    // request (or the scheduler) sees an active check and does not start one.
+    let Some(lease) = state.check_slot.try_acquire() else {
+        let progress = state.check_progress.lock().await.clone();
+        return (StatusCode::ACCEPTED, Json(progress)).into_response();
     };
+    let snapshot = begin_check_progress(&state).await;
     let bg_state = state.clone();
     tokio::spawn(async move {
-        let _ = perform_check(&bg_state, opt_in).await;
+        execute_check(&bg_state, opt_in, lease).await;
     });
     (StatusCode::ACCEPTED, Json(snapshot)).into_response()
+}
+
+/// Publish a fresh progress snapshot for a check that just claimed the slot.
+async fn begin_check_progress(state: &AppState) -> CheckProgress {
+    let series_total = state.bookmarks.lock().await.len();
+    let mut progress = state.check_progress.lock().await;
+    *progress = CheckProgress {
+        active: true,
+        series_checked: 0,
+        series_total,
+        chapters_checked: 0,
+        last_report: None,
+    };
+    progress.clone()
+}
+
+/// Run one check if the slot is free. Returns `None` when another check (for
+/// example the dashboard button) already owns it.
+async fn run_check_once(state: &AppState, auto_download: Option<bool>) -> Option<CheckReport> {
+    let lease = state.check_slot.try_acquire()?;
+    begin_check_progress(state).await;
+    Some(execute_check(state, auto_download, lease).await)
+}
+
+/// Run a check that already owns the slot and always publish its final state,
+/// including when the worker panics. The lease's `Drop` releases the slot.
+async fn execute_check(
+    state: &AppState,
+    auto_download: Option<bool>,
+    lease: CheckLease,
+) -> CheckReport {
+    let worker_state = state.clone();
+    execute_check_with(state, lease, move || async move {
+        perform_check(&worker_state, auto_download).await
+    })
+    .await
+}
+
+/// Worker isolation seam: `tokio::spawn` turns a panic into a `JoinError` so
+/// `active` can be cleared and an error report published.
+async fn execute_check_with<F, Fut>(state: &AppState, lease: CheckLease, worker: F) -> CheckReport
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = CheckReport> + Send + 'static,
+{
+    let report = match tokio::spawn(worker()).await {
+        Ok(report) => report,
+        Err(error) => {
+            let detail = if error.is_panic() {
+                "check task panicked"
+            } else {
+                "check task cancelled"
+            };
+            let mut report = CheckReport::default();
+            report.errors.push(format!("{detail}: {error}"));
+            report
+        }
+    };
+    {
+        let mut progress = state.check_progress.lock().await;
+        progress.active = false;
+        progress.last_report = Some(report.clone());
+    }
+    drop(lease);
+    report
 }
 
 async fn check_progress(State(state): State<AppState>) -> Json<CheckProgress> {
@@ -1949,28 +2530,18 @@ async fn downloads(State(state): State<AppState>) -> Json<Vec<ActiveDownload>> {
     Json(state.downloads.lock().await.clone())
 }
 
+/// Inspect every bookmark once. This runs inside the single-flight worker; the
+/// caller owns the check lease and the progress bookkeeping.
 async fn perform_check(state: &AppState, auto_download: Option<bool>) -> CheckReport {
-    let auto_download = auto_download.unwrap_or(state.config.auto_download);
-    let _request_gate = state.request_gate.lock().await;
+    let configured_auto = state.settings.lock().await.auto_download;
+    let auto_download = auto_download.unwrap_or(configured_auto);
     let mut list = state.bookmarks.lock().await.clone();
-    {
-        let mut progress = state.check_progress.lock().await;
-        *progress = CheckProgress {
-            active: true,
-            series_checked: 0,
-            series_total: list.len(),
-            chapters_checked: 0,
-            last_report: None,
-        };
-    }
-    let mut report = CheckReport {
-        updated: 0,
-        unchanged: 0,
-        initialized: 0,
-        downloaded: 0,
-        errors: Vec::new(),
-    };
+    let mut report = CheckReport::default();
     for (index, bookmark) in list.iter_mut().enumerate() {
+        if state.shutdown.load(Ordering::Acquire) {
+            report.errors.push("shutting down".to_owned());
+            break;
+        }
         set_activity(
             state,
             &bookmark.title,
@@ -1980,7 +2551,7 @@ async fn perform_check(state: &AppState, auto_download: Option<bool>) -> CheckRe
         )
         .await;
         if index > 0 {
-            tokio::time::sleep(provider_delay(&state.config, bookmark.provider)).await;
+            tokio::time::sleep(provider_delay(state, bookmark.provider).await).await;
         }
         let series_id = match provider_series_id(bookmark.provider, &bookmark.url) {
             Ok(id) => id,
@@ -2013,57 +2584,68 @@ async fn perform_check(state: &AppState, auto_download: Option<bool>) -> CheckRe
         if let Some(published_at) = newest.published_at.as_deref() {
             bookmark.latest_date = published_at.to_owned();
         }
-        bookmark.latest_id = bookmark.provider.chapter_marker(&bookmark.latest_id);
-        if bookmark.latest_id.is_empty() {
-            bookmark.latest_id = newest.id.clone();
-            bookmark.latest = newest.title.clone();
-            report.initialized += 1;
-            set_activity(
-                state,
-                &bookmark.title,
-                &newest.title,
-                "initialized",
-                "Référence initialisée, historique ignoré",
-            )
-            .await;
-            continue;
-        }
-        if bookmark.latest_id == newest.id {
-            report.unchanged += 1;
-            set_activity(
-                state,
-                &bookmark.title,
-                &newest.title,
-                "up-to-date",
-                "Aucun nouveau chapitre",
-            )
-            .await;
-            continue;
-        }
-        let Some(old_index) = chapters
-            .iter()
-            .position(|chapter| chapter.id == bookmark.latest_id)
-        else {
-            // The marker disappeared from the source; reset to latest but never
-            // treat the entire back catalogue as fresh chapters.
-            bookmark.latest_id = newest.id.clone();
-            bookmark.latest = newest.title.clone();
-            report.errors.push(format!(
-                "{}: chapter marker was unavailable; baseline reset without downloading history",
-                bookmark.title
-            ));
-            set_activity(
-                state,
-                &bookmark.title,
-                &newest.title,
-                "warning",
-                "Marqueur introuvable, référence réinitialisée sans historique",
-            )
-            .await;
-            continue;
+        let plan = plan_check(bookmark, &chapters);
+        let new_chapters = match plan {
+            CheckPlan::Initialized => {
+                report.initialized += 1;
+                set_activity(
+                    state,
+                    &bookmark.title,
+                    &newest.title,
+                    "initialized",
+                    "Référence initialisée, historique ignoré",
+                )
+                .await;
+                continue;
+            }
+            CheckPlan::Unchanged => {
+                report.unchanged += 1;
+                set_activity(
+                    state,
+                    &bookmark.title,
+                    &newest.title,
+                    "up-to-date",
+                    "Aucun nouveau chapitre",
+                )
+                .await;
+                continue;
+            }
+            CheckPlan::Reset => {
+                // The marker disappeared from the source; reset to latest but
+                // never treat the entire back catalogue as fresh chapters.
+                report.errors.push(format!(
+                    "{}: chapter marker was unavailable; baseline reset without downloading history",
+                    bookmark.title
+                ));
+                set_activity(
+                    state,
+                    &bookmark.title,
+                    &newest.title,
+                    "warning",
+                    "Marqueur introuvable, référence réinitialisée sans historique",
+                )
+                .await;
+                continue;
+            }
+            CheckPlan::Recovered(chapters) => {
+                report.errors.push(format!(
+                    "{}: download marker unavailable; recovered from the last seen chapter",
+                    bookmark.title
+                ));
+                set_activity(
+                    state,
+                    &bookmark.title,
+                    &newest.title,
+                    "warning",
+                    "Marqueur de téléchargement introuvable, reprise depuis le dernier chapitre vu",
+                )
+                .await;
+                chapters
+            }
+            CheckPlan::NewChapters(chapters) => chapters,
         };
-        let mut new_chapters = chapters[..old_index].to_vec();
-        new_chapters.reverse(); // oldest first, preserving reading order
+        let latest_was_newest = bookmark.latest_id == newest.id;
+        let downloaded_before = report.downloaded;
         let mut completed = true;
         if auto_download {
             let mut download_state = state.clone();
@@ -2074,19 +2656,43 @@ async fn perform_check(state: &AppState, auto_download: Option<bool>) -> CheckRe
                         bookmark.title,
                         path.display()
                     ));
+                    // The chapter was still seen; only the download marker stays
+                    // behind so the next check retries from here.
+                    record_check_outcome(bookmark, newest, auto_download, false);
+                    set_activity(
+                        state,
+                        &bookmark.title,
+                        &newest.title,
+                        "retry",
+                        "Destination indisponible : le prochain contrôle réessaiera",
+                    )
+                    .await;
                     continue;
                 };
                 download_state.config.download_dir = root;
             }
             for chapter in &new_chapters {
-                if crate::archive::has_downloaded_chapter(
-                    &download_state.config.download_dir,
-                    bookmark.provider.id(),
-                    &series_id,
-                    &bookmark.title,
-                    &chapter.title,
-                    &chapter.id,
-                ) {
+                let already_downloaded = {
+                    let download_dir = download_state.config.download_dir.clone();
+                    let provider_id = bookmark.provider.id();
+                    let series_id = series_id.clone();
+                    let series_title = bookmark.title.clone();
+                    let chapter_title = chapter.title.clone();
+                    let chapter_id = chapter.id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::archive::has_downloaded_chapter(
+                            &download_dir,
+                            provider_id,
+                            &series_id,
+                            &series_title,
+                            &chapter_title,
+                            &chapter_id,
+                        )
+                    })
+                    .await
+                    .unwrap_or(false)
+                };
+                if already_downloaded {
                     set_activity(
                         state,
                         &bookmark.title,
@@ -2137,18 +2743,31 @@ async fn perform_check(state: &AppState, auto_download: Option<bool>) -> CheckRe
                 }
             }
         }
+        record_check_outcome(bookmark, newest, auto_download, completed);
         if completed {
-            bookmark.latest_id = newest.id.clone();
-            bookmark.latest = newest.title.clone();
-            report.updated += 1;
-            set_activity(
-                state,
-                &bookmark.title,
-                &newest.title,
-                "updated",
-                format!("{} nouveau(x) chapitre(s)", new_chapters.len()),
-            )
-            .await;
+            if latest_was_newest && report.downloaded == downloaded_before {
+                // Only the download marker was behind (auto-download was off):
+                // nothing new was seen and nothing was fetched this run.
+                report.unchanged += 1;
+                set_activity(
+                    state,
+                    &bookmark.title,
+                    &newest.title,
+                    "up-to-date",
+                    "Aucun nouveau chapitre",
+                )
+                .await;
+            } else {
+                report.updated += 1;
+                set_activity(
+                    state,
+                    &bookmark.title,
+                    &newest.title,
+                    "updated",
+                    format!("{} nouveau(x) chapitre(s)", new_chapters.len()),
+                )
+                .await;
+            }
         } else {
             set_activity(
                 state,
@@ -2160,29 +2779,111 @@ async fn perform_check(state: &AppState, auto_download: Option<bool>) -> CheckRe
             .await;
         }
     }
-    {
+    let write_guard = state.write_lock.lock().await;
+    let snapshot = {
         let mut current = state.bookmarks.lock().await;
         for updated in &list {
             if let Some(target) = current.iter_mut().find(|bookmark| {
                 bookmark.provider == updated.provider && bookmark.url == updated.url
             }) {
                 target.latest_id = updated.latest_id.clone();
+                target.latest_downloaded_id = updated.latest_downloaded_id.clone();
                 target.latest = updated.latest.clone();
                 target.latest_date = updated.latest_date.clone();
             }
         }
-        if let Err(error) = write_bookmarks(&state.storage_path, &current) {
-            report
-                .errors
-                .push(format!("could not save bookmarks: {error}"));
-        }
+        current.clone()
+    };
+    if let Err(error) = persist_bookmarks(state, snapshot).await {
+        // Keep the in-memory markers: the next check must not lose the
+        // chapters it just saw, even when the disk write failed.
+        report
+            .errors
+            .push(format!("could not save bookmarks: {error}"));
     }
-    {
-        let mut progress = state.check_progress.lock().await;
-        progress.active = false;
-        progress.last_report = Some(report.clone());
-    }
+    drop(write_guard);
     report
+}
+
+/// What a check should do with one bookmark after listing its chapters.
+enum CheckPlan {
+    /// First run: both markers were seeded to the newest chapter.
+    Initialized,
+    /// Both the last-seen and last-downloaded markers already point at the top.
+    Unchanged,
+    /// The previous marker vanished from the source and was reset safely.
+    Reset,
+    /// The download marker vanished but the seen marker is still present:
+    /// recover from the seen marker instead of losing newer chapters.
+    Recovered(Vec<RemoteChapter>),
+    /// Chapters between the download marker and the newest one, oldest first.
+    NewChapters(Vec<RemoteChapter>),
+}
+
+/// Compare the bookmarks' markers with the remote chapter list without doing
+/// any network or disk work. `chapters` must be newest-first and non-empty.
+fn plan_check(bookmark: &mut Bookmark, chapters: &[RemoteChapter]) -> CheckPlan {
+    let newest = &chapters[0];
+    bookmark.latest_id = bookmark.provider.chapter_marker(&bookmark.latest_id);
+    bookmark.latest_downloaded_id = bookmark
+        .provider
+        .chapter_marker(&bookmark.latest_downloaded_id);
+    if bookmark.latest_id.is_empty() {
+        // First successful listing: ignore the whole back catalogue, including
+        // when auto-download is enabled later.
+        bookmark.latest_id = newest.id.clone();
+        bookmark.latest_downloaded_id = newest.id.clone();
+        bookmark.latest = newest.title.clone();
+        return CheckPlan::Initialized;
+    }
+    if bookmark.latest_downloaded_id.is_empty() {
+        // Legacy bookmark that predates the download marker: the last seen
+        // chapter is the safe baseline.
+        bookmark.latest_downloaded_id = bookmark.latest_id.clone();
+    }
+    if bookmark.latest_id == newest.id && bookmark.latest_downloaded_id == newest.id {
+        return CheckPlan::Unchanged;
+    }
+    let Some(old_index) = chapters
+        .iter()
+        .position(|chapter| chapter.id == bookmark.latest_downloaded_id)
+    else {
+        // The download marker disappeared. If the last seen chapter is still
+        // available, use it as the recovery point so chapters newer than it
+        // are not lost. The older pending gap is unrecoverable, but reported.
+        if let Some(seen_index) = chapters
+            .iter()
+            .position(|chapter| chapter.id == bookmark.latest_id)
+        {
+            bookmark.latest_downloaded_id = bookmark.latest_id.clone();
+            let mut recovered = chapters[..seen_index].to_vec();
+            recovered.reverse();
+            return CheckPlan::Recovered(recovered);
+        }
+        bookmark.latest_id = newest.id.clone();
+        bookmark.latest_downloaded_id = newest.id.clone();
+        bookmark.latest = newest.title.clone();
+        return CheckPlan::Reset;
+    };
+    let mut new_chapters = chapters[..old_index].to_vec();
+    new_chapters.reverse(); // oldest first, preserving reading order
+    CheckPlan::NewChapters(new_chapters)
+}
+
+/// `latest_id` always follows the newest chapter (seen). The download marker
+/// only moves once every pending chapter was handled successfully and downloads
+/// were enabled for this run.
+fn record_check_outcome(
+    bookmark: &mut Bookmark,
+    newest: &RemoteChapter,
+    auto_download: bool,
+    completed: bool,
+) {
+    bookmark.latest_id = newest.id.clone();
+    bookmark.latest = newest.title.clone();
+    if auto_download && completed {
+        bookmark.latest_downloaded_id = newest.id.clone();
+    }
 }
 
 async fn load_remote_chapters(
@@ -2190,6 +2891,10 @@ async fn load_remote_chapters(
     bookmark: &Bookmark,
     series_id: &str,
 ) -> Result<Vec<RemoteChapter>> {
+    // Only the chapter listing shares the global request gate. Chapter page
+    // downloads pace themselves and must not block searches or cover fetches
+    // for the whole duration of a check.
+    let _gate = state.request_gate.lock().await;
     match bookmark.provider {
         Provider::WeebCentral => {
             let series_url = Url::parse(&bookmark.url)?;
@@ -2218,10 +2923,14 @@ async fn load_remote_chapters(
             })
         }
         Provider::MangaDex => {
+            let mangadex_language = {
+                let settings = state.settings.lock().await;
+                settings.mangadex_language_opt().map(str::to_owned)
+            };
             let chapters = mangadex::list_chapters(
                 &state.client,
                 series_id,
-                state.config.mangadex_language.as_deref(),
+                mangadex_language.as_deref(),
             )
             .await?;
             Ok(chapters
@@ -2292,18 +3001,29 @@ async fn set_activity(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let mut activity = state.activity.lock().await;
-    activity.insert(
-        0,
-        ActivityItem {
-            series: series.to_owned(),
-            chapter: chapter.to_owned(),
-            state: status.to_owned(),
-            detail: detail.into(),
-            updated_at,
-        },
-    );
-    activity.truncate(80);
+    let snapshot = {
+        let mut activity = state.activity.lock().await;
+        activity.insert(
+            0,
+            ActivityItem {
+                series: series.to_owned(),
+                chapter: chapter.to_owned(),
+                state: status.to_owned(),
+                detail: detail.into(),
+                updated_at,
+            },
+        );
+        activity.truncate(80);
+        activity.clone()
+    };
+    if state
+        .storage_path
+        .parent()
+        .is_some_and(|parent| !parent.as_os_str().is_empty())
+    {
+        let path = state.storage_path.with_file_name("activity.json");
+        let _ = tokio::task::spawn_blocking(move || write_json(&path, &snapshot)).await;
+    }
 }
 
 fn is_disallowed_download_ip(ip: IpAddr) -> bool {
@@ -2443,7 +3163,7 @@ async fn download_chapter_inner(
         .url
         .as_ref()
         .context("WeebCentral chapter URL missing")?;
-    tokio::time::sleep(provider_delay(&state.config, provider)).await;
+    tokio::time::sleep(provider_delay(state, provider).await).await;
     let mut images_url = chapter_url.clone();
     images_url
         .path_segments_mut()
@@ -2470,24 +3190,24 @@ async fn download_chapter_inner(
         image_urls.len()
     );
 
+    let export_cbz = state.settings.lock().await.export_cbz;
     let final_directory = chapter_directory(state, series_title, &chapter.title, &chapter.id);
-    let staging = state
-        .config
-        .export_cbz
-        .then(tempfile::tempdir)
-        .transpose()?;
+    let staging = staging_tempdir_for(export_cbz, &state.config.staging_dir)?;
     let chapter_dir = staging
         .as_ref()
         .map(|directory| directory.path().to_owned())
         .unwrap_or_else(|| final_directory.clone());
     fs::create_dir_all(&chapter_dir)
         .with_context(|| format!("create {}", chapter_dir.display()))?;
-    if !state.config.export_cbz {
+    if !export_cbz {
         let _ = tokio::fs::remove_file(chapter_dir.join(".complete")).await;
     }
     tokio::fs::write(chapter_dir.join(".in-progress"), b"downloading").await?;
     for (index, image_url) in image_urls.iter().enumerate() {
-        tokio::time::sleep(provider_delay(&state.config, provider)).await;
+        if state.shutdown.load(Ordering::Acquire) {
+            bail!("shutting down");
+        }
+        tokio::time::sleep(provider_delay(state, provider).await).await;
         let (bytes, extension) =
             fetch_page_bytes(state, image_url, chapter_url.as_str(), provider, index).await?;
         let page_path = chapter_dir.join(format!("{:03}.{extension}", index + 1));
@@ -2503,7 +3223,7 @@ async fn download_chapter_inner(
         )
         .await;
     }
-    if state.config.export_cbz {
+    if export_cbz {
         let archive_path = crate::archive::chapter_archive_path(&final_directory);
         let cbz_dir = chapter_dir.clone();
         let series_title = series_title.to_owned();
@@ -2515,8 +3235,6 @@ async fn download_chapter_inner(
         })
         .await
         .context("join CBZ publication task")??;
-    }
-    if state.config.export_cbz {
         return Ok(());
     }
     tokio::fs::write(chapter_dir.join(".complete"), b"ok").await?;
@@ -2533,7 +3251,7 @@ async fn download_mangapill_chapter(
         .url
         .as_ref()
         .context("MangaPill chapter URL missing")?;
-    tokio::time::sleep(provider_delay(&state.config, Provider::MangaPill)).await;
+    tokio::time::sleep(provider_delay(state, Provider::MangaPill).await).await;
     let page_urls = crate::mangapill::page_urls(&state.client, chapter_url.as_str()).await?;
     anyhow::ensure!(
         !page_urls.is_empty(),
@@ -2545,12 +3263,9 @@ async fn download_mangapill_chapter(
         page_urls.len()
     );
 
+    let export_cbz = state.settings.lock().await.export_cbz;
     let final_directory = chapter_directory(state, series_title, &remote.title, &remote.id);
-    let staging = state
-        .config
-        .export_cbz
-        .then(tempfile::tempdir)
-        .transpose()?;
+    let staging = staging_tempdir_for(export_cbz, &state.config.staging_dir)?;
     let chapter_dir = staging
         .as_ref()
         .map(|directory| directory.path().to_owned())
@@ -2558,14 +3273,17 @@ async fn download_mangapill_chapter(
     fs::create_dir_all(&chapter_dir)
         .with_context(|| format!("create {}", chapter_dir.display()))?;
     let complete_marker = chapter_dir.join(".complete");
-    if !state.config.export_cbz {
+    if !export_cbz {
         let _ = tokio::fs::remove_file(&complete_marker).await;
     }
     let progress_marker = chapter_dir.join(".in-progress");
     tokio::fs::write(&progress_marker, b"downloading").await?;
 
     for (index, page_url) in page_urls.iter().enumerate() {
-        tokio::time::sleep(provider_delay(&state.config, Provider::MangaPill)).await;
+        if state.shutdown.load(Ordering::Acquire) {
+            bail!("shutting down");
+        }
+        tokio::time::sleep(provider_delay(state, Provider::MangaPill).await).await;
         let (bytes, extension) = fetch_page_bytes(
             state,
             page_url,
@@ -2588,7 +3306,7 @@ async fn download_mangapill_chapter(
         .await;
     }
 
-    if state.config.export_cbz {
+    if export_cbz {
         let archive_path = crate::archive::chapter_archive_path(&final_directory);
         let cbz_dir = chapter_dir.clone();
         let series_title = series_title.to_owned();
@@ -2600,8 +3318,6 @@ async fn download_mangapill_chapter(
         })
         .await
         .context("join CBZ publication task")??;
-    }
-    if state.config.export_cbz {
         return Ok(());
     }
     tokio::fs::write(&complete_marker, b"ok").await?;
@@ -2618,7 +3334,7 @@ async fn download_mangadot_chapter(
         .url
         .as_ref()
         .context("MangaDot chapter URL missing")?;
-    tokio::time::sleep(provider_delay(&state.config, Provider::MangaDot)).await;
+    tokio::time::sleep(provider_delay(state, Provider::MangaDot).await).await;
     let page_urls = mangadot::page_urls(&state.client, chapter_url.as_str()).await?;
     anyhow::ensure!(!page_urls.is_empty(), "MangaDot chapter has no page images");
     download_resolved_pages(
@@ -2646,24 +3362,24 @@ async fn download_resolved_pages(
         provider.label(),
         page_urls.len()
     );
+    let export_cbz = state.settings.lock().await.export_cbz;
     let final_directory = chapter_directory(state, series_title, &remote.title, &remote.id);
-    let staging = state
-        .config
-        .export_cbz
-        .then(tempfile::tempdir)
-        .transpose()?;
+    let staging = staging_tempdir_for(export_cbz, &state.config.staging_dir)?;
     let chapter_dir = staging
         .as_ref()
         .map(|directory| directory.path().to_owned())
         .unwrap_or_else(|| final_directory.clone());
     fs::create_dir_all(&chapter_dir)
         .with_context(|| format!("create {}", chapter_dir.display()))?;
-    if !state.config.export_cbz {
+    if !export_cbz {
         let _ = tokio::fs::remove_file(chapter_dir.join(".complete")).await;
     }
     tokio::fs::write(chapter_dir.join(".in-progress"), b"downloading").await?;
-    let delay = provider_delay(&state.config, provider);
+    let delay = provider_delay(state, provider).await;
     for (index, page_url) in page_urls.iter().enumerate() {
+        if state.shutdown.load(Ordering::Acquire) {
+            bail!("shutting down");
+        }
         tokio::time::sleep(delay).await;
         let (bytes, extension) =
             fetch_page_bytes(state, page_url, referer.as_str(), provider, index).await?;
@@ -2681,7 +3397,7 @@ async fn download_resolved_pages(
         .await;
     }
 
-    if state.config.export_cbz {
+    if export_cbz {
         let archive_path = crate::archive::chapter_archive_path(&final_directory);
         let cbz_dir = chapter_dir.clone();
         let series_title = series_title.to_owned();
@@ -2701,8 +3417,8 @@ async fn download_resolved_pages(
 }
 
 /// Per-connector pacing, mirroring the desktop defaults and safety floors.
-fn provider_delay(config: &HeadlessConfig, provider: Provider) -> Duration {
-    Duration::from_millis(config.connector_delays.for_provider(provider))
+async fn provider_delay(state: &AppState, provider: Provider) -> Duration {
+    Duration::from_millis(state.settings.lock().await.delay_for(provider))
 }
 
 async fn download_mangadex_chapter(
@@ -2714,6 +3430,7 @@ async fn download_mangadex_chapter(
         .mangadex
         .as_ref()
         .context("MangaDex chapter metadata missing")?;
+    tokio::time::sleep(provider_delay(state, Provider::MangaDex).await).await;
     let pages = mangadex::chapter_pages(&state.client, &chapter.id).await?;
     anyhow::ensure!(!pages.is_empty(), "MangaDex chapter has no pages");
     anyhow::ensure!(
@@ -2721,24 +3438,24 @@ async fn download_mangadex_chapter(
         "MangaDex chapter has too many pages ({})",
         pages.len()
     );
+    let export_cbz = state.settings.lock().await.export_cbz;
     let final_directory = chapter_directory(state, series_title, &remote.title, &chapter.id);
-    let staging = state
-        .config
-        .export_cbz
-        .then(tempfile::tempdir)
-        .transpose()?;
+    let staging = staging_tempdir_for(export_cbz, &state.config.staging_dir)?;
     let chapter_dir = staging
         .as_ref()
         .map(|directory| directory.path().to_owned())
         .unwrap_or_else(|| final_directory.clone());
     fs::create_dir_all(&chapter_dir)
         .with_context(|| format!("create {}", chapter_dir.display()))?;
-    if !state.config.export_cbz {
+    if !export_cbz {
         let _ = tokio::fs::remove_file(chapter_dir.join(".complete")).await;
     }
     tokio::fs::write(chapter_dir.join(".in-progress"), b"downloading").await?;
     for (index, page_url) in pages.iter().enumerate() {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        if state.shutdown.load(Ordering::Acquire) {
+            bail!("shutting down");
+        }
+        tokio::time::sleep(provider_delay(state, Provider::MangaDex).await).await;
         let (bytes, extension) = fetch_page_bytes(
             state,
             page_url,
@@ -2755,7 +3472,7 @@ async fn download_mangadex_chapter(
         .with_context(|| format!("write MangaDex page {}", index + 1))?;
         update_download_progress(state, series_title, &remote.title, index + 1, pages.len()).await;
     }
-    if state.config.export_cbz {
+    if export_cbz {
         let archive_path = crate::archive::chapter_archive_path(&final_directory);
         let cbz_dir = chapter_dir.clone();
         let series_title = series_title.to_owned();
@@ -2783,8 +3500,6 @@ async fn download_mangadex_chapter(
         })
         .await
         .context("join CBZ publication task")??;
-    }
-    if state.config.export_cbz {
         return Ok(());
     }
     tokio::fs::write(chapter_dir.join(".complete"), b"ok").await?;
@@ -2817,9 +3532,20 @@ fn bookmarks_path() -> PathBuf {
 
 fn read_bookmarks(path: &Path) -> Result<Vec<Bookmark>> {
     let entries = read_list(path)?;
-    decode_saved_series(entries, "/provider")
-        .map(|(bookmarks, _)| bookmarks)
-        .with_context(|| format!("parse {}", path.display()))
+    let (mut bookmarks, _) = decode_saved_series(entries, "/provider")
+        .with_context(|| format!("parse {}", path.display()))?;
+    for bookmark in &mut bookmarks {
+        migrate_bookmark_markers(bookmark);
+    }
+    Ok(bookmarks)
+}
+
+/// Older bookmarks only stored the last chapter seen. Treat it as already
+/// downloaded so enabling auto-download later never grabs the whole backlog.
+fn migrate_bookmark_markers(bookmark: &mut Bookmark) {
+    if bookmark.latest_downloaded_id.is_empty() {
+        bookmark.latest_downloaded_id = bookmark.provider.chapter_marker(&bookmark.latest_id);
+    }
 }
 
 fn read_list<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
@@ -2839,6 +3565,16 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 
 fn write_bookmarks(path: &Path, bookmarks: &[Bookmark]) -> Result<()> {
     write_list(path, bookmarks)
+}
+
+/// Persist a bookmark snapshot on a blocking thread. Callers hold
+/// `state.write_lock`, which serializes mutations with the write without
+/// blocking readers of `state.bookmarks`.
+async fn persist_bookmarks(state: &AppState, snapshot: Vec<Bookmark>) -> Result<()> {
+    let path = state.storage_path.clone();
+    tokio::task::spawn_blocking(move || write_bookmarks(&path, &snapshot))
+        .await
+        .context("join bookmark write task")?
 }
 
 fn write_list<T: Serialize>(path: &Path, items: &[T]) -> Result<()> {
@@ -3228,15 +3964,37 @@ mod library_reader_tests {
         )
         .is_none());
 
+        let url = "https://temp.compsci88.com/covers/example.jpg";
         let path = cover_cache_path(
             std::path::Path::new("/data/bookmarks.json"),
             Provider::WeebCentral,
             "../../series/42",
+            url,
         );
         assert_eq!(
             path,
-            std::path::Path::new("/data/covers/weebcentral-______series_42.webp")
+            std::path::Path::new(&format!(
+                "/data/covers/weebcentral-______series_42-{:016x}.webp",
+                fnv1a_64(url.as_bytes())
+            ))
         );
+    }
+
+    #[test]
+    fn cover_cache_path_is_keyed_by_the_cover_url() {
+        let first = cover_cache_path(
+            std::path::Path::new("/data/bookmarks.json"),
+            Provider::WeebCentral,
+            "01TEST",
+            "https://temp.compsci88.com/covers/first.jpg",
+        );
+        let second = cover_cache_path(
+            std::path::Path::new("/data/bookmarks.json"),
+            Provider::WeebCentral,
+            "01TEST",
+            "https://temp.compsci88.com/covers/second.jpg",
+        );
+        assert_ne!(first, second);
     }
 
     #[test]
@@ -3284,31 +4042,22 @@ mod library_reader_tests {
         assert_eq!(mangadot.provider, Provider::MangaDot);
     }
 
-    #[test]
-    fn provider_delays_match_the_desktop_defaults() {
-        let config = HeadlessConfig {
-            poll_interval: Duration::ZERO,
-            auto_download: false,
-            download_dir: PathBuf::new(),
-            export_cbz: true,
-            request_delay: Duration::ZERO,
-            connector_delays: ConnectorDelays::default(),
-            mangadex_language: Some("en".to_owned()),
-            log_enabled: false,
-            auth_token: None,
-            allowed_hosts: Vec::new(),
-            cookie_secure: false,
-        };
+    #[tokio::test]
+    async fn provider_delays_match_the_desktop_defaults() {
+        let mut state = super::auth_tests::test_state(None);
+        state.config.request_delay = Duration::ZERO;
+        state.config.connector_delays = ConnectorDelays::default();
+        *state.settings.lock().await = RuntimeSettings::from_config(&state.config);
         assert_eq!(
-            provider_delay(&config, Provider::WeebCentral),
+            provider_delay(&state, Provider::WeebCentral).await,
             Duration::from_millis(2_500)
         );
         assert_eq!(
-            provider_delay(&config, Provider::MangaDex),
+            provider_delay(&state, Provider::MangaDex).await,
             Duration::from_millis(1_600)
         );
         assert_eq!(
-            provider_delay(&config, Provider::MangaPill),
+            provider_delay(&state, Provider::MangaPill).await,
             Duration::from_millis(1_200)
         );
     }
@@ -3437,11 +4186,12 @@ mod auth_tests {
     use axum::http::Request;
     use tower::ServiceExt;
 
-    fn test_state(auth_token: Option<&str>) -> AppState {
+    pub(super) fn test_state(auth_token: Option<&str>) -> AppState {
         AppState {
             client: Client::new(),
             cover_client: Client::new(),
             bookmarks: Arc::new(Mutex::new(Vec::new())),
+            write_lock: Arc::new(Mutex::new(())),
             storage_path: PathBuf::from("bookmarks.json"),
             poll_interval: Arc::new(Mutex::new(watch::channel(0).0)),
             destination_roots: Arc::new(Vec::new()),
@@ -3450,6 +4200,7 @@ mod auth_tests {
                 poll_interval: Duration::ZERO,
                 auto_download: false,
                 download_dir: PathBuf::new(),
+                staging_dir: PathBuf::new(),
                 export_cbz: true,
                 request_delay: Duration::from_millis(900),
                 connector_delays: ConnectorDelays::default(),
@@ -3460,9 +4211,13 @@ mod auth_tests {
                 cookie_secure: false,
             },
             request_gate: Arc::new(Mutex::new(())),
+            settings: Arc::new(Mutex::new(RuntimeSettings::default())),
             activity: Arc::new(Mutex::new(Vec::new())),
             check_progress: Arc::new(Mutex::new(CheckProgress::default())),
+            check_slot: CheckSlot::default(),
             downloads: Arc::new(Mutex::new(Vec::new())),
+            next_check_at: Arc::new(Mutex::new(None)),
+            shutdown: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -4082,5 +4837,625 @@ mod auth_tests {
         assert!(validate_auth_config(Some("bad token;with cold"), loopback).is_err());
         assert!(validate_auth_config(Some("short"), public).is_ok());
         assert!(validate_auth_config(Some("0123456789abcdef0123456789abcdef"), public).is_ok());
+    }
+
+    fn remote_chapter(id: &str) -> RemoteChapter {
+        RemoteChapter {
+            id: id.to_owned(),
+            title: format!("Chapter {id}"),
+            url: None,
+            mangadex: None,
+            published_at: None,
+        }
+    }
+
+    fn bookmark_with_markers(latest_id: &str, latest_downloaded_id: &str) -> Bookmark {
+        Bookmark {
+            title: "Series".to_owned(),
+            url: "https://weebcentral.com/series/01TEST/Series".to_owned(),
+            provider: Provider::WeebCentral,
+            latest: String::new(),
+            latest_id: latest_id.to_owned(),
+            latest_downloaded_id: latest_downloaded_id.to_owned(),
+            latest_date: String::new(),
+            cover_url: None,
+            destination: None,
+        }
+    }
+
+    #[test]
+    fn check_slot_allows_only_one_lease() {
+        let slot = CheckSlot::default();
+        let first = slot.try_acquire().expect("first lease should win");
+        assert!(slot.try_acquire().is_none(), "second lease must be refused");
+        drop(first);
+        assert!(slot.try_acquire().is_some(), "slot must be reusable");
+    }
+
+    #[tokio::test]
+    async fn concurrent_checks_run_only_once_and_release_the_slot() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = test_state(None);
+        state.storage_path = directory.path().join("bookmarks.json");
+        let held = state.check_slot.try_acquire().unwrap();
+        assert!(
+            run_check_once(&state, None).await.is_none(),
+            "a running check must make further checks no-ops"
+        );
+        assert!(run_check_once(&state, None).await.is_none());
+        drop(held);
+
+        let report = run_check_once(&state, None)
+            .await
+            .expect("the slot is free again");
+        assert!(report.errors.is_empty());
+        let progress = state.check_progress.lock().await.clone();
+        assert!(!progress.active);
+        assert!(progress.last_report.is_some());
+    }
+
+    #[tokio::test]
+    async fn scheduler_skips_while_a_manual_check_owns_the_slot() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = test_state(None);
+        state.storage_path = directory.path().join("bookmarks.json");
+        let manual = state.check_slot.try_acquire().unwrap();
+        let snapshot = begin_check_progress(&state).await;
+        assert!(snapshot.active);
+
+        assert!(
+            run_check_once(&state, None).await.is_none(),
+            "the scheduler must not start a second check"
+        );
+        let progress = state.check_progress.lock().await.clone();
+        assert!(progress.active, "the manual check is still running");
+        assert_eq!(progress.series_checked, 0);
+        drop(manual);
+    }
+
+    fn panic_on_purpose() -> CheckReport {
+        panic!("simulated check panic");
+    }
+
+    #[tokio::test]
+    async fn panicking_check_clears_active_and_releases_the_slot() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = test_state(None);
+        state.storage_path = directory.path().join("bookmarks.json");
+        let lease = state.check_slot.try_acquire().unwrap();
+        begin_check_progress(&state).await;
+
+        let report = execute_check_with(&state, lease, || async { panic_on_purpose() }).await;
+        assert!(
+            report.errors.iter().any(|error| error.contains("panic")),
+            "a panic must be reported: {:?}",
+            report.errors
+        );
+        let progress = state.check_progress.lock().await.clone();
+        assert!(!progress.active, "active must be reset after a panic");
+        assert!(progress.last_report.is_some());
+        assert!(
+            state.check_slot.try_acquire().is_some(),
+            "the lease must be released after a panic"
+        );
+    }
+
+    #[test]
+    fn auto_download_off_advances_seen_but_not_downloaded() {
+        let chapters = vec![
+            remote_chapter("c3"),
+            remote_chapter("c2"),
+            remote_chapter("c1"),
+        ];
+        let mut bookmark = bookmark_with_markers("c1", "c1");
+        let CheckPlan::NewChapters(gap) = plan_check(&mut bookmark, &chapters) else {
+            panic!("a gap was expected");
+        };
+        assert_eq!(gap.len(), 2);
+        record_check_outcome(&mut bookmark, &chapters[0], false, true);
+        assert_eq!(bookmark.latest_id, "c3");
+        assert_eq!(
+            bookmark.latest_downloaded_id, "c1",
+            "seen advances while the download marker stays put"
+        );
+    }
+
+    #[test]
+    fn enabling_auto_download_catches_up_the_seen_gap() {
+        let chapters = vec![
+            remote_chapter("c3"),
+            remote_chapter("c2"),
+            remote_chapter("c1"),
+        ];
+        let mut bookmark = bookmark_with_markers("c1", "c1");
+        assert!(matches!(
+            plan_check(&mut bookmark, &chapters),
+            CheckPlan::NewChapters(_)
+        ));
+        record_check_outcome(&mut bookmark, &chapters[0], false, true);
+        assert_eq!(bookmark.latest_id, "c3");
+        assert_eq!(bookmark.latest_downloaded_id, "c1");
+
+        let CheckPlan::NewChapters(gap) = plan_check(&mut bookmark, &chapters) else {
+            panic!("enabling downloads must expose the gap");
+        };
+        assert_eq!(
+            gap.iter()
+                .map(|chapter| chapter.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c2", "c3"]
+        );
+        record_check_outcome(&mut bookmark, &chapters[0], true, true);
+        assert_eq!(bookmark.latest_id, "c3");
+        assert_eq!(bookmark.latest_downloaded_id, "c3");
+    }
+
+    #[test]
+    fn partial_download_failure_keeps_the_resume_marker() {
+        let chapters = vec![
+            remote_chapter("c3"),
+            remote_chapter("c2"),
+            remote_chapter("c1"),
+        ];
+        let mut bookmark = bookmark_with_markers("c1", "c1");
+        let CheckPlan::NewChapters(_) = plan_check(&mut bookmark, &chapters) else {
+            panic!("a gap was expected");
+        };
+        record_check_outcome(&mut bookmark, &chapters[0], true, false);
+        assert_eq!(bookmark.latest_id, "c3");
+        assert_eq!(bookmark.latest_downloaded_id, "c1");
+
+        let CheckPlan::NewChapters(retry) = plan_check(&mut bookmark, &chapters) else {
+            panic!("a failed download must be retried");
+        };
+        assert_eq!(retry.len(), 2);
+    }
+
+    #[test]
+    fn missing_download_marker_resets_without_downloading_history() {
+        let chapters = vec![
+            remote_chapter("c3"),
+            remote_chapter("c2"),
+            remote_chapter("c1"),
+        ];
+        let mut bookmark = bookmark_with_markers("gone", "gone");
+        assert!(matches!(
+            plan_check(&mut bookmark, &chapters),
+            CheckPlan::Reset
+        ));
+        assert_eq!(bookmark.latest_id, "c3");
+        assert_eq!(bookmark.latest_downloaded_id, "c3");
+    }
+
+    #[test]
+    fn missing_download_marker_recovers_from_the_seen_marker() {
+        let chapters = vec![
+            remote_chapter("c4"),
+            remote_chapter("c3"),
+            remote_chapter("c2"),
+            remote_chapter("c1"),
+        ];
+        let mut bookmark = bookmark_with_markers("c2", "gone");
+        let CheckPlan::Recovered(gap) = plan_check(&mut bookmark, &chapters) else {
+            panic!("the seen marker should be used as the recovery point");
+        };
+        assert_eq!(
+            gap.iter()
+                .map(|chapter| chapter.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c3", "c4"]
+        );
+        assert_eq!(bookmark.latest_downloaded_id, "c2");
+    }
+
+    #[test]
+    fn first_check_seeds_both_markers_to_ignore_history() {
+        let chapters = vec![remote_chapter("c3"), remote_chapter("c2")];
+        let mut bookmark = bookmark_with_markers("", "");
+        assert!(matches!(
+            plan_check(&mut bookmark, &chapters),
+            CheckPlan::Initialized
+        ));
+        assert_eq!(bookmark.latest_id, "c3");
+        assert_eq!(bookmark.latest_downloaded_id, "c3");
+
+        let later = vec![
+            remote_chapter("c4"),
+            chapters[0].clone(),
+            chapters[1].clone(),
+        ];
+        let CheckPlan::NewChapters(gap) = plan_check(&mut bookmark, &later) else {
+            panic!("only the new chapter should be pending");
+        };
+        assert_eq!(gap.len(), 1);
+        assert_eq!(gap[0].id, "c4");
+    }
+
+    #[test]
+    fn legacy_bookmarks_migrate_the_download_marker_on_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bookmarks.json");
+        fs::write(
+            &path,
+            serde_json::json!([{
+                "title": "Series",
+                "url": "https://weebcentral.com/series/01TEST/Series",
+                "provider": "weebcentral",
+                "latest": "Chapter 5",
+                "latest_id": "c5"
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let saved = read_bookmarks(&path).unwrap();
+        assert_eq!(saved[0].latest_downloaded_id, "c5");
+
+        let legacy: Bookmark = serde_json::from_str(
+            r#"{"title":"Series","url":"https://weebcentral.com/series/01TEST/Series","latest_id":"c5"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.latest_downloaded_id, "");
+
+        let serialized = serde_json::to_value(Bookmark::default()).unwrap();
+        assert!(
+            serialized.get("latest_downloaded_id").is_none(),
+            "an empty marker must stay out of the JSON for compatibility"
+        );
+    }
+
+    #[test]
+    fn poll_interval_validation_matches_the_api_contract() {
+        assert!(validate_poll_seconds(0).is_ok());
+        assert!(validate_poll_seconds(59).is_err());
+        assert!(validate_poll_seconds(60).is_ok());
+        assert!(validate_poll_seconds(MAX_POLL_INTERVAL_SECONDS).is_ok());
+        assert!(validate_poll_seconds(MAX_POLL_INTERVAL_SECONDS + 1).is_err());
+    }
+
+    #[test]
+    fn poll_interval_from_env_rejects_less_than_a_minute() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = std::env::var_os("RUSTYNEKO_POLL_SECONDS");
+        std::env::set_var("RUSTYNEKO_POLL_SECONDS", "1");
+        assert!(HeadlessConfig::from_env().is_err());
+        std::env::set_var("RUSTYNEKO_POLL_SECONDS", "0");
+        assert!(HeadlessConfig::from_env().is_ok());
+        match previous {
+            Some(value) => std::env::set_var("RUSTYNEKO_POLL_SECONDS", value),
+            None => std::env::remove_var("RUSTYNEKO_POLL_SECONDS"),
+        }
+    }
+
+    #[test]
+    fn scheduler_wait_disables_polling_and_jitters_intervals() {
+        assert!(scheduler_wait(0).is_none());
+        for _ in 0..20 {
+            let wait = scheduler_wait(3_600).unwrap();
+            assert!(wait >= Duration::from_secs(3_420));
+            assert!(wait <= Duration::from_secs(3_780));
+            let short = scheduler_wait(60).unwrap();
+            assert!(short >= Duration::from_secs(60));
+            assert!(short <= Duration::from_secs(63));
+        }
+    }
+
+    #[test]
+    fn scheduler_cadence_is_measured_from_the_check_start() {
+        let started = tokio::time::Instant::now();
+        let interval = Duration::from_secs(600);
+        let deadline = next_run_start(started, interval);
+        assert!(deadline >= started + interval);
+        assert!(deadline <= started + interval + Duration::from_millis(1));
+
+        let overrun = tokio::time::Instant::now() - Duration::from_secs(10);
+        let before = tokio::time::Instant::now();
+        let deadline = next_run_start(overrun, Duration::from_secs(5));
+        assert!(deadline >= before + SCHEDULER_MIN_GAP);
+    }
+
+    #[test]
+    fn interval_changes_rearm_from_the_previous_start() {
+        let started = tokio::time::Instant::now();
+        let changed = scheduler_wait(120).unwrap();
+        let deadline = next_run_start(started, changed);
+        assert!(deadline >= started + Duration::from_secs(114));
+        assert!(deadline <= started + Duration::from_secs(126));
+    }
+
+    #[test]
+    fn staging_dir_defaults_next_to_downloads() {
+        assert_eq!(
+            default_staging_dir(std::path::Path::new("/downloads")),
+            std::path::Path::new("/downloads/.staging")
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_cover_does_not_wait_for_the_request_gate() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = test_state(None);
+        state.storage_path = directory.path().join("bookmarks.json");
+        state.bookmarks = Arc::new(Mutex::new(vec![Bookmark {
+            cover_url: Some("https://temp.compsci88.com/covers/example.jpg".to_owned()),
+            ..bookmark_with_markers("", "")
+        }]));
+        let cache_path = cover_cache_path(
+            &state.storage_path,
+            Provider::WeebCentral,
+            "01TEST",
+            "https://temp.compsci88.com/covers/example.jpg",
+        );
+        fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        fs::write(&cache_path, b"cached-cover").unwrap();
+
+        let app = build_router(state.clone(), ApiAuth::default());
+        let gate = state.request_gate.lock().await;
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            app.oneshot(
+                Request::get("/api/covers/weebcentral/01TEST")
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("a cached cover must not wait for the request gate")
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(gate);
+    }
+
+    #[tokio::test]
+    async fn cached_cover_supports_conditional_gets() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = test_state(None);
+        state.storage_path = directory.path().join("bookmarks.json");
+        state.bookmarks = Arc::new(Mutex::new(vec![Bookmark {
+            cover_url: Some("https://temp.compsci88.com/covers/example.jpg".to_owned()),
+            ..bookmark_with_markers("", "")
+        }]));
+        let cache_path = cover_cache_path(
+            &state.storage_path,
+            Provider::WeebCentral,
+            "01TEST",
+            "https://temp.compsci88.com/covers/example.jpg",
+        );
+        fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        fs::write(&cache_path, b"cached-cover").unwrap();
+
+        let app = build_router(state.clone(), ApiAuth::default());
+        let first = app
+            .clone()
+            .oneshot(
+                Request::get("/api/covers/weebcentral/01TEST")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let etag = first
+            .headers()
+            .get(header::ETAG)
+            .expect("cover responses must carry an ETag")
+            .to_str()
+            .unwrap()
+            .to_owned();
+
+        let second = app
+            .clone()
+            .oneshot(
+                Request::get("/api/covers/weebcentral/01TEST")
+                    .header(header::IF_NONE_MATCH, &etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            second
+                .headers()
+                .get(header::ETAG)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            etag
+        );
+        assert_eq!(
+            second
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "private, max-age=3600"
+        );
+        assert!(
+            axum::body::to_bytes(second.into_body(), 64)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a 304 must not repeat the image body"
+        );
+
+        // A different representation (the cache file changed) must be served.
+        fs::write(&cache_path, b"cached-cover-v2").unwrap();
+        let third = app
+            .oneshot(
+                Request::get("/api/covers/weebcentral/01TEST")
+                    .header(header::IF_NONE_MATCH, &etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(third.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn bookmark_reads_do_not_wait_for_a_pending_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = test_state(None);
+        state.storage_path = directory.path().join("bookmarks.json");
+        state.bookmarks = Arc::new(Mutex::new(vec![bookmark_with_markers("", "")]));
+        let app = build_router(state.clone(), ApiAuth::default());
+        let write_guard = state.write_lock.lock().await;
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            app.oneshot(Request::get("/api/bookmarks").body(Body::empty()).unwrap()),
+        )
+        .await
+        .expect("a slow bookmark write must not block readers")
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(write_guard);
+    }
+
+    #[tokio::test]
+    async fn scheduler_write_failure_keeps_the_previous_interval() {
+        let directory = tempfile::tempdir().unwrap();
+        let blocker = directory.path().join("blocker");
+        fs::write(&blocker, b"not a directory").unwrap();
+        let mut state = test_state(None);
+        // The parent of scheduler.json is a regular file, so the persistence
+        // attempt fails before the watcher is updated.
+        state.storage_path = blocker.join("data").join("bookmarks.json");
+        let schedule = state.poll_interval.lock().await.subscribe();
+        let app = build_router(state.clone(), ApiAuth::default());
+        let response = app
+            .oneshot(
+                Request::put("/api/settings/scheduler")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"poll_interval_seconds": 3_600}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!schedule.has_changed().unwrap());
+        assert_eq!(*schedule.borrow(), 0);
+    }
+
+    #[test]
+    fn staging_tempdir_lives_under_the_downloads_volume() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = test_state(None).config;
+        config.download_dir = temp.path().to_path_buf();
+        config.staging_dir = default_staging_dir(&config.download_dir);
+        let staging = staging_tempdir(&config)
+            .unwrap()
+            .expect("CBZ mode must stage on disk");
+        let staging_path = staging.path().to_path_buf();
+        assert_eq!(staging_path.parent().unwrap(), config.staging_dir.as_path());
+        assert!(staging_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".rustyneko-"));
+        drop(staging);
+        assert!(!staging_path.exists());
+
+        config.export_cbz = false;
+        assert!(staging_tempdir(&config).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn logo_asset_is_served_as_png() {
+        let app = router(None);
+        let response = app
+            .oneshot(Request::get("/assets/logo.png").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/png"
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_settings_persist_and_clamp_provider_delays() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = test_state(None);
+        state.storage_path = directory.path().join("bookmarks.json");
+        let app = build_router(state.clone(), ApiAuth::default());
+        let response = app
+            .clone()
+            .oneshot(
+                Request::put("/api/settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "auto_download": true,
+                            "export_cbz": false,
+                            "mangadex_language": "fr",
+                            "naming_template": "{series}/Vol/{chapter}",
+                            "log_enabled": true,
+                            "weebcentral_delay_ms": 100,
+                            "mangadex_delay_ms": 500,
+                            "mangapill_delay_ms": 1100,
+                            "mangadot_delay_ms": 1200
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let saved: RuntimeSettings = serde_json::from_slice(&body).unwrap();
+        assert!(saved.auto_download);
+        assert!(!saved.export_cbz);
+        assert_eq!(saved.mangadex_language, "fr");
+        assert_eq!(saved.naming_template, "{series}/Vol/{chapter}");
+        assert!(saved.log_enabled);
+        assert_eq!(saved.weebcentral_delay_ms, 900);
+        assert_eq!(saved.mangadex_delay_ms, 1600);
+        assert_eq!(saved.mangapill_delay_ms, 1100);
+        assert_eq!(saved.mangadot_delay_ms, 1200);
+        let persisted: RuntimeSettings =
+            read_json(&directory.path().join("settings.json"))
+                .unwrap()
+                .unwrap();
+        assert_eq!(persisted, saved);
+    }
+
+    #[tokio::test]
+    async fn activity_history_persists_to_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = test_state(None);
+        state.storage_path = directory.path().join("bookmarks.json");
+        set_activity(&state, "One Piece", "Ch. 1", "downloaded", "Chapitre téléchargé").await;
+        let saved: Vec<ActivityItem> =
+            read_json(&directory.path().join("activity.json"))
+                .unwrap()
+                .unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].series, "One Piece");
+        assert_eq!(saved[0].chapter, "Ch. 1");
+        assert!(saved[0].updated_at > 0);
+    }
+
+    #[test]
+    fn dashboard_ui_reflects_updated_theme_and_layout() {
+        assert!(HTML.contains("/assets/logo.png"));
+        assert!(HTML.contains("id=\"next-refresh\""));
+        assert!(HTML.contains("--accent:#e87a3d"));
+        assert!(HTML.contains("background:radial-gradient(ellipse at 75% -20%,#4a2515 0,transparent 48%) no-repeat fixed,var(--bg)"));
+        assert!(!HTML.contains("Type de contenu"));
+        assert!(!HTML.contains("· ${t(\"Suivi\",\"Following\")}"));
+        assert!(!HTML.contains("Activé · CBZ"));
+        assert!(HTML.contains("id=\"setting-export-cbz\""));
+        assert!(HTML.contains("id=\"setting-mangadex-lang\""));
+        assert!(HTML.contains("id=\"setting-naming-template\""));
     }
 }

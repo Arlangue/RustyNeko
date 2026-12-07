@@ -52,25 +52,36 @@ with Docker. Use the JSON responses for agent workflows.
 
 | Request | Purpose |
 | --- | --- |
-| `GET /api/health` | Read health and active settings |
+| `GET /api/health` | Read health and active settings. The `connector` field lists the supported connectors; it is not the active selection. |
 | `GET /api/search?q=One%20Piece&provider=weebcentral` | Search a connector by title |
 | `GET /api/bookmarks` | List followed series |
 | `POST /api/bookmarks` | Follow a series with JSON fields `title`, `url`, and `provider` |
-| `POST /api/bookmarks/import`, `POST /api/bookmarks/import-tachibk` | Import HakuNeko bookmarks or a Mihon `.tachibk` backup |
+| `PUT /api/bookmarks/:provider/:id/destination` | Set or clear a series destination (`{"destination": "/path"}` or `{"destination": null}`) |
+| `GET /api/destinations`, `POST /api/destinations` | List allowed download destinations / register an existing folder (`{"path": "/path"}`) |
+| `POST /api/bookmarks/import`, `POST /api/bookmarks/import-rustyneko` | Import a HakuNeko `hakuneko.bookmarks` file or a RustyNeko `bookmarks.json` |
+| `POST /api/bookmarks/import-tachibk` | Import a Mihon `.tachibk` backup |
 | `GET /api/covers/:provider/:id` | Fetch a cached cover image |
 | `DELETE /api/bookmarks/:provider/:id` | Remove a followed series by provider and series ID |
+| `PUT /api/settings/scheduler` | Persist the check interval (`{"poll_interval_seconds": N}`; `0` disables, otherwise 60 s to one year) |
 | `POST /api/check`, `GET /api/check/progress` | Check followed titles (JSON body `{}` or `{"download":true}`) / poll the running check |
 | `GET /api/downloads` | List chapter downloads in progress with page progress |
 | `GET /api/activity` | Read recent check and download activity |
-| `GET /api/library` | List downloaded CBZ archives |
+| `GET /api/library` | List downloaded CBZ archives under the default download directory |
 | `GET /api/library/pages`, `GET /api/library/page` | Inspect an archive's pages using the series and chapter filenames |
+| `POST /api/auth/logout` | Clear the authentication cookie |
 
 Set `RUSTYNEKO_AUTH_TOKEN` (or `RUSTYNEKO_AUTH_TOKEN_FILE` for Docker secrets)
 to require authentication on the dashboard and every route above. Accepted
 forms: `Authorization: Bearer <token>`, `X-Auth-Token`, the `rustyneko_token`
-cookie, or a one-time `?token=<token>` link that redirects to the same URL with
-an `HttpOnly; SameSite=Strict` cookie. Without a token the API is open, so only
-bind it to loopback; the server prints a warning when bound elsewhere.
+cookie, or a `?token=<token>` link; when no valid cookie is present, opening
+the link exchanges the token for an `HttpOnly; SameSite=Strict` cookie and
+redirects to the same URL without it. With an existing cookie, the page is
+served directly and the token can remain in the URL. Without a token the API is
+open, so only bind it to loopback; the server prints a warning when bound
+elsewhere.
+
+`GET /api/library` only scans `RUSTYNEKO_DOWNLOAD_DIR`. Archives stored in
+per-manga destinations are not listed yet.
 
 The server accepts only loopback `Host` values by default; add a reverse-proxy
 hostname with `RUSTYNEKO_ALLOWED_HOSTS` (comma-separated). Mutating routes
@@ -105,7 +116,7 @@ See the [Docker guide](docs/DOCKER.md) for deployment and API access.
 | `reader.rs` | Native reader state (`ReaderState` for folders and `.cbz` with current-page memory cache, `Contain`/`Width`/`Original` fit modes), on-demand JPEG XL transcoding, and reading progress persistence (`ProgressStore`). *(Gated by `#[cfg(feature = "gui")]`)* |
 | `theme.rs` | 6 dark presets + custom palette persisted in `theme.json`. *(Gated by `#[cfg(feature = "gui")]`)* |
 | `gui.rs` | Native `eframe`/`egui` desktop app: UI state, request workers, chapter/discovery caches, notifications, library/search/settings/reader views. *(Gated by `#[cfg(feature = "gui")]`)* |
-| `headless.rs` | Headless `axum` HTTP server: `/api/health`, `/api/bookmarks`, `/api/bookmarks/import`, `/api/bookmarks/import-tachibk`, `/api/search`, `/api/activity`, `/api/check`, `/api/downloads`, `/api/library`, `/api/library/pages`, `/api/library/page`, optional `RUSTYNEKO_AUTH_TOKEN` middleware (Bearer/header/cookie/`?token=`), JPEG XL page transcoding, desktop-aligned per-connector pacing + `tokio` scheduler. |
+| `headless.rs` | Headless `axum` HTTP server: `/api/health`, `/api/bookmarks`, `/api/bookmarks/import`, `/api/bookmarks/import-rustyneko`, `/api/bookmarks/import-tachibk`, `/api/destinations`, `/api/bookmarks/:provider/:id/destination`, `/api/settings/scheduler`, `/api/search`, `/api/activity`, `/api/check`, `/api/downloads`, `/api/library`, `/api/library/pages`, `/api/library/page`, `/api/auth/logout`, optional `RUSTYNEKO_AUTH_TOKEN` middleware (Bearer/header/cookie/`?token=`), JPEG XL page transcoding, desktop-aligned per-connector pacing + `tokio` scheduler. |
 | `headless.html` | Embedded web dashboard for library, search, activity, and administration. |
 
 ---
@@ -121,16 +132,17 @@ See the [Docker guide](docs/DOCKER.md) for deployment and API access.
   - `RUSTYNEKO_*` environment variables:
     - `RUSTYNEKO_DATA_DIR` (container default `/config`)
     - `RUSTYNEKO_DOWNLOAD_DIR` (container default `/downloads` on Linux; the platform download folder under `RustyNeko/` elsewhere)
-    - `RUSTYNEKO_POLL_SECONDS` (`21600` in `Dockerfile`, `docker-compose.yml` and `HeadlessConfig::from_env`, `0` disables the scheduler)
+    - `RUSTYNEKO_DESTINATION_ROOTS` (extra absolute download roots inside the container, separated by the platform path separator)
+    - `RUSTYNEKO_POLL_SECONDS` (`21600` in `Dockerfile`, `docker-compose.yml` and `HeadlessConfig::from_env`; `0` disables the scheduler, otherwise `60` to `31536000` seconds)
     - `RUSTYNEKO_AUTO_DOWNLOAD` (defaults to `false`)
     - `RUSTYNEKO_EXPORT_CBZ` (`true`/`false`)
-    - `RUSTYNEKO_REQUEST_DELAY_MS` (legacy base delay for every connector, default `1200`; MangaDex keeps its 1,600 ms floor)
-    - `RUSTYNEKO_WEEBCENTRAL_DELAY_MS`, `RUSTYNEKO_MANGADEX_DELAY_MS`, `RUSTYNEKO_MANGAPILL_DELAY_MS`, `RUSTYNEKO_MANGADOT_DELAY_MS` (per-connector overrides; defaults match the desktop preferences: 2,500 / 1,600 / 1,200 / 1,200 ms)
+    - `RUSTYNEKO_REQUEST_DELAY_MS` (optional legacy base delay for every connector without a dedicated value; unset keeps the per-connector defaults, and the generic request delay falls back to `1200`)
+    - `RUSTYNEKO_WEEBCENTRAL_DELAY_MS`, `RUSTYNEKO_MANGADEX_DELAY_MS`, `RUSTYNEKO_MANGAPILL_DELAY_MS`, `RUSTYNEKO_MANGADOT_DELAY_MS` (per-connector overrides; defaults match the desktop preferences: 2,500 / 1,600 / 1,200 / 1,200 ms. Empty falls back to the base delay or these defaults.)
     - `RUSTYNEKO_AUTH_TOKEN` (optional shared secret; when unset the API is open and should stay on loopback)
     - `RUSTYNEKO_AUTH_TOKEN_FILE` (read the token from a Docker secret; takes precedence over `RUSTYNEKO_AUTH_TOKEN`)
     - `RUSTYNEKO_ALLOWED_HOSTS` (extra comma-separated `Host` values for a reverse proxy)
     - `RUSTYNEKO_COOKIE_SECURE` (`true` adds the `Secure` flag when served over TLS)
-    - `RUSTYNEKO_MANGADEX_LANG` (MangaDex chapter language, default `en`)
+    - `RUSTYNEKO_MANGADEX_LANG` (MangaDex chapter language, default `en`; `all` or an empty value includes every language)
     - `RUSTYNEKO_LOG_ENABLED` (`true`/`false`, file logging)
     - `RUSTYNEKO_NAMING_TEMPLATE` (optional download path, e.g. `{series}/Chapitre {number}`; `{number}` extracts the chapter number from its title)
   - Containerization: `Dockerfile` (multi-stage pinned `rust:1-bookworm` → `debian:bookworm-slim`, non-root user `10001:10001`, `/healthz` healthcheck), hardened `docker-compose.yml` (`read_only`, `cap_drop: ALL`, `no-new-privileges`, tmpfs `/tmp`), guide in `docs/DOCKER.md`.
@@ -140,7 +152,15 @@ See the [Docker guide](docs/DOCKER.md) for deployment and API access.
 ## 6. Mandatory Rules & Invariants
 
 1. **No anti-bot / CAPTCHA bypassing**: If a site returns an interstitial (Cloudflare, "Verify you are human", etc.), the request **must stop cleanly** with a clear error (`validate_site_response` / `validate_response`).
-2. **Respectful request pacing**: Requests remain sequential with delays matching the desktop defaults (≥ 2,500 ms for WeebCentral, ≥ 1,600 ms for MangaDex, ≥ 1,200 ms for MangaPill/MangaDot, honoring `Retry-After` on HTTP 429). `RUSTYNEKO_REQUEST_DELAY_MS` can only raise these floors.
+2. **Respectful request pacing**: Each connector's own request sequence uses
+   the desktop defaults (2,500 ms for WeebCentral, 1,600 ms for MangaDex,
+   1,200 ms for MangaPill/MangaDot, honoring `Retry-After` on HTTP 429). The
+   code enforces floors of 900 ms for WeebCentral, 1,600 ms for MangaDex and
+   900 ms for MangaPill/MangaDot. `RUSTYNEKO_REQUEST_DELAY_MS` sets the base
+   delay for
+   connectors without a dedicated `RUSTYNEKO_*_DELAY_MS` value, so it can lower
+   the non-enforced defaults. Chapter page downloads do not hold the shared
+   request gate, so an independent search or cover fetch can overlap them.
 3. **URL and path safety**:
    - Accept `https://` only and strictly validate allowed hosts per connector (`Provider::from_series_url`, `ensure_at_home_host`).
    - Always sanitize series/chapter names via `archive::safe_path_component` before touching disk.

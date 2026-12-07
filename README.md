@@ -109,11 +109,13 @@ cargo run --no-default-features -p rustyneko -- headless --bind 127.0.0.1:8765
 
 The web dashboard lets you add or remove followed manga, trigger update checks,
 and inspect download activity. In **Admin**, view service health and the active
-configuration, switch from English to French, or import `hakuneko.bookmarks` and Mihon
-`.tachibk` backups.
+configuration, switch the interface between French and English, or import
+`hakuneko.bookmarks`, RustyNeko `bookmarks.json`, and Mihon `.tachibk` backups.
+The dashboard starts in French; the footer shows the version and build date.
 
-Docker checks favorites every 6 hours by default and shows updates in the
-dashboard and API. Automatic downloads are off by default in both desktop and
+Docker checks favorites every 6 hours by default, with an initial check about
+10 seconds after startup, and shows updates in the dashboard and API. Automatic downloads
+are off by default in both desktop and
 headless mode. Set `RUSTYNEKO_AUTO_DOWNLOAD=true` to enable them in Docker.
 The published port stays on loopback unless `HOST_BIND_ADDRESS` is changed; set
 `RUSTYNEKO_AUTH_TOKEN` before exposing the dashboard to another machine.

@@ -2,28 +2,45 @@
 <html lang="fr">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="theme-color" content="#10131a"><meta name="description" content="RustyNeko · suivi des séries, téléchargements et administration du service headless."><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2310131a'/%3E%3Ctext x='16' y='24' font-size='20' text-anchor='middle' fill='%236b5ce7'%3E%E2%97%88%3C/text%3E%3C/svg%3E"><title>RustyNeko · Bibliothèque</title>
+<meta name="theme-color" content="#141110"><meta name="description" content="RustyNeko · suivi des séries, téléchargements et administration du service headless."><link rel="icon" type="image/png" href="/assets/logo.png"><title>RustyNeko · Bibliothèque</title>
 <style>
-:root{color-scheme:dark;--bg:#10131a;--panel:#191e28;--panel2:#222a36;--line:#303a49;--muted:#9aa7ba;--text:#f2f4f8;--accent:#9284ff;--green:#73d0a6;--red:#ff8f9b;--amber:#ffd27b}
-*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 75% -20%,#2b2c52 0,transparent 45%),var(--bg);color:var(--text);font:15px/1.5 system-ui,Segoe UI,sans-serif}
-header{height:66px;display:flex;align-items:center;gap:14px;padding:0 max(5vw,20px);border-bottom:1px solid #ffffff12;background:#11141bdc;position:sticky;top:0;backdrop-filter:blur(16px);z-index:2}.logo{color:var(--accent);font-size:27px}.brand{font-size:19px;font-weight:750;letter-spacing:.04em}.tag{color:var(--muted);font-size:12px;margin-left:4px}.right{margin-left:auto;display:flex;align-items:center;gap:12px;min-width:0}.online{color:var(--green);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:24ch}.online.offline{color:var(--red)}.nav{display:flex;gap:5px;margin-left:25px}.nav button{background:transparent;border:0;box-shadow:none;color:var(--muted);padding:8px 12px}.nav button.active,.nav button:hover{background:#ffffff0b;color:var(--text)}
-main{max-width:1450px;margin:auto;padding:36px 5vw 70px}.page{display:none}.page.active{display:block}.hero{display:flex;align-items:end;gap:24px;margin-bottom:26px}.hero h1{font-size:34px;line-height:1.15;margin:0 0 8px;letter-spacing:-.04em}.hero p{margin:0;color:var(--muted)}button{border:1px solid #a69aff55;background:#6b5ce7;color:white;border-radius:10px;padding:10px 15px;font-weight:650;cursor:pointer;box-shadow:0 8px 26px #4b3ec540}button:hover{background:#5b4dd6}button:disabled{opacity:.55;cursor:wait}.button-secondary{background:var(--panel2);border:1px solid var(--line);box-shadow:none}.button-danger{background:#401f2a;border-color:#824150;box-shadow:none}.metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-bottom:28px}.metric,.panel{background:linear-gradient(135deg,#222a38,#191e28);border:1px solid var(--line);border-radius:14px;padding:16px 18px}.metric small{display:block;color:var(--muted);font-size:11px;font-weight:700;letter-spacing:.1em}.metric b{display:block;font-size:23px;margin-top:3px}.section-title{display:flex;align-items:center;gap:14px;margin:26px 0 13px}.section-title h2{font-size:19px;margin:0}.section-title span{color:var(--muted);font-size:13px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:16px}.card{background:linear-gradient(145deg,#202735,#171c25);border:1px solid var(--line);border-radius:14px;overflow:hidden;transition:.18s transform,.18s border-color}.card:hover{transform:translateY(-3px);border-color:#9284ff99}.cover{height:150px;display:grid;place-items:center;overflow:hidden;position:relative;background:linear-gradient(145deg,#41426f,#222b40);color:#e6e3ff;font-size:38px;font-weight:750}.cover img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}.body{padding:14px}.body h3{margin:0 0 5px;font-size:15px}.body p{margin:0;color:var(--muted);font-size:12px;min-height:18px}.card-actions{display:flex;justify-content:space-between;align-items:center;margin-top:12px}.badge{display:inline-flex;border-radius:99px;background:#73d0a61c;color:var(--green);padding:4px 9px;font-size:11px}.small-button{padding:6px 9px;font-size:12px;border-radius:8px}.empty{padding:26px;color:var(--muted);border:1px dashed var(--line);border-radius:12px;grid-column:1/-1}.status{margin-top:16px;color:var(--muted);font-size:13px;min-height:22px}.field-row{display:flex;gap:8px;align-items:center;margin-top:12px}.field-row input[type=checkbox]{width:18px;height:18px;padding:0;border:0;background:none;flex:0 0 auto;cursor:pointer}.searchbar{display:flex;flex-wrap:wrap;gap:9px;margin:10px 0 14px}.searchbar label{flex:0 0 100%}.searchbar input{flex:1 1 12rem;min-width:8rem}.searchbar select{flex:0 0 auto}.searchbar button{flex:0 0 auto}.input, input{background:#111620;color:var(--text);border:1px solid var(--line);border-radius:10px;padding:11px 13px;font:inherit;outline:none}.input:focus,input:focus{border-color:var(--accent)}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}#poll-interval-hours{flex:0 1 9rem;min-width:7rem;min-height:28px}#destination-path{flex:1 1 12rem;min-width:8rem}.activity{display:grid;gap:8px}.activity-row{display:flex;gap:12px;align-items:center;background:#11162099;border:1px solid var(--line);border-radius:10px;padding:11px 13px}.activity-row .meta{flex:1;min-width:0}.activity-row b{display:block;font-size:13px}.activity-row small{color:var(--muted)}.state{font-size:11px;border-radius:99px;padding:4px 8px;background:#ffffff10}.state.error,.state.warning{color:var(--red)}.state.downloading,.state.checking{color:var(--amber)}.state.downloaded,.state.updated{color:var(--green)}.downloads{display:grid;gap:10px}.download-row{background:#11162099;border:1px solid var(--line);border-radius:12px;padding:14px 16px}.download-head{display:flex;gap:12px;align-items:baseline;justify-content:space-between}.download-head>div{min-width:0}.download-head b{font-size:14px;overflow-wrap:anywhere}.download-head small{color:var(--muted);white-space:nowrap}.progress{height:8px;border-radius:99px;background:#ffffff12;overflow:hidden;margin-top:10px}.progress span{display:block;height:100%;background:linear-gradient(90deg,#8b7cff,#73d0a6);border-radius:99px;transition:width .3s}.chapter-date{color:var(--muted);font-size:11px;margin-top:2px!important}.admin-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.config{display:grid;grid-template-columns:minmax(135px, .7fr) 1.3fr;gap:10px 18px;margin:0}.config dt{color:var(--muted)}.config dd{margin:0;overflow-wrap:anywhere}.note{color:var(--muted);font-size:13px}.admin-actions{display:flex;align-items:center;gap:12px;margin-top:16px}.health-good{color:var(--green)}.health-bad{color:var(--red)}
-@media(max-width:700px){header{height:auto;min-height:66px;flex-wrap:wrap;padding:8px 16px}.tag{display:none}.nav{order:3;width:100%;margin-left:0;overflow-x:auto}.nav button{white-space:nowrap}main{padding:25px 16px 50px}.hero{align-items:start;flex-direction:column}.metrics{grid-template-columns:1fr}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.admin-grid{grid-template-columns:1fr}.config{grid-template-columns:1fr;gap:2px}.config dd{margin-bottom:10px}.activity-row{align-items:start}.state{white-space:nowrap}}
+:root{color-scheme:dark;--bg:#121010;--panel:#1c1817;--panel2:#26201e;--line:#3b312d;--muted:#b2a49c;--text:#f5f1ee;--accent:#e87a3d;--green:#73d0a6;--red:#ff8f9b;--amber:#ffd27b}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(ellipse at 75% -20%,#4a2515 0,transparent 48%) no-repeat fixed,var(--bg);color:var(--text);font:15px/1.5 system-ui,Segoe UI,sans-serif}
+header{height:66px;display:flex;align-items:center;gap:14px;padding:0 max(5vw,20px);border-bottom:1px solid #ffffff12;background:#121010dc;position:sticky;top:0;backdrop-filter:blur(16px);z-index:2}.logo-img{width:32px;height:32px;border-radius:8px;object-fit:contain;flex:0 0 auto}.brand{font-size:19px;font-weight:750;letter-spacing:.04em}.tag{color:var(--muted);font-size:12px;margin-left:4px}.right{margin-left:auto;display:flex;align-items:center;gap:12px;min-width:0}.next-refresh{color:var(--muted);font-size:12px;white-space:nowrap;font-variant-numeric:tabular-nums}.online{color:var(--green);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:24ch}.online.offline{color:var(--red)}.nav{display:flex;gap:5px;margin-left:25px}.nav button{background:transparent;border:0;box-shadow:none;color:var(--muted);padding:8px 12px}.nav button.active,.nav button:hover{background:#ffffff0b;color:var(--text)}
+main{max-width:1450px;margin:auto;padding:36px 5vw 70px}.page{display:none}.page.active{display:block}.hero{display:flex;align-items:end;gap:24px;margin-bottom:26px}.hero h1{font-size:34px;line-height:1.15;margin:0 0 8px;letter-spacing:-.04em}.hero p{margin:0;color:var(--muted)}button{border:1px solid #f29a6855;background:#c85a24;color:white;border-radius:10px;padding:10px 15px;font-weight:650;cursor:pointer;box-shadow:0 8px 26px #b84a1840}button:hover{background:#b24c1b}button:disabled{opacity:.55;cursor:wait}.button-secondary{background:var(--panel2);border:1px solid var(--line);box-shadow:none}.button-secondary:hover{background:#322a27}.button-danger{background:#401f2a;border-color:#824150;box-shadow:none}.button-danger:hover{background:#522836}.metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-bottom:28px}.metric,.panel{background:linear-gradient(135deg,#241e1c,#1a1615);border:1px solid var(--line);border-radius:14px;padding:16px 18px}.metric small{display:block;color:var(--muted);font-size:11px;font-weight:700;letter-spacing:.1em}.metric b{display:block;font-size:23px;margin-top:3px}.section-title{display:flex;align-items:center;gap:14px;margin:26px 0 13px}.section-title h2{font-size:19px;margin:0}.section-title span{color:var(--muted);font-size:13px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:16px}.card{background:linear-gradient(145deg,#211c1a,#181413);border:1px solid var(--line);border-radius:14px;overflow:hidden;transition:.18s transform,.18s border-color}.card:hover{transform:translateY(-3px);border-color:#e87a3d99}.cover{height:150px;display:grid;place-items:center;overflow:hidden;position:relative;background:linear-gradient(145deg,#5a3322,#241d1c);color:#ffe8dc;font-size:38px;font-weight:750}.cover img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}.body{padding:14px}.body h3{margin:0 0 5px;font-size:15px}.body p{margin:0;color:var(--muted);font-size:12px;min-height:18px}.card-actions{display:flex;justify-content:space-between;align-items:center;margin-top:12px}.badge{display:inline-flex;border-radius:99px;background:#73d0a61c;color:var(--green);padding:4px 9px;font-size:11px}.small-button{padding:6px 10px;font-size:12px;border-radius:8px}.empty{padding:26px;color:var(--muted);border:1px dashed var(--line);border-radius:12px;grid-column:1/-1}.status{margin-top:16px;color:var(--muted);font-size:13px;min-height:22px}.field-row{display:flex;gap:8px;align-items:center;margin-top:12px}.field-row input[type=checkbox]{width:18px;height:18px;padding:0;border:0;background:none;flex:0 0 auto;cursor:pointer}.settings-form{display:grid;gap:12px;margin-top:14px}.settings-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.settings-field{display:grid;gap:5px}.settings-field label{font-size:12px;color:var(--muted)}.searchbar{display:flex;flex-wrap:wrap;gap:9px;margin:10px 0 14px}.searchbar label{flex:0 0 100%}.searchbar input{flex:1 1 12rem;min-width:8rem}.searchbar select{flex:0 0 auto}.searchbar button{flex:0 0 auto}.input, input{background:#141110;color:var(--text);border:1px solid var(--line);border-radius:10px;padding:11px 13px;font:inherit;outline:none}.input:focus,input:focus{border-color:var(--accent)}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}#poll-interval-hours{flex:0 1 9rem;min-width:7rem;min-height:28px}#destination-path{flex:1 1 12rem;min-width:8rem}.activity{display:grid;gap:8px}.activity-row{display:flex;gap:12px;align-items:center;background:#14111099;border:1px solid var(--line);border-radius:10px;padding:11px 13px}.activity-row .meta{flex:1;min-width:0}.activity-row b{display:block;font-size:13px}.activity-row small{color:var(--muted)}.state{font-size:11px;border-radius:99px;padding:4px 8px;background:#ffffff10}.state.error,.state.warning{color:var(--red)}.state.downloading,.state.checking{color:var(--amber)}.state.downloaded,.state.updated{color:var(--green)}.downloads{display:grid;gap:10px}.download-row{background:#14111099;border:1px solid var(--line);border-radius:12px;padding:14px 16px}.download-head{display:flex;gap:12px;align-items:baseline;justify-content:space-between}.download-head>div{min-width:0}.download-head b{font-size:14px;overflow-wrap:anywhere}.download-head small{color:var(--muted);white-space:nowrap}.progress{height:8px;border-radius:99px;background:#ffffff12;overflow:hidden;margin-top:10px}.progress span{display:block;height:100%;background:linear-gradient(90deg,#e87a3d,#f2a65a);border-radius:99px;transition:width .3s}.chapter-date{color:var(--muted);font-size:11px;margin-top:2px!important}.admin-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.config{display:grid;grid-template-columns:minmax(135px, .7fr) 1.3fr;gap:10px 18px;margin:0}.config dt{color:var(--muted)}.config dd{margin:0;overflow-wrap:anywhere}.note{color:var(--muted);font-size:13px}.admin-actions{display:flex;align-items:center;gap:12px;margin-top:16px}.health-good{color:var(--green)}.health-bad{color:var(--red)}
+@media(max-width:700px){header{height:auto;min-height:66px;flex-wrap:wrap;padding:8px 16px}.tag{display:none}.nav{order:3;width:100%;margin-left:0;overflow-x:auto}.nav button{white-space:nowrap}.right{flex-wrap:wrap;gap:8px}main{padding:25px 16px 50px}.hero{align-items:start;flex-direction:column}.metrics{grid-template-columns:1fr}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.admin-grid,.settings-grid{grid-template-columns:1fr}.config{grid-template-columns:1fr;gap:2px}.config dd{margin-bottom:10px}.activity-row{align-items:start}.state{white-space:nowrap}}
 @keyframes pending-dots{0%,20%{opacity:.15}50%{opacity:1}100%{opacity:.15}}.check-label{display:inline-block}.check-count{display:inline-block;width:6ch;margin-left:.55em;text-align:right;font-variant-numeric:tabular-nums;font-feature-settings:"tnum"}.pending-dots{display:inline-block;width:1.25em;margin-left:.1em;text-align:left;white-space:nowrap}.pending-dots span{display:inline-block;animation:pending-dots 1.2s infinite}.pending-dots span:nth-child(2){animation-delay:.2s}.pending-dots span:nth-child(3){animation-delay:.4s}@media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important}.pending-dots span{opacity:1}}
 .destination-select{display:block;width:100%;margin-top:8px}.destination-path{overflow-wrap:anywhere}.destination-dialog{max-width:min(420px,90vw);border:1px solid var(--line);color:var(--text);background:var(--panel)}.destination-dialog::backdrop{background:#0009}
 @media(max-width:420px){.grid{grid-template-columns:1fr}.card-actions{flex-wrap:wrap;gap:8px}.body h3{overflow-wrap:anywhere}}
 .site-footer{max-width:1450px;margin:-32px auto 0;padding:0 5vw 28px;text-align:center;color:var(--muted);font-size:11px;letter-spacing:.04em;opacity:.55}
 @media(max-width:700px){.site-footer{margin-top:-24px;padding:0 16px 24px}}
+#auth-banner{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px max(5vw,20px);background:#3a1f27;border-bottom:1px solid #824150;color:#ffd9de;font-size:13px;position:relative;z-index:2}#auth-banner[hidden]{display:none}#auth-banner b{color:#fff}#auth-banner button{background:#824150;border:1px solid #a85a6b;box-shadow:none;padding:7px 12px;font-size:12px}.updated-at{color:var(--muted);font-size:11px;margin-left:auto;white-space:nowrap}
 </style></head>
-<body><header><span class="logo">◈</span><span class="brand">RUSTYNEKO</span><span class="tag">MANGA · WEB</span><nav class="nav"><button id="nav-library" class="active" onclick="showPage('library')">Bibliothèque</button><button id="nav-downloads" onclick="showPage('downloads')">Téléchargements</button><button id="nav-admin" onclick="showPage('admin')">Admin</button></nav><div class="right"><span class="online" id="header-health">● En ligne</span><button id="logout" class="small-button button-secondary" style="display:none" onclick="logout()">Déconnexion</button></div></header>
+<body><header><img class="logo-img" src="/assets/logo.png" alt="RustyNeko"><span class="brand">RUSTYNEKO</span><span class="tag">MANGA · WEB</span><nav class="nav"><button id="nav-library" class="active" onclick="showPage('library')">Bibliothèque</button><button id="nav-downloads" onclick="showPage('downloads')">Téléchargements</button><button id="nav-admin" onclick="showPage('admin')">Admin</button></nav><div class="right"><button id="check" class="small-button" onclick="checkUpdates()">↻ &nbsp; Vérifier les nouveautés</button><span class="next-refresh" id="next-refresh" title="Prochaine vérification automatique"></span><span class="online" id="header-health">● En ligne</span><button id="logout" class="small-button button-secondary" style="display:none" onclick="logout()">Déconnexion</button></div></header>
+<div id="auth-banner" role="alert" hidden><div><b data-auth-title>Session expirée</b> <span data-auth-text>Le jeton d’accès n’est plus valide. Rouvrez le lien fourni par le serveur (celui qui contient ?token=…) ou rechargez cette page.</span></div><button type="button" onclick="window.location.reload()">Recharger</button></div>
 <main>
-<section class="page active" id="page-library"><section class="hero"><div><h1>Votre bibliothèque</h1><p>Suivi des séries, nouveautés et téléchargements.</p></div><button id="check" onclick="checkUpdates()">↻ &nbsp; Vérifier les nouveautés</button></section>
+<section class="page active" id="page-library"><section class="hero"><div><h1>Votre bibliothèque</h1><p>Suivi des séries, nouveautés et téléchargements.</p></div></section>
 <section class="metrics"><div class="metric"><small>SÉRIES SUIVIES</small><b id="count">—</b></div><div class="metric"><small>PLANIFICATEUR</small><b id="schedule">—</b></div><div class="metric" title="Les téléchargements automatiques suivent la configuration du serveur (RUSTYNEKO_AUTO_DOWNLOAD)."><small>TÉLÉCHARGEMENT AUTO</small><b><span id="automation">—</span></b></div></section>
 <section class="panel"><div class="section-title" style="margin-top:0"><h2>Ajouter un manga</h2><span>Recherche sur le catalogue sélectionné</span></div><form class="searchbar" onsubmit="searchManga(event)"><select id="provider" class="input" aria-label="Catalogue"><option value="weebcentral">WeebCentral</option><option value="mangadex">MangaDex</option><option value="mangapill">MangaPill</option><option value="mangadot">MangaDot</option></select><input id="query" class="input" placeholder="Titre du manga" aria-label="Titre du manga" maxlength="200" autocomplete="off"><button id="search-button">Rechercher</button></form><div class="grid" id="results"></div><div class="status" id="search-status" role="status" aria-live="polite"></div></section>
-<section><div class="section-title"><h2>Mangas suivis</h2><span id="subcount"></span></div><div class="grid" id="cards"></div><div class="status" id="status" role="status" aria-live="polite">Chargement…</div></section>
-<section><div class="section-title"><h2>Activité récente</h2><span>Contrôles et téléchargements</span></div><div id="activity" class="activity"><div class="empty">Chargement…</div></div></section></section>
+<section><div class="section-title"><h2>Mangas suivis</h2><span id="subcount"></span><span class="updated-at" id="library-updated"></span></div><div class="grid" id="cards"></div><div class="status" id="status" role="status" aria-live="polite">Chargement…</div></section>
+<section><div class="section-title"><h2>Activité récente</h2><span id="activity-note">Contrôles et téléchargements</span><span class="updated-at" id="activity-updated"></span></div><div id="activity" class="activity"><div class="empty">Chargement…</div></div></section></section>
 <section class="page" id="page-downloads"><section class="hero"><div><h1>Téléchargements en cours</h1><p>Chapitres en cours de téléchargement, actualisés toutes les deux secondes.</p></div><button class="button-secondary" onclick="loadDownloads()">↻ Actualiser</button></section><div class="downloads" id="downloads"><div class="empty">Chargement…</div></div><div class="status" id="downloads-status" role="status" aria-live="polite"></div></section>
-<section class="page" id="page-admin"><section class="hero"><div><h1>Administration</h1><p>État du service et paramètres actifs du conteneur.</p></div><button class="button-secondary" onclick="refreshAll()">↻ Actualiser</button></section><div class="admin-grid"><article class="panel"><div class="section-title" style="margin-top:0"><h2>Santé du service</h2></div><dl class="config"><dt>État</dt><dd id="admin-health">—</dd><dt>Connecteur</dt><dd id="admin-connector">—</dd><dt>Type de contenu</dt><dd id="admin-scope">—</dd><dt>Dossier de données</dt><dd id="admin-data">—</dd></dl></article><article class="panel"><div class="section-title" style="margin-top:0"><h2>Configuration active</h2></div><label for="ui-language">Langue</label> <select id="ui-language" class="input"><option value="fr">Français</option><option value="en">English</option></select><div class="field-row"><input id="auto-download" type="checkbox" onchange="toggleAutoDownload(this)" aria-label="Téléchargement automatique" style="accent-color:var(--accent)"><label for="auto-download" title="Remplace la configuration du serveur (RUSTYNEKO_AUTO_DOWNLOAD) pour cette session.">Téléchargement automatique</label></div><dl class="config"><dt>Intervalle de scan</dt><dd id="admin-interval">—</dd><dt>Téléchargement auto</dt><dd id="admin-auto">—</dd><dt>Export CBZ</dt><dd id="admin-cbz">—</dd><dt>Dossier de sortie</dt><dd id="admin-download">—</dd><dt>Délai entre requêtes</dt><dd id="admin-delay">—</dd><dt>Délais par connecteur</dt><dd id="admin-provider-delays">—</dd><dt>Cache de couvertures</dt><dd id="admin-cover-cache">—</dd></dl><p class="note">Les autres valeurs proviennent des variables d’environnement du conteneur.</p><form class="searchbar" onsubmit="savePollInterval(event)">
+<section class="page" id="page-admin"><section class="hero"><div><h1>Administration</h1><p>État du service et paramètres actifs du conteneur.</p></div><button class="button-secondary" onclick="refreshAll()">↻ Actualiser</button></section><div class="admin-grid"><article class="panel"><div class="section-title" style="margin-top:0"><h2>Santé du service</h2></div><dl class="config"><dt>État</dt><dd id="admin-health">—</dd><dt>Connecteur</dt><dd id="admin-connector">—</dd><dt>Dossier de données</dt><dd id="admin-data">—</dd></dl></article><article class="panel"><div class="section-title" style="margin-top:0"><h2>Configuration active</h2></div><label for="ui-language">Langue</label> <select id="ui-language" class="input"><option value="fr">Français</option><option value="en">English</option></select>
+<form class="settings-form" onsubmit="saveSettings(event)">
+  <div class="field-row"><input id="auto-download" type="checkbox" aria-label="Téléchargement automatique" style="accent-color:var(--accent)"><label for="auto-download">Téléchargement automatique</label></div>
+  <div class="field-row"><input id="setting-export-cbz" type="checkbox" aria-label="Export CBZ" style="accent-color:var(--accent)"><label for="setting-export-cbz">Export CBZ</label></div>
+  <div class="field-row"><input id="setting-log-enabled" type="checkbox" aria-label="Activer les journaux" style="accent-color:var(--accent)"><label for="setting-log-enabled">Activer les journaux</label></div>
+  <div class="settings-grid">
+    <div class="settings-field"><label for="setting-mangadex-lang">Langue des chapitres MangaDex</label><select id="setting-mangadex-lang" class="input"><option value="en">Anglais (en)</option><option value="fr">Français (fr)</option><option value="all">Toutes les langues</option></select></div>
+    <div class="settings-field"><label for="setting-naming-template">Modèle de nommage</label><input id="setting-naming-template" class="input" placeholder="{series}/{chapter}" autocomplete="off"></div>
+    <div class="settings-field"><label for="delay-weebcentral">Délai WeebCentral (ms)</label><input id="delay-weebcentral" class="input" type="number" min="900" max="60000" step="100" required></div>
+    <div class="settings-field"><label for="delay-mangadex">Délai MangaDex (ms)</label><input id="delay-mangadex" class="input" type="number" min="1600" max="60000" step="100" required></div>
+    <div class="settings-field"><label for="delay-mangapill">Délai MangaPill (ms)</label><input id="delay-mangapill" class="input" type="number" min="900" max="60000" step="100" required></div>
+    <div class="settings-field"><label for="delay-mangadot">Délai MangaDot (ms)</label><input id="delay-mangadot" class="input" type="number" min="900" max="60000" step="100" required></div>
+  </div>
+  <div class="admin-actions" style="margin-top:4px"><button id="settings-save">Enregistrer les paramètres</button><span id="settings-status" class="note" role="status" aria-live="polite"></span></div>
+</form>
+<dl class="config" style="margin-top:16px"><dt>Intervalle de scan</dt><dd id="admin-interval">—</dd><dt>Téléchargement auto</dt><dd id="admin-auto">—</dd><dt>Export CBZ</dt><dd id="admin-cbz">—</dd><dt>Dossier de sortie</dt><dd id="admin-download">—</dd><dt>Délai entre requêtes</dt><dd id="admin-delay">—</dd><dt>Délais par connecteur</dt><dd id="admin-provider-delays">—</dd><dt>Cache de couvertures</dt><dd id="admin-cover-cache">—</dd></dl><p class="note">Les valeurs par défaut proviennent des variables d’environnement du conteneur.</p><form class="searchbar" onsubmit="savePollInterval(event)">
   <label for="poll-interval-hours">Vérification automatique (heures)</label>
   <input id="poll-interval-hours" class="input" type="number" min="0" max="8760" step="any" required oninput="this.dataset.dirty='true'">
   <button id="poll-interval-save">Enregistrer</button>
@@ -60,7 +77,7 @@ main{max-width:1450px;margin:auto;padding:36px 5vw 70px}.page{display:none}.page
   </form>
 </dialog>
 </main>
-<footer class="site-footer">RustyNeko v__RUSTYNEKO_VERSION__ · <span class="build-label">compilé le</span> __RUSTYNEKO_BUILD_DATE__</footer>
+<footer class="site-footer" title="Version et date de compilation" aria-label="Version et date de compilation">RustyNeko v__RUSTYNEKO_VERSION__ · <span class="build-label">compilé le</span> __RUSTYNEKO_BUILD_DATE__</footer>
 <script>
 
 const language = localStorage.getItem('rustyneko-language') === 'en' ? 'en' : 'fr';
@@ -101,17 +118,28 @@ const staticTranslations = new Map(Object.entries({
     "0 désactive les vérifications automatiques.": "0 disables automatic checks.",
     "État": "Status",
     "Connecteur": "Connector",
-    "Type de contenu": "Content type",
     "Dossier de données": "Data folder",
     "Configuration active": "Active configuration",
     "Intervalle de scan": "Check interval",
     "Téléchargement auto": "Auto download",
     "Téléchargement automatique": "Auto download",
     "Export CBZ": "CBZ export",
+    "Activer les journaux": "Enable logs",
+    "Langue des chapitres MangaDex": "MangaDex chapter language",
+    "Anglais (en)": "English (en)",
+    "Français (fr)": "French (fr)",
+    "Toutes les langues": "All languages",
+    "Modèle de nommage": "Naming template",
+    "Délai WeebCentral (ms)": "WeebCentral delay (ms)",
+    "Délai MangaDex (ms)": "MangaDex delay (ms)",
+    "Délai MangaPill (ms)": "MangaPill delay (ms)",
+    "Délai MangaDot (ms)": "MangaDot delay (ms)",
+    "Enregistrer les paramètres": "Save settings",
+    "Prochaine vérification automatique": "Next automatic check",
     "Dossier de sortie": "Output folder",
     "Délai entre requêtes": "Request delay",
     "Cache de couvertures": "Cover cache",
-    "Les autres valeurs proviennent des variables d’environnement du conteneur.": "Other values come from the container environment variables.",
+    "Les valeurs par défaut proviennent des variables d’environnement du conteneur.": "Default values come from the container environment variables.",
     "Lancer un contrôle": "Run check",
     "Vérification": "Checking",
     "Importer des favoris RustyNeko": "Import RustyNeko bookmarks",
@@ -128,8 +156,12 @@ const staticTranslations = new Map(Object.entries({
     "Langue": "Language",
     "Délais par connecteur": "Per-connector delays",
     "Les téléchargements automatiques suivent la configuration du serveur (RUSTYNEKO_AUTO_DOWNLOAD).": "Automatic downloads follow the server configuration (RUSTYNEKO_AUTO_DOWNLOAD).",
-    "Remplace la configuration du serveur (RUSTYNEKO_AUTO_DOWNLOAD) pour cette session.": "Overrides the server configuration (RUSTYNEKO_AUTO_DOWNLOAD) for this session.",
+    "Remplace la configuration du serveur (RUSTYNEKO_AUTO_DOWNLOAD) pour les contrôles manuels (mémorisé dans ce navigateur).": "Overrides the server configuration (RUSTYNEKO_AUTO_DOWNLOAD) for manual checks (saved in this browser).",
     "● En ligne": "● Online",
+    "Session expirée": "Session expired",
+    "Le jeton d’accès n’est plus valide. Rouvrez le lien fourni par le serveur (celui qui contient ?token=…) ou rechargez cette page.": "Your access token is no longer valid. Reopen the link provided by the server (the one containing ?token=…) or reload this page.",
+    "Recharger": "Reload",
+    "Version et date de compilation": "Version and build date",
     "Catalogue": "Catalog",
     "compilé le": "built on",
     "RustyNeko · Téléchargements": "RustyNeko · Downloads"
@@ -142,7 +174,7 @@ function initializeLanguage() {
         window.location.reload();
     });
     if (language === 'en') {
-        for (const root of document.querySelectorAll('header, main, footer')) {
+        for (const root of document.querySelectorAll('header, main, footer, #auth-banner')) {
             const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
             for (let node = walker.nextNode(); node; node = walker.nextNode()) {
                 const translated = staticTranslations.get(node.nodeValue.trim().replace(/\s+/g, ' '));
@@ -162,7 +194,6 @@ function initializeLanguage() {
             if (label !== undefined) el.setAttribute('aria-label', label);
         }
     }
-    if (localStorage.getItem('rustyneko-auto-download') === 'on') $('auto-download').checked = true;
 }
 const activityStates = {
     checking: ['Vérification', 'Checking'],
@@ -193,6 +224,10 @@ const statusTranslations = new Map([
     ['URL invalide', 'Invalid URL'],
     ['titre invalide', 'Invalid title'],
     ['manga déjà suivi', 'Manga already followed'],
+    ['Destination indisponible.', 'Destination unavailable.'],
+    ['Destination indisponible : le prochain contrôle réessaiera', 'Destination unavailable. The next check will retry.'],
+    ['Marqueur de téléchargement introuvable, reprise depuis le dernier chapitre vu', 'Download marker unavailable. Resuming from the last seen chapter.'],
+    ['Indiquez zéro ou un intervalle entre une minute et un an.', 'Enter zero or an interval between one minute and one year.'],
 ]);
 function statusText(message) {
     if (!message || language !== 'en') return message;
@@ -202,6 +237,68 @@ function statusText(message) {
 }
 const $=id=>document.getElementById(id);let busy=false;
 function escapeHtml(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+const inFlight={library:false,health:false,activity:false,downloads:false,destinations:false};
+let authExpired=false,healthOk=null,activityOk=null,libraryLoaded=false,pendingAutoResume=0,autoToggledDuringCheck=false;
+class HttpError extends Error{constructor(status,message){super(message);this.name='HttpError';this.status=status}}
+function handleUnauthorized(){
+    authExpired=true;healthOk=false;
+    const banner=$('auth-banner');
+    if(banner){
+        banner.hidden=false;
+        const title=banner.querySelector('[data-auth-title]');
+        if(title)title.textContent=t('Session expirée','Session expired');
+        const copy=banner.querySelector('[data-auth-text]');
+        if(copy)copy.textContent=t('Le jeton d’accès n’est plus valide. Rouvrez le lien fourni par le serveur (celui qui contient ?token=…) ou rechargez cette page.','Your access token is no longer valid. Reopen the link provided by the server (the one containing ?token=…) or reload this page.');
+        const button=banner.querySelector('button');
+        if(button)button.textContent=t('Recharger','Reload');
+    }
+    const headerHealth=$('header-health');
+    if(headerHealth){
+        headerHealth.classList.add('offline');
+        headerHealth.textContent=t('● Hors ligne','● Offline');
+        headerHealth.title=t('Session expirée · rouvrez le lien avec ?token=…','Session expired · reopen the link with ?token=…');
+    }
+}
+async function readResponseJson(response){
+    let text='';
+    try{text=await response.text()}catch{return {data:null,invalid:false}}
+    if(!text.trim())return {data:null,invalid:false};
+    try{return {data:JSON.parse(text),invalid:false}}
+    catch{return {data:null,invalid:true}}
+}
+async function fetchJson(path,options){
+    let response;
+    try{response=await fetch(path,options)}
+    catch{throw new HttpError(0,t('Serveur injoignable','Server unreachable'))}
+    const parsed=await readResponseJson(response);
+    if(response.status===401){handleUnauthorized();throw new HttpError(401,t('Session expirée','Session expired'))}
+    if(!response.ok){
+        const detail=parsed.data&&typeof parsed.data.error==='string'?statusText(parsed.data.error):'';
+        throw new HttpError(response.status,detail||('HTTP '+response.status));
+    }
+    if(parsed.invalid)throw new HttpError(response.status,'HTTP '+response.status+' · '+t('réponse invalide','invalid response'));
+    return parsed.data??{};
+}
+function libraryStatus(){
+    const issues=[];
+    if(healthOk===false)issues.push(t('santé du service indisponible','service health unavailable'));
+    if(activityOk===false)issues.push(t('activité indisponible','activity unavailable'));
+    return issues.length?t('Liste synchronisée · ','Library synchronized · ')+issues.join(' · '):t('Liste synchronisée','List synchronized');
+}
+function isSyncStatus(text){return text===t('Liste synchronisée','List synchronized')||text.startsWith(t('Liste synchronisée · ','Library synchronized · '))}
+function refreshLibraryStatus(force=false){
+    if(!libraryLoaded||authExpired)return;
+    const el=$('status');
+    if(!el)return;
+    if(!force&&!isSyncStatus(el.textContent))return;
+    el.textContent=libraryStatus();
+}
+function setUpdated(id){
+    const el=$(id);
+    if(!el)return;
+    el.textContent=t('Actualisé à ','Updated ')+new Date().toLocaleTimeString(language==='en'?'en-GB':'fr-FR',{hour:'2-digit',minute:'2-digit'});
+    el.title=el.textContent;
+}
 const PAGES=['library','downloads','admin'];
 const pageTitles={
     library:['RustyNeko · Bibliothèque','RustyNeko · Library'],
@@ -225,29 +322,38 @@ function showPage(which,fromHash=false){
     if(!appReady)return;
     if(which==='admin'){loadHealth();loadDestinations();}
     else if(which==='downloads')loadDownloads();
+    else if(which==='library'){loadHealth();loadActivity();loadLibrary();}
 }
 function providerLabel(provider){return ({weebcentral:"WeebCentral",mangadex:"MangaDex",mangapill:"MangaPill",mangadot:"MangaDot"})[provider]||String(provider||t("Source inconnue", "Unknown source"))}
 function providerId(url,provider){if(provider==="mangapill"||provider==="mangadot")return ((url.match(/\/(?:manga)\/(\d+)(?:\/|$)/)||[])[1]||"");return ((url.match(/\/(?:series|title)\/([^/?#]+)/)||[])[1]||"")}
 function cover(title,url,index){
     const initials=escapeHtml((title||'M').split(/\s+/).slice(0,2).map(x=>x[0]).join(''));
-    return `<div class="cover" style="background:linear-gradient(145deg,hsl(${(index*53+230)%360} 38% 38%),#202938)"><span class="cover-initials" aria-hidden="true">${initials}</span>${url?`<img loading="lazy" src="${escapeHtml(url)}" alt="" onerror="this.remove()">`:''}</div>`
+    return `<div class="cover" style="background:linear-gradient(145deg,hsl(${(index*43+18)%360} 42% 34%),#201917)"><span class="cover-initials" aria-hidden="true">${initials}</span>${url?`<img loading="lazy" src="${escapeHtml(url)}" alt="" onerror="this.remove()">`:''}</div>`
 }
 function seriesCount(count){return language==='en'?count+' series':count+(count===1?' série':' séries')}
 async function loadLibrary(){
+    if(inFlight.library)return false;
+    inFlight.library=true;
     try{
-        const [r]=await Promise.all([fetch('/api/bookmarks'),loadDestinations()]);
-        if(!r.ok)throw Error('HTTP '+r.status);
-        const rows=await r.json();
+        const [rows]=await Promise.all([fetchJson('/api/bookmarks'),loadDestinations()]);
+        if(!Array.isArray(rows))throw new HttpError(0,t('Réponse invalide','Invalid response'));
         $('count').textContent=String(rows.length).padStart(2,'0');
         $('subcount').textContent=seriesCount(rows.length);
         $('cards').innerHTML=rows.map((b,i)=>{
             const id=providerId(b.url,b.provider);
             const published=b.latest_date?`<p class="chapter-date">${t('Publié le','Published')} ${escapeHtml(formatDate(b.latest_date))}</p>`:'';
-            return `<article class="card">${cover(b.title,b.cover_url,i)}<div class="body"><h3>${escapeHtml(b.title)}</h3><p>${escapeHtml(b.latest||t("Référence à initialiser au premier contrôle", "Baseline will be set at the first check"))}</p>${published}<span class="badge">${escapeHtml(providerLabel(b.provider))} · ${t("Suivi","Following")}</span><p class="destination-path">${escapeHtml(b.destination || destinations.default || t('Dossier par défaut','Default folder'))}</p><div class="card-actions"><button class="small-button button-secondary" data-title="${escapeHtml(b.title)}" data-provider="${escapeHtml(b.provider||'weebcentral')}" data-id="${escapeHtml(id)}" data-destination="${escapeHtml(b.destination||'')}" onclick="editMangaDestination(this.dataset)">${t('Modifier la destination','Change destination')}</button><button class="small-button button-danger" data-provider="${escapeHtml(b.provider||'weebcentral')}" data-id="${escapeHtml(id)}" onclick="removeManga(this.dataset.provider,this.dataset.id)">${t('Retirer', 'Remove')}</button></div></div></article>`
+            return `<article class="card">${cover(b.title,b.cover_url,i)}<div class="body"><h3>${escapeHtml(b.title)}</h3><p>${escapeHtml(b.latest||t("Référence à initialiser au premier contrôle", "Baseline will be set at the first check"))}</p>${published}<span class="badge">${escapeHtml(providerLabel(b.provider))}</span><p class="destination-path">${escapeHtml(b.destination || destinations.default || t('Dossier par défaut','Default folder'))}</p><div class="card-actions"><button class="small-button button-secondary" data-title="${escapeHtml(b.title)}" data-provider="${escapeHtml(b.provider||'weebcentral')}" data-id="${escapeHtml(id)}" data-destination="${escapeHtml(b.destination||'')}" onclick="editMangaDestination(this.dataset)">${t('Modifier la destination','Change destination')}</button><button class="small-button button-danger" data-provider="${escapeHtml(b.provider||'weebcentral')}" data-id="${escapeHtml(id)}" onclick="removeManga(this.dataset.provider,this.dataset.id)">${t('Retirer', 'Remove')}</button></div></div></article>`
         }).join('')||`<div class="empty">${t("Aucun manga suivi. Recherchez un titre ci-dessus pour l’ajouter.", "No followed manga. Search for a title above to add one.")}</div>`;
-        $('status').textContent=t("Liste synchronisée", "List synchronized");
+        libraryLoaded=true;
+        setUpdated('library-updated');
+        refreshLibraryStatus(true);
+        return true;
     }catch(e){
-        $('status').textContent=t("Erreur de chargement : ", "Could not load library: ")+e.message;
+        libraryLoaded=false;
+        $('status').textContent=e.status===401?t('Session expirée · rouvrez le lien avec ?token=…','Session expired · reopen the link with ?token=…'):t("Erreur de chargement : ", "Could not load library: ")+e.message;
+        return false;
+    }finally{
+        inFlight.library=false;
     }
 }
 function load(){return loadLibrary()}
@@ -268,12 +374,10 @@ async function savePollInterval(event){
     }
     button.disabled = true;
     try{
-        const response = await fetch('/api/settings/scheduler',{
+        const settings = await fetchJson('/api/settings/scheduler',{
             method:'PUT',headers:{'content-type':'application/json'},
             body:JSON.stringify({poll_interval_seconds:seconds})
         });
-        const settings = await response.json();
-        if(!response.ok) throw Error(settings.error || 'HTTP '+response.status);
         delete input.dataset.dirty;
         syncPollInterval(settings.poll_interval_seconds);
         status.textContent = t('Intervalle enregistré.','Interval saved.');
@@ -285,52 +389,187 @@ async function savePollInterval(event){
     }
 }
 
+let nextCheckAt=null,pollIntervalSeconds=0;
+function formatCountdown(seconds){
+    const s=Math.max(0,Math.floor(seconds));
+    const h=Math.floor(s/3600);
+    const m=Math.floor((s%3600)/60);
+    const sec=s%60;
+    const pad=n=>String(n).padStart(2,'0');
+    return h>0?`${h} h ${pad(m)} min ${pad(sec)} s`:(m>0?`${m} min ${pad(sec)} s`:`${sec} s`);
+}
+function renderNextRefresh(){
+    const el=$('next-refresh');
+    if(!el)return;
+    if(!pollIntervalSeconds){
+        el.textContent=t('↻ Planificateur désactivé','↻ Scheduler off');
+        return;
+    }
+    if(!nextCheckAt){
+        el.textContent=t('↻ Vérification en cours…','↻ Checking…');
+        return;
+    }
+    const remaining=Math.max(0,nextCheckAt-Math.floor(Date.now()/1000));
+    el.textContent=t('↻ Refresh dans ','↻ Refresh in ')+formatCountdown(remaining);
+}
+
+function syncField(id,value){
+    const el=$(id);
+    if(!el||document.activeElement===el)return;
+    if(el.type==='checkbox')el.checked=Boolean(value);
+    else el.value=value??'';
+}
+
+async function saveSettings(event){
+    event.preventDefault();
+    const button=$('settings-save'),status=$('settings-status');
+    button.disabled=true;
+    status.textContent='';
+    try{
+        const payload={
+            auto_download:$('auto-download').checked,
+            export_cbz:$('setting-export-cbz').checked,
+            log_enabled:$('setting-log-enabled').checked,
+            mangadex_language:$('setting-mangadex-lang').value,
+            naming_template:$('setting-naming-template').value.trim()||'{series}/{chapter}',
+            weebcentral_delay_ms:Math.max(900,Math.round($('delay-weebcentral').valueAsNumber||900)),
+            mangadex_delay_ms:Math.max(1600,Math.round($('delay-mangadex').valueAsNumber||1600)),
+            mangapill_delay_ms:Math.max(900,Math.round($('delay-mangapill').valueAsNumber||900)),
+            mangadot_delay_ms:Math.max(900,Math.round($('delay-mangadot').valueAsNumber||900)),
+        };
+        await fetchJson('/api/settings',{
+            method:'PUT',headers:{'content-type':'application/json'},
+            body:JSON.stringify(payload)
+        });
+        status.textContent=t('Paramètres enregistrés.','Settings saved.');
+        await loadHealth();
+    }catch(error){
+        status.textContent=error.message;
+    }finally{
+        button.disabled=false;
+    }
+}
+
 async function loadHealth(){
+    if(inFlight.health)return;
+    inFlight.health=true;
     const headerHealth=$('header-health');
     try{
-        const r=await fetch('/api/health');
-        if(!r.ok)throw Error('HTTP '+r.status);
-        const c=await r.json();
+        const c=await fetchJson('/api/health');
+        healthOk=true;
         const logoutButton=$('logout');
         if(logoutButton)logoutButton.style.display=c.auth_required?'':'none';
+        pollIntervalSeconds=Number(c.poll_interval_seconds||0);
+        nextCheckAt=typeof c.next_check_at==='number'?c.next_check_at:null;
+        renderNextRefresh();
         syncPollInterval(c.poll_interval_seconds);
         $('schedule').textContent=c.poll_interval_seconds?t(`Toutes les ${formatInterval(c.poll_interval_seconds)}`, `Every ${formatInterval(c.poll_interval_seconds)}`):t("Désactivé", "Disabled");
-        const box=$('auto-download');
-        if(box&&localStorage.getItem('rustyneko-auto-download')===null&&c.auto_download)box.checked=true;
-        const autoOn=box?.checked??false;
-        $('automation').textContent=((c.auto_download||autoOn)?((c.export_cbz?t("Activé · CBZ", "Enabled · CBZ"):t("Activé · images", "Enabled · images"))+(autoOn&&!c.auto_download?t(" · session", " · session"):"")):t("Désactivé", "Disabled"));
+        syncField('auto-download',c.auto_download);
+        syncField('setting-export-cbz',c.export_cbz);
+        syncField('setting-log-enabled',c.log_enabled);
+        syncField('setting-mangadex-lang',c.mangadex_language||'en');
+        syncField('setting-naming-template',c.naming_template||'{series}/{chapter}');
+        const pd=c.provider_delays_ms;
+        if(pd){
+            syncField('delay-weebcentral',pd.weebcentral);
+            syncField('delay-mangadex',pd.mangadex);
+            syncField('delay-mangapill',pd.mangapill);
+            syncField('delay-mangadot',pd.mangadot);
+        }
+        $('automation').textContent=c.auto_download?t("Activé", "Enabled"):t("Désactivé", "Disabled");
         $('admin-health').innerHTML=`<span class="health-good">${t("Opérationnel", "Operational")}</span>`;
         const connector=String(c.connector||'');
         headerHealth.classList.remove('offline');
         headerHealth.textContent=t('● En ligne','● Online');
-        headerHealth.title=t('Connecteur : ','Connector: ')+(connector?providerLabel(connector):'—')+(c.scope?' · '+c.scope:'');
+        headerHealth.title=t('Connecteur : ','Connector: ')+(connector?providerLabel(connector):'—');
         $('admin-connector').textContent=connector||'—';
-        $('admin-scope').textContent=c.scope||'—';
         $('admin-data').textContent=c.data_directory||'—';
         $('admin-interval').textContent=c.poll_interval_seconds?formatInterval(c.poll_interval_seconds):t("Désactivé", "Disabled");
         $('admin-auto').textContent=c.auto_download?t("Activé", "Enabled"):t("Désactivé", "Disabled");
         $('admin-cbz').textContent=c.export_cbz?t("Activé", "Enabled"):t("Désactivé", "Disabled");
         $('admin-download').textContent=c.download_directory||'—';
         $('admin-delay').textContent=(c.request_delay_ms??'—')+' ms';
-        const pd=c.provider_delays_ms;
         $('admin-provider-delays').textContent=pd?`WeebCentral ${pd.weebcentral} ms · MangaDex ${pd.mangadex} ms · MangaPill ${pd.mangapill} ms · MangaDot ${pd.mangadot} ms`:'—';
         $('admin-cover-cache').textContent=(c.cached_covers??0)+' images · '+formatBytes(c.cover_cache_bytes??0)+' · WebP';
         $('admin-status').textContent='';
     }catch(e){
+        healthOk=false;
         $('admin-health').innerHTML=`<span class="health-bad">${t("Indisponible", "Unavailable")}</span>`;
         headerHealth.classList.add('offline');
         headerHealth.textContent=t('● Hors ligne','● Offline');
-        headerHealth.title=e.message;
-        $('admin-status').textContent=t("Erreur de santé : ", "Health check failed: ")+e.message;
+        if(e.status===401){
+            headerHealth.title=t('Session expirée · rouvrez le lien avec ?token=…','Session expired · reopen the link with ?token=…');
+            $('admin-status').textContent=t('Session expirée · rouvrez le lien avec ?token=…','Session expired · reopen the link with ?token=…');
+        }else{
+            headerHealth.title=e.message;
+            $('admin-status').textContent=t("Erreur de santé : ", "Health check failed: ")+e.message;
+        }
+    }finally{
+        inFlight.health=false;
+        refreshLibraryStatus();
     }
 }
-function formatBytes(bytes){if(bytes<1024)return bytes+t(" o", " B");if(bytes<1048576)return (bytes/1024).toFixed(1)+t(" Ko", " KB");return (bytes/1048576).toFixed(1)+t(" Mo", " MB")}
+function formatBytes(bytes){
+    const n=Number(bytes);
+    if(!Number.isFinite(n)||n<0)return '—';
+    const locale=language==='en'?'en-GB':'fr-FR';
+    const decimal=value=>value.toLocaleString(locale,{minimumFractionDigits:1,maximumFractionDigits:1});
+    if(n<1024)return Math.round(n).toLocaleString(locale)+t(" o", " B");
+    if(n<1048576)return decimal(n/1024)+t(" Ko", " KB");
+    return decimal(n/1048576)+t(" Mo", " MB");
+}
 function formatInterval(s){if(s%86400===0)return (s/86400)+t(" j", " d");if(s%3600===0)return (s/3600)+' h';if(s%60===0)return (s/60)+' min';return s+' s'}
 function formatDate(value){const d=new Date(value);if(Number.isNaN(d.getTime()))return value;return d.toLocaleDateString(language==='en'?'en-GB':'fr-FR',{day:'2-digit',month:'short',year:'numeric'})}
 function formatElapsed(start){const s=Math.max(0,Math.floor(Date.now()/1000-start));if(s<60)return s+' s';const m=Math.floor(s/60);return m<60?m+' min':Math.floor(m/60)+' h '+String(m%60).padStart(2,'0')}
-async function loadDownloads(){try{const r=await fetch('/api/downloads');if(!r.ok)throw Error('HTTP '+r.status);const rows=await r.json();$('downloads').innerHTML=rows.map(job=>{const pct=job.pages_total?Math.max(0,Math.min(100,Math.round(job.pages_done*100/job.pages_total))):0;const pages=job.pages_total?`${job.pages_done}/${job.pages_total}`:t('préparation','preparing');return `<article class="download-row"><div class="download-head"><div><b>${escapeHtml(job.series)} · ${escapeHtml(job.chapter)}</b><small>${escapeHtml(providerLabel(job.provider))} · ${pages}</small></div><small>${formatElapsed(job.started_at)}</small></div><div class="progress"><span style="width:${pct}%"></span></div></article>`}).join('')||`<div class="empty">${t('Aucun téléchargement en cours.','No active downloads.')}</div>`;$('downloads-status').textContent=rows.length?rows.length+t(' téléchargement(s) en cours',' download(s) in progress'):''}catch(e){$('downloads').innerHTML=`<div class="empty">${t('Serveur injoignable. Lance RustyNeko en mode headless pour voir les téléchargements.','Server unreachable. Start RustyNeko in headless mode to see downloads.')}</div>`;$('downloads-status').textContent=e.message}}
-async function loadActivity(){try{const r=await fetch('/api/activity');const rows=await r.json();$('activity').innerHTML=rows.slice(0,30).map(a=>`<div class="activity-row"><div class="meta"><b>${escapeHtml(a.series)}${a.chapter?' · '+escapeHtml(a.chapter):''}</b><small>${escapeHtml(statusText(a.detail))} · ${new Date(a.updated_at*1000).toLocaleString(language === 'en' ? 'en-GB' : 'fr-FR')}</small></div><span class="state ${escapeHtml(a.state)}">${escapeHtml(activityState(a.state))}</span></div>`).join('')||`<div class="empty">${t("Aucune activité récente. Lancez un contrôle pour initialiser vos séries.", "No recent activity. Run a check to initialize your series.")}</div>`}catch(e){$('activity').innerHTML=`<div class="empty">${t("Activité indisponible.", "Activity unavailable.")}</div>`}}
-async function searchManga(event){event.preventDefault();const q=$('query').value.trim(),provider=$('provider').value;if(!q)return;$('search-button').disabled=true;$('search-status').textContent=t("Recherche ", "Searching ")+(providerLabel(provider))+'…';$('results').innerHTML='';try{const [r]=await Promise.all([fetch('/api/search?q='+encodeURIComponent(q)+'&provider='+encodeURIComponent(provider)),loadDestinations()]);if(!r.ok)throw Error(t("Le catalogue est inaccessible ou a refusé la requête (HTTP ", "The catalog is unavailable or rejected the request (HTTP ")+r.status+')');const rows=await r.json();$('results').innerHTML=rows.map((m,i)=>`<article class="card">${cover(m.title,m.cover_url,i+2)}<div class="body"><h3>${escapeHtml(m.title)}</h3><p>${escapeHtml(providerLabel(m.provider))}</p>${m.bookmarked?'':`<select class="input destination-select add-destination" aria-label="${t('Destination','Destination')}">${destinationOptions()}</select>`}<div class="card-actions"><span class="badge">Manga</span>${m.bookmarked?`<span class="note">${t("Déjà suivi", "Already followed")}</span>`:`<button class="small-button add-button" data-title="${escapeHtml(m.title)}" data-url="${escapeHtml(m.url)}" data-cover="${escapeHtml(m.cover_url||'')}" data-provider="${escapeHtml(m.provider)}" onclick="addManga(this.dataset.title,this.dataset.url,this.dataset.cover,this.dataset.provider,this.closest('.card').querySelector('.add-destination').value)">${t('Ajouter','Add')}</button>`}</div></div></article>`).join('')||`<div class="empty">${t("Aucun résultat trouvé.", "No results found.")}</div>`;$('search-status').textContent=rows.length+t(" résultat(s)", " result(s)")}catch(e){$('search-status').textContent=t("Erreur : ", "Error: ")+e.message}finally{$('search-button').disabled=false}}
+async function loadDownloads(){
+    if(inFlight.downloads)return;
+    inFlight.downloads=true;
+    try{
+        const rows=await fetchJson('/api/downloads');
+        if(!Array.isArray(rows))throw new HttpError(0,t('Réponse invalide','Invalid response'));
+        $('downloads').innerHTML=rows.map(job=>{
+            const pct=job.pages_total?Math.max(0,Math.min(100,Math.round(job.pages_done*100/job.pages_total))):0;
+            const pages=job.pages_total?`${job.pages_done}/${job.pages_total}`:t('préparation','preparing');
+            return `<article class="download-row"><div class="download-head"><div><b>${escapeHtml(job.series)} · ${escapeHtml(job.chapter)}</b><small>${escapeHtml(providerLabel(job.provider))} · ${pages}</small></div><small>${formatElapsed(job.started_at)}</small></div><div class="progress"><span style="width:${pct}%"></span></div></article>`
+        }).join('')||`<div class="empty">${t('Aucun téléchargement en cours.','No active downloads.')}</div>`;
+        $('downloads-status').textContent=rows.length?rows.length+t(' téléchargement(s) en cours',' download(s) in progress'):'';
+    }catch(e){
+        if(e.status===401){
+            $('downloads').innerHTML=`<div class="empty">${t('Session expirée. Rouvrez le lien contenant ?token=… pour continuer.','Session expired. Reopen the link containing ?token=… to continue.')}</div>`;
+            $('downloads-status').textContent=t('Session expirée','Session expired');
+        }else if(e.status===0){
+            $('downloads').innerHTML=`<div class="empty">${t('Serveur injoignable. Lance RustyNeko en mode headless pour voir les téléchargements.','Server unreachable. Start RustyNeko in headless mode to see downloads.')}</div>`;
+            $('downloads-status').textContent=e.message;
+        }else{
+            $('downloads').innerHTML=`<div class="empty">${t('Téléchargements indisponibles.','Downloads unavailable.')}</div>`;
+            $('downloads-status').textContent=e.message;
+        }
+    }finally{
+        inFlight.downloads=false;
+    }
+}
+async function loadActivity(){
+    if(inFlight.activity)return;
+    inFlight.activity=true;
+    try{
+        const rows=await fetchJson('/api/activity');
+        if(!Array.isArray(rows))throw new HttpError(0,t('Réponse invalide','Invalid response'));
+        activityOk=true;
+        $('activity').innerHTML=rows.slice(0,30).map(a=>`<div class="activity-row"><div class="meta"><b>${escapeHtml(a.series)}${a.chapter?' · '+escapeHtml(a.chapter):''}</b><small>${escapeHtml(statusText(a.detail))} · ${new Date(a.updated_at*1000).toLocaleString(language === 'en' ? 'en-GB' : 'fr-FR',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'})}</small></div><span class="state ${escapeHtml(a.state)}">${escapeHtml(activityState(a.state))}</span></div>`).join('')||`<div class="empty">${t("Aucune activité récente. Lancez un contrôle pour initialiser vos séries.", "No recent activity. Run a check to initialize your series.")}</div>`;
+        const note=$('activity-note');
+        if(note)note.textContent=rows.length>30?t('30 dernières · historique max 80','latest 30 · history capped at 80'):t('Contrôles et téléchargements','Checks and downloads');
+        setUpdated('activity-updated');
+    }catch(e){
+        activityOk=false;
+        $('activity').innerHTML=`<div class="empty">${e.status===401?t('Session expirée. Rouvrez le lien contenant ?token=… pour continuer.','Session expired. Reopen the link containing ?token=… to continue.'):t("Activité indisponible.", "Activity unavailable.")}</div>`;
+        const note=$('activity-note');
+        if(note)note.textContent='';
+    }finally{
+        inFlight.activity=false;
+        refreshLibraryStatus();
+    }
+}
+async function searchManga(event){event.preventDefault();const q=$('query').value.trim(),provider=$('provider').value;if(!q)return;$('search-button').disabled=true;$('search-status').textContent=t("Recherche ", "Searching ")+(providerLabel(provider))+'…';$('results').innerHTML='';try{const [rows]=await Promise.all([fetchJson('/api/search?q='+encodeURIComponent(q)+'&provider='+encodeURIComponent(provider)),loadDestinations()]);if(!Array.isArray(rows))throw new HttpError(0,t('Réponse invalide','Invalid response'));$('results').innerHTML=rows.map((m,i)=>`<article class="card">${cover(m.title,m.cover_url,i+2)}<div class="body"><h3>${escapeHtml(m.title)}</h3><p>${escapeHtml(providerLabel(m.provider))}</p>${m.bookmarked?'':`<select class="input destination-select add-destination" aria-label="${t('Destination','Destination')}">${destinationOptions()}</select>`}<div class="card-actions"><span class="badge">Manga</span>${m.bookmarked?`<span class="note">${t("Déjà suivi", "Already followed")}</span>`:`<button class="small-button add-button" data-title="${escapeHtml(m.title)}" data-url="${escapeHtml(m.url)}" data-cover="${escapeHtml(m.cover_url||'')}" data-provider="${escapeHtml(m.provider)}" onclick="addManga(this.dataset.title,this.dataset.url,this.dataset.cover,this.dataset.provider,this.closest('.card').querySelector('.add-destination').value)">${t('Ajouter','Add')}</button>`}</div></div></article>`).join('')||`<div class="empty">${t("Aucun résultat trouvé.", "No results found.")}</div>`;$('search-status').textContent=rows.length+t(" résultat(s)", " result(s)")}catch(e){$('search-status').textContent=t("Erreur : ", "Error: ")+e.message}finally{$('search-button').disabled=false}}
 let destinations = {default:'', paths:[]};
 
 function destinationOptions(current=''){
@@ -344,11 +583,13 @@ function destinationOptions(current=''){
 }
 
 async function loadDestinations(){
+    if(inFlight.destinations)return;
+    inFlight.destinations=true;
     const list = $('destination-list');
     try{
-        const response = await fetch('/api/destinations');
-        if(!response.ok) throw Error('HTTP '+response.status);
-        destinations = await response.json();
+        const data = await fetchJson('/api/destinations');
+        if(!data||!Array.isArray(data.paths))throw new HttpError(0,t('Réponse invalide','Invalid response'));
+        destinations = {default:String(data.default||''),paths:data.paths.map(path=>String(path))};
         list.replaceChildren(...[destinations.default,...destinations.paths].map((path,index)=>{
             const item = document.createElement('li');
             item.textContent = path + (index===0 ? t(' (par défaut)',' (default)') : '');
@@ -358,7 +599,11 @@ async function loadDestinations(){
             select.innerHTML = destinationOptions(select.value);
         }
     }catch(error){
-        $('destination-status').textContent = t('Destinations indisponibles','Destinations unavailable') + ' · ' + error.message;
+        $('destination-status').textContent = error.status===401
+            ? t('Session expirée · rouvrez le lien avec ?token=…','Session expired · reopen the link with ?token=…')
+            : t('Destinations indisponibles','Destinations unavailable') + ' · ' + error.message;
+    }finally{
+        inFlight.destinations=false;
     }
 }
 
@@ -369,15 +614,14 @@ async function addDestination(event){
     if(!path) return;
     button.disabled = true;
     try{
-        const response = await fetch('/api/destinations',{
+        await fetchJson('/api/destinations',{
             method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({path})
         });
-        if(!response.ok) throw Error((await response.json()).error || 'HTTP '+response.status);
         input.value = '';
         status.textContent = t('Destination enregistrée.','Destination saved.');
         await loadDestinations();
     }catch(error){
-        status.textContent = error.message;
+        status.textContent = error.status===401?t('Session expirée · rouvrez le lien avec ?token=…','Session expired · reopen the link with ?token=…'):error.message;
     }finally{
         button.disabled = false;
     }
@@ -400,14 +644,13 @@ async function saveMangaDestination(event){
     const url = '/api/bookmarks/'+encodeURIComponent(dialog.dataset.provider)+'/'+encodeURIComponent(dialog.dataset.id)+'/destination';
     button.disabled = true;
     try{
-        const response = await fetch(url,{
+        await fetchJson(url,{
             method:'PUT', headers:{'content-type':'application/json'}, body:JSON.stringify({destination})
         });
-        if(!response.ok) throw Error((await response.json()).error || 'HTTP '+response.status);
         dialog.close();
         await load();
     }catch(error){
-        $('destination-edit-status').textContent = error.message;
+        $('destination-edit-status').textContent = error.status===401?t('Session expirée · rouvrez le lien avec ?token=…','Session expired · reopen the link with ?token=…'):error.message;
     }finally{
         button.disabled = false;
     }
@@ -417,12 +660,11 @@ async function addManga(title,url,cover_url,provider,destination){
     const buttons=[...document.querySelectorAll('.add-button')];
     for(const button of buttons)button.disabled=true;
     try{
-        const r=await fetch('/api/bookmarks',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({title,url,cover_url,provider,destination:destination||null})});
-        if(!r.ok){const e=await r.json();throw Error(statusText(e.error)||'HTTP '+r.status)}
+        await fetchJson('/api/bookmarks',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({title,url,cover_url,provider,destination:destination||null})});
         $('search-status').textContent=t("Manga ajouté à la liste de téléchargement.", "Manga added to the download list.");
         await load();
     }catch(e){
-        $('search-status').textContent=t("Ajout impossible : ", "Could not add manga: ")+e.message;
+        $('search-status').textContent=t("Ajout impossible : ", "Could not add manga: ")+(e.status===401?t('Session expirée · rouvrez le lien avec ?token=…','Session expired · reopen the link with ?token=…'):e.message);
     }finally{
         for(const button of buttons)button.disabled=false;
     }
@@ -437,18 +679,16 @@ async function importBookmarks(format='hakuneko'){
     try{
         if(file.size > 10*1024*1024) throw Error(t('Le fichier dépasse 10 Mio.','File exceeds 10 MiB.'));
         const endpoint = native ? '/api/bookmarks/import-rustyneko' : '/api/bookmarks/import';
-        const response = await fetch(endpoint,{
+        const result = await fetchJson(endpoint,{
             method:'POST',headers:{'content-type':'application/json'},body:await file.arrayBuffer()
         });
-        const result = await response.json();
-        if(!response.ok) throw Error(statusText(result.error) || 'HTTP '+response.status);
         status.textContent = t(
             `${result.imported} ajouté(s), ${result.duplicates} déjà présent(s), ${result.unsupported} ignoré(s).`,
             `Imported: ${result.imported}. Already present: ${result.duplicates}. Skipped: ${result.unsupported}.`
         );
         await load();
     }catch(error){
-        status.textContent = t('Import impossible : ', 'Import failed: ')+error.message;
+        status.textContent = t('Import impossible : ', 'Import failed: ')+(error.status===401?t('Session expirée · rouvrez le lien avec ?token=…','Session expired · reopen the link with ?token=…'):error.message);
     }finally{
         input.value = '';
     }
@@ -461,13 +701,11 @@ async function importTachibk(){
     status.textContent=t("Import Mihon en cours…", "Importing Mihon backup…");
     try{
         if(file.size>16*1024*1024)throw Error(t("Le fichier dépasse 16 Mio.", "File exceeds 16 MiB."));
-        const r=await fetch('/api/bookmarks/import-tachibk',{method:'POST',headers:{'content-type':'application/octet-stream'},body:await file.arrayBuffer()});
-        const result=await r.json();
-        if(!r.ok)throw Error(statusText(result.error)||'HTTP '+r.status);
+        const result=await fetchJson('/api/bookmarks/import-tachibk',{method:'POST',headers:{'content-type':'application/octet-stream'},body:await file.arrayBuffer()});
         status.textContent=t(`${result.imported} ajouté(s), ${result.duplicates} déjà présent(s), ${result.unsupported} source(s) non supportée(s).`, `Imported: ${result.imported}. Already present: ${result.duplicates}. Unsupported sources: ${result.unsupported}.`);
         await load();
     }catch(e){
-        status.textContent=t("Import impossible : ", "Import failed: ")+e.message;
+        status.textContent=t("Import impossible : ", "Import failed: ")+(e.status===401?t('Session expirée · rouvrez le lien avec ?token=…','Session expired · reopen the link with ?token=…'):e.message);
     }finally{
         input.value='';
     }
@@ -477,12 +715,11 @@ async function removeManga(provider,id){
     if(!confirm(t('Retirer ce manga ?','Remove this manga?')))return;
     const status=$('status');
     try{
-        const r=await fetch('/api/bookmarks/'+encodeURIComponent(provider)+'/'+encodeURIComponent(id),{method:'DELETE'});
-        if(!r.ok)throw Error('HTTP '+r.status);
-        await load();
-        status.textContent=t("Manga retiré.", "Manga removed.");
+        await fetchJson('/api/bookmarks/'+encodeURIComponent(provider)+'/'+encodeURIComponent(id),{method:'DELETE'});
+        const loaded=await load();
+        if(loaded&&!authExpired)status.textContent=t("Manga retiré.", "Manga removed.");
     }catch(e){
-        status.textContent=t("Suppression impossible : ", "Could not remove manga: ")+e.message;
+        status.textContent=t("Suppression impossible : ", "Could not remove manga: ")+(e.status===401?t('Session expirée · rouvrez le lien avec ?token=…','Session expired · reopen the link with ?token=…'):e.message);
     }
 }
 const pendingDots='<span class="pending-dots" aria-hidden="true"><span>.</span><span>.</span><span>.</span></span>';
@@ -490,11 +727,61 @@ const pendingDots='<span class="pending-dots" aria-hidden="true"><span>.</span><
 // three dots animate, so the text never shifts while a check runs.
 function setChecking(active){for(const id of ['check','admin-check']){const b=$(id);if(!b)continue;if(active){if(b.dataset.label===undefined){b.dataset.label=b.innerHTML;b.dataset.minw=String(b.offsetWidth);b.dataset.align=b.style.textAlign||''}b.disabled=true;b.style.minWidth=b.dataset.minw+'px';b.style.textAlign='left';b.innerHTML='<span class="check-label">'+t("Vérification", "Checking")+'</span>'+pendingDots+'<span class="check-count" id="'+id+'-count">0/0</span>'}else{b.disabled=false;if(b.dataset.label!==undefined){b.innerHTML=b.dataset.label;b.style.minWidth='';b.style.textAlign=b.dataset.align||'';delete b.dataset.label;delete b.dataset.minw;delete b.dataset.align}}}}
 function setCheckCount(checked,total){for(const id of ['check','admin-check']){const el=$(id)?.querySelector('.check-count');if(el)el.textContent=String(checked)+(total!==undefined?'/'+total:'')}}
-async function pollCheckProgress(){try{const r=await fetch('/api/check/progress');if(!r.ok)return null;const p=await r.json();if(p.active)setCheckCount(p.series_checked??0,p.series_total??0);return p}catch(e){return null}}
+async function pollCheckProgress(){try{const p=await fetchJson('/api/check/progress');if(p.active)setCheckCount(p.series_checked??0,p.series_total??0);return p}catch(e){if(e.status===401)throw e;return null}}
 async function waitForCheckCompletion(){let failures=0;while(true){await new Promise(resolve=>setTimeout(resolve,500));const p=await pollCheckProgress();if(!p){failures+=1;if(failures>=10)throw Error(t("Impossible de suivre la progression du contrôle.", "Could not poll check progress."));continue}failures=0;if(!p.active){return p.last_report||{updated:0,downloaded:0,initialized:0,unchanged:0,errors:[]}}}}
-async function checkUpdates(){if(busy)return;busy=true;const wasAuto=$('auto-download')?.checked??false;setChecking(true);$('admin-check-status').textContent=t("Vérification en cours…", "Checking for updates…");$('status').textContent=t("Contrôle des nouveaux chapitres…", "Checking for new chapters…");try{const r=await fetch('/api/check',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({download:$('auto-download')?.checked??false})});const payload=await r.json().catch(()=>({}));if(!r.ok)throw Error(statusText(payload.error)||'HTTP '+r.status);if(payload.active)setCheckCount(payload.series_checked??0,payload.series_total??0);const x=payload.active?await waitForCheckCompletion():payload;const message=t(`Terminé · ${x.updated} série(s) actualisée(s) · ${x.downloaded} téléchargement(s) · ${x.initialized} référence(s) initialisée(s) · ${x.unchanged} à jour`, `Done · Updated: ${x.updated} · Downloads: ${x.downloaded} · Baselines set: ${x.initialized} · Up to date: ${x.unchanged}`)+(x.errors?.length?' · '+x.errors.map(statusText).join(' / '):'');await Promise.all([load(),loadActivity()]);$('status').textContent=message;$('admin-check-status').textContent=message;await resumeWhenAutoEnabled(wasAuto,x.updated)}catch(e){$('status').textContent=t("Vérification interrompue : ", "Check failed: ")+e.message;$('admin-check-status').textContent=e.message}finally{busy=false;setChecking(false)}}
-async function resumeWhenAutoEnabled(wasAuto,updated){if(wasAuto||!updated||!$('auto-download')?.checked)return;$('status').textContent=t(`Téléchargement automatique activé · reprise des ${updated} série(s) avec nouveautés…`, `Auto download enabled · downloading new chapters for ${updated} series…`);await checkUpdates()}
-function toggleAutoDownload(el){localStorage.setItem('rustyneko-auto-download',el.checked?'on':'off');loadHealth();if(el.checked){$('status').textContent=t("Téléchargement automatique activé · contrôle des séries en cours…", "Auto download enabled · checking series…");checkUpdates()}else{$('status').textContent=t("Téléchargement automatique désactivé pour cette session.", "Auto download disabled for this session.")}}
+async function checkUpdates(){
+    if(busy)return;
+    busy=true;
+    const wasAuto=$('auto-download')?.checked??false;
+    setChecking(true);
+    $('admin-check-status').textContent=t("Vérification en cours…", "Checking for updates…");
+    $('status').textContent=t("Contrôle des nouveaux chapitres…", "Checking for new chapters…");
+    try{
+        const payload=await fetchJson('/api/check',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({download:wasAuto})});
+        if(payload.active)setCheckCount(payload.series_checked??0,payload.series_total??0);
+        const x=payload.active?await waitForCheckCompletion():payload;
+        const message=t(`Terminé · ${x.updated} série(s) actualisée(s) · ${x.downloaded} téléchargement(s) · ${x.initialized} référence(s) initialisée(s) · ${x.unchanged} à jour`, `Done · Updated: ${x.updated} · Downloads: ${x.downloaded} · Baselines set: ${x.initialized} · Up to date: ${x.unchanged}`)+(x.errors?.length?' · '+x.errors.map(statusText).join(' / '):'');
+        const [loaded]=await Promise.all([load(),loadActivity()]);
+        if(loaded&&!authExpired)$('status').textContent=message;
+        $('admin-check-status').textContent=message;
+        // The backend separates "seen" from "downloaded": if the user enabled
+        // auto download while this check was running, replay it once busy is false.
+        if(autoToggledDuringCheck&&($('auto-download')?.checked??false))pendingAutoResume=Math.max(1,x.updated||0);
+    }catch(e){
+        $('status').textContent=t("Vérification interrompue : ", "Check failed: ")+e.message;
+        $('admin-check-status').textContent=e.message;
+    }finally{
+        busy=false;
+        setChecking(false);
+        autoToggledDuringCheck=false;
+        if(pendingAutoResume){
+            const count=pendingAutoResume;
+            pendingAutoResume=0;
+            setTimeout(()=>resumeWhenAutoEnabled(count),0);
+        }
+    }
+}
+async function resumeWhenAutoEnabled(updated){
+    if(busy||authExpired||!($('auto-download')?.checked??false))return;
+    $('status').textContent=updated>1
+        ?t(`Téléchargement automatique activé · reprise des ${updated} série(s) avec nouveautés…`, `Auto download enabled · downloading new chapters for ${updated} series…`)
+        :t("Téléchargement automatique activé · reprise du contrôle avec téléchargement…", "Auto download enabled · re-running the check with downloads…");
+    checkUpdates();
+}
+function toggleAutoDownload(el){
+    localStorage.setItem('rustyneko-auto-download',el.checked?'on':'off');
+    if(busy){
+        autoToggledDuringCheck=el.checked;
+        if(!el.checked)pendingAutoResume=0;
+    }
+    loadHealth();
+    if(el.checked){
+        $('status').textContent=t("Téléchargement automatique activé · contrôle des séries en cours…", "Auto download enabled · checking series…");
+        if(!busy)checkUpdates();
+    }else{
+        $('status').textContent=t("Téléchargement automatique désactivé pour les contrôles manuels.", "Auto download disabled for manual checks.");
+    }
+}
 async function logout(){try{await fetch('/api/auth/logout',{method:'POST'})}finally{window.location.href='/'}}
 function refreshAll(){return Promise.all([loadLibrary(),loadHealth(),loadActivity(),loadDownloads()])}
 initializeLanguage();
@@ -502,6 +789,17 @@ showPage(currentPage(),true);
 appReady=true;
 addEventListener('hashchange',()=>showPage(currentPage(),true));
 addEventListener('popstate',()=>showPage(currentPage(),true));
-setInterval(()=>{if(document.visibilityState==='visible'&&$('page-downloads').classList.contains('active'))loadDownloads()},2000);
+function libraryPolling(){return !authExpired&&document.visibilityState==='visible'&&$('page-library').classList.contains('active')}
+setInterval(renderNextRefresh,1000);
+setInterval(()=>{if(document.visibilityState==='visible'&&!authExpired&&$('page-downloads').classList.contains('active'))loadDownloads()},2000);
+setInterval(()=>{if(libraryPolling())loadActivity()},15000);
+setInterval(()=>{if(libraryPolling())loadHealth()},30000);
+setInterval(()=>{if(libraryPolling())loadLibrary()},60000);
+addEventListener('visibilitychange',()=>{
+    if(document.visibilityState!=='visible'||authExpired)return;
+    if($('page-downloads').classList.contains('active'))loadDownloads();
+    else if(libraryPolling()){loadActivity();loadHealth();loadLibrary();}
+    else if($('page-admin').classList.contains('active')){loadHealth();loadDestinations();}
+});
 refreshAll();
 </script></body></html>

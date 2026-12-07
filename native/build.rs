@@ -27,15 +27,18 @@ fn main() {
     }
 }
 
-/// UTC calendar date of this build, without pulling a date crate into the
-/// build script. `days` is the number of days since 1970-01-01.
+/// UTC calendar date and time of this build, without pulling a date crate into
+/// the build script. `days` is the number of days since 1970-01-01.
 fn build_date_utc() -> String {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0);
     let (year, month, day) = civil_from_days((seconds / 86_400) as i64);
-    format!("{year:04}-{month:02}-{day:02}")
+    let day_seconds = seconds % 86_400;
+    let hour = day_seconds / 3600;
+    let minute = (day_seconds % 3600) / 60;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
 }
 
 /// Howard Hinnant's civil-from-days algorithm.
