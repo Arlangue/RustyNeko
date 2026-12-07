@@ -110,6 +110,8 @@ jobs:
         run: cargo test --locked -p rustyneko --no-default-features
       - name: Check the Linux desktop build
         run: cargo check --locked -p rustyneko
+      - name: Validate the Compose file
+        run: docker compose config --quiet
       - name: Build the headless Docker image
         run: docker build --pull --tag rustyneko:local .
       - name: Start container and check the web dashboard API
@@ -129,6 +131,7 @@ jobs:
             sleep 1
           done
           jq -e '.ok == true and .product == "RustyNeko" and .scope == "manga" and .poll_interval_seconds == 0 and .auto_download == false' health.json
+          curl --fail --silent http://127.0.0.1:18765/healthz | grep -qx "ok"
           curl --fail --silent http://127.0.0.1:18765/ | grep -q "RustyNeko"
       - name: Build release executables and save the Docker image
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'

@@ -21,18 +21,24 @@ fn log_lock() -> &'static Mutex<()> {
     LOG_LOCK.get_or_init(|| Mutex::new(()))
 }
 
-/// Returns `%LOCALAPPDATA%\RustyNeko\rustyneko.log` on Windows (or the
-/// platform's local data directory equivalent).
+/// Returns `$RUSTYNEKO_DATA_DIR/rustyneko.log` in containers, otherwise
+/// `%LOCALAPPDATA%\RustyNeko\rustyneko.log` on Windows (or the platform's local
+/// data directory equivalent).
 pub fn log_file_path() -> PathBuf {
     LOG_PATH
         .get_or_init(|| {
             #[cfg(test)]
             let path = crate::test_support::data_root().join("rustyneko.log");
             #[cfg(not(test))]
-            let path = dirs_next::data_local_dir()
-                .unwrap_or_else(std::env::temp_dir)
-                .join("RustyNeko")
-                .join("rustyneko.log");
+            let path = std::env::var_os("RUSTYNEKO_DATA_DIR")
+                .map(PathBuf::from)
+                .map(|directory| directory.join("rustyneko.log"))
+                .unwrap_or_else(|| {
+                    dirs_next::data_local_dir()
+                        .unwrap_or_else(std::env::temp_dir)
+                        .join("RustyNeko")
+                        .join("rustyneko.log")
+                });
             path
         })
         .clone()

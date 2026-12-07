@@ -66,11 +66,13 @@ the server stores an `HttpOnly; SameSite=Strict` cookie and strips the token
 from the URL. Scripts can send `Authorization: Bearer <token>` or
 `X-Auth-Token: <token>`.
 
-The server rejects `Host` values other than `127.0.0.1`, `localhost` and
-`[::1]`. When a reverse proxy forwards a public hostname, add it with
-`RUSTYNEKO_ALLOWED_HOSTS=rustyneko.example.com`. Set
+Use a long random token (`openssl rand -base64 32`); short values are accepted
+for compatibility but produce a warning. The server rejects `Host` values other
+than `127.0.0.1`, `localhost` and `[::1]`. When a reverse proxy forwards a public
+hostname, add it with `RUSTYNEKO_ALLOWED_HOSTS=rustyneko.example.com`. Set
 `RUSTYNEKO_COOKIE_SECURE=true` behind HTTPS. Mutating API routes require a JSON
-or binary `Content-Type`; cross-site HTML forms are rejected.
+or binary `Content-Type`; cross-site browser requests (`Sec-Fetch-Site:
+cross-site`) and HTML forms are rejected.
 
 For Docker secrets, put the token in `./secrets/rustyneko_auth_token`, follow the
 commented `secrets:` block in `docker-compose.yml`, and set

@@ -428,17 +428,10 @@ fn validate_auth_config(token: Option<&str>, address: SocketAddr) -> Result<()> 
         );
     }
     if trimmed.len() < MIN_AUTH_TOKEN_LEN {
-        if address.ip().is_loopback() {
-            eprintln!(
-                "warning: RUSTYNEKO_AUTH_TOKEN is shorter than {MIN_AUTH_TOKEN_LEN} characters; \
-                 use a long random value before exposing the service."
-            );
-        } else {
-            bail!(
-                "RUSTYNEKO_AUTH_TOKEN must contain at least {MIN_AUTH_TOKEN_LEN} characters when \
-                 binding {address}"
-            );
-        }
+        eprintln!(
+            "warning: RUSTYNEKO_AUTH_TOKEN is shorter than {MIN_AUTH_TOKEN_LEN} characters; \
+             use a long random value before exposing the service on {address}."
+        );
     }
     Ok(())
 }
@@ -806,6 +799,14 @@ async fn require_allowed_host(
             return (StatusCode::MISDIRECTED_REQUEST, "unexpected Host header").into_response();
         }
     }
+    let cross_site = request
+        .headers()
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+        == Some("cross-site");
+    if cross_site && !matches!(request.method().as_str(), "GET" | "HEAD" | "OPTIONS") {
+        return (StatusCode::FORBIDDEN, "cross-site request rejected").into_response();
+    }
     next.run(request).await
 }
 
@@ -1090,7 +1091,7 @@ async fn get_cover(
 
 const MAX_COVER_DOWNLOAD_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_COVER_PIXELS: u64 = 40_000_000;
-/// Per-page ceiling for chapter downloads. Covers larger than this are rejected
+/// Per-page ceiling for chapter downloads. Pages larger than this are rejected
 /// before decoding so a hostile page cannot exhaust memory or disk.
 const MAX_PAGE_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
 /// Refuse pathological chapter listings that would otherwise run for days.
@@ -3925,6 +3926,18 @@ mod auth_tests {
         );
         assert_eq!(
             status(
+                app.clone(),
+                Request::post("/api/check")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("sec-fetch-site", "cross-site")
+                    .body(Body::from("{}"))
+                    .unwrap()
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(
                 app,
                 Request::post("/api/check")
                     .header(header::CONTENT_TYPE, "application/json")
@@ -3991,13 +4004,13 @@ mod auth_tests {
     }
 
     #[test]
-    fn auth_token_validation_rejects_weak_or_unsafe_tokens() {
+    fn auth_token_validation_rejects_unsafe_tokens() {
         let loopback = SocketAddr::from(([127, 0, 0, 1], 8765));
         let public = SocketAddr::from(([0, 0, 0, 0], 8765));
         assert!(validate_auth_config(Some("short"), loopback).is_ok());
         assert!(validate_auth_config(Some("   "), loopback).is_err());
         assert!(validate_auth_config(Some("bad token;with cold"), loopback).is_err());
-        assert!(validate_auth_config(Some("short"), public).is_err());
+        assert!(validate_auth_config(Some("short"), public).is_ok());
         assert!(validate_auth_config(Some("0123456789abcdef0123456789abcdef"), public).is_ok());
     }
 }

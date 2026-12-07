@@ -12,4 +12,7 @@ system, interface (desktop, CLI, or headless), and the impact.
 
 The headless API allows operations such as editing bookmarks and starting
 update checks. Keep it on loopback or behind an authenticated reverse proxy
-with TLS. See the [Docker deployment guide](docs/DOCKER.md).
+with TLS, and set `RUSTYNEKO_AUTH_TOKEN` (or `RUSTYNEKO_AUTH_TOKEN_FILE`) before
+exposing it. The server only accepts loopback `Host` values by default; add a
+reverse-proxy hostname with `RUSTYNEKO_ALLOWED_HOSTS`. See the
+[Docker deployment guide](docs/DOCKER.md).

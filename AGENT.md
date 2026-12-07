@@ -147,6 +147,7 @@ See the [Docker guide](docs/DOCKER.md) for deployment and API access.
    - Accept `https://` only and strictly validate allowed hosts per connector (`Provider::from_series_url`, `ensure_at_home_host`).
    - Always sanitize series/chapter names via `archive::safe_path_component` before touching disk.
    - In the headless CBZ API (`headless.rs`), `resolve_cbz_path` rejects `.`, `..`, `/`, `\`, and non-`.cbz` filenames to prevent path traversal outside `download_dir`.
+   - The headless server accepts loopback `Host` values plus `RUSTYNEKO_ALLOWED_HOSTS`, requires JSON/binary content types on mutating routes, and caps chapter pages (`MAX_PAGE_DOWNLOAD_BYTES`, `MAX_PAGES_PER_CHAPTER`) while rejecting non-HTTPS/private image hosts.
 4. **MangaDex web policy**: Never expose or hotlink MangaDex cover URLs to the web dashboard (`cover_url = None`).
 5. **Atomic writes**: CBZ files are built outside the library (`tempfile`) and validated (`validate_generated_pages`) before `persist`; `bookmarks.json` writes via `.json.tmp` + `sync_all` + `rename`; JSON config/cache files go through `theme::write_config_file` (atomic rename, with a direct-write fallback when the folder denies temp files — e.g. sandboxed launches).
 6. **Decodable pages**: every page written by the downloader must be readable by the reader, the PDF exporter and a browser. JPEG XL is transcoded to lossless WebP in `media.rs`; extension whitelists must stay in sync with `media::DECODABLE_EXTENSIONS`.

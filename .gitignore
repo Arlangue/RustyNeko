@@ -17,5 +17,6 @@ junit.xml
 /target/
 /mangas/
 .env
+/secrets/
 /config/
 /downloads/
