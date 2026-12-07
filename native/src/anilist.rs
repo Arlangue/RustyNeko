@@ -834,29 +834,62 @@ fn escape_html(value: &str) -> String {
 
 pub fn open_url(url: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
-    let mut command = {
-        let mut command = std::process::Command::new("cmd");
-        command.args(["/C", "start", "", url]);
-        command
-    };
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        // `cmd /C start` re-parses the command line and truncates URLs at the
+        // first `&`. ShellExecuteW hands the URL to the shell verbatim.
+        let operation: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+        let file: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                operation.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        return if result as isize <= 32 {
+            Err(localized_format!(
+                "Impossible d’ouvrir le navigateur (code {})",
+                "Could not open the browser (code {})",
+                result as isize
+            ))
+        } else {
+            Ok(())
+        };
+    }
     #[cfg(target_os = "macos")]
-    let mut command = {
+    {
         let mut command = std::process::Command::new("open");
         command.arg(url);
-        command
-    };
+        return command.spawn().map(|_| ()).map_err(|error| {
+            localized_format!(
+                "Impossible d’ouvrir le navigateur : {error}",
+                "Could not open the browser: {error}"
+            )
+        });
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
-    let mut command = {
+    {
         let mut command = std::process::Command::new("xdg-open");
         command.arg(url);
-        command
-    };
-    command.spawn().map(|_| ()).map_err(|error| {
-        localized_format!(
-            "Impossible d’ouvrir le navigateur : {error}",
-            "Could not open the browser: {error}"
-        )
-    })
+        return command.spawn().map(|_| ()).map_err(|error| {
+            localized_format!(
+                "Impossible d’ouvrir le navigateur : {error}",
+                "Could not open the browser: {error}"
+            )
+        });
+    }
+    #[allow(unreachable_code)]
+    Err(text(
+        "Impossible d’ouvrir le navigateur sur cette plateforme",
+        "Could not open the browser on this platform",
+    )
+    .to_owned())
 }
 
 #[cfg(test)]
