@@ -27,6 +27,7 @@ const BASE: &str = "https://weebcentral.com";
 const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const DISCOVERY_CARD_LIMIT: usize = 20;
 const SETTINGS_SCROLL_MULTIPLIER: f32 = 3.0;
+const CAROUSEL_SCROLL_MULTIPLIER: f32 = 2.0;
 const CAROUSEL_CLIP_MARGIN: f32 = 0.0;
 const SEARCH_PROVIDERS: [Provider; 4] = [
     Provider::WeebCentral,
@@ -1458,23 +1459,88 @@ impl App {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
             let dots = ui.input(|input| (input.time * 4.0) as usize % 3 + 1);
             let checking = text("Vérification", "Checking");
+            let total = self.scan_total;
+            let checked = total.saturating_sub(self.scan_pending);
             let font = egui::TextStyle::Button.resolve(ui.style());
-            let width = ui
-                .painter()
-                .layout_no_wrap(format!("{checking}..."), font, Color32::WHITE)
+            let pad = ui.spacing().button_padding;
+            let painter = ui.painter();
+
+            // Measure fixed slots so neither the label, the dots' start, nor the
+            // counter shifts while dots animate or `checked` grows from 0 to `total`.
+            let probe_color = Color32::WHITE;
+            let label_width = painter
+                .layout_no_wrap(checking.to_string(), font.clone(), probe_color)
                 .size()
-                .x
-                + ui.spacing().button_padding.x * 2.0;
-            ui.add_enabled(
-                false,
-                egui::Button::new(format!("{checking}{}", ".".repeat(dots)))
-                    .min_size(Vec2::new(width, 0.0)),
-            )
-            .on_disabled_hover_text(format!(
-                "{}/{}",
-                self.scan_total.saturating_sub(self.scan_pending),
-                self.scan_total
-            ));
+                .x;
+            let label_height = painter
+                .layout_no_wrap(checking.to_string(), font.clone(), probe_color)
+                .size()
+                .y;
+            let dots_max_width = painter
+                .layout_no_wrap("...".to_string(), font.clone(), probe_color)
+                .size()
+                .x;
+            let count_gap = painter
+                .layout_no_wrap(" ".to_string(), font.clone(), probe_color)
+                .size()
+                .x;
+            let max_digit_width = ('0'..='9')
+                .map(|d| {
+                    painter
+                        .layout_no_wrap(d.to_string(), font.clone(), probe_color)
+                        .size()
+                        .x
+                })
+                .fold(0.0_f32, f32::max);
+            let total_digits = total.to_string().len().max(1);
+            let checked_slot_width = max_digit_width * total_digits as f32;
+            let total_suffix = format!("/{total}");
+            let total_suffix_width = painter
+                .layout_no_wrap(total_suffix.clone(), font.clone(), probe_color)
+                .size()
+                .x;
+
+            let min_width = pad.x * 2.0
+                + label_width
+                + dots_max_width
+                + count_gap
+                + checked_slot_width
+                + total_suffix_width;
+            let min_height = label_height + pad.y * 2.0;
+
+            let response = ui
+                .add_enabled(
+                    false,
+                    egui::Button::new("").min_size(Vec2::new(min_width, min_height)),
+                )
+                .on_disabled_hover_text(format!("{checked}/{total}"));
+
+            let text_color = ui.style().interact(&response).text_color();
+            let rect = response.rect;
+            let paint_galley = |x: f32, text_str: String| {
+                let galley = ui
+                    .painter()
+                    .layout_no_wrap(text_str, font.clone(), text_color);
+                let y = rect.center().y - galley.size().y * 0.5;
+                ui.painter()
+                    .galley(egui::pos2(x, y), galley, text_color);
+            };
+
+            let label_x = rect.left() + pad.x;
+            let dots_x = label_x + label_width;
+            let count_x = dots_x + dots_max_width + count_gap;
+            let suffix_x = count_x + checked_slot_width;
+
+            paint_galley(label_x, checking.to_string());
+            paint_galley(dots_x, ".".repeat(dots));
+            let checked_str = checked.to_string();
+            let checked_width = ui
+                .painter()
+                .layout_no_wrap(checked_str.clone(), font.clone(), text_color)
+                .size()
+                .x;
+            paint_galley(suffix_x - checked_width, checked_str);
+            paint_galley(suffix_x, total_suffix);
         } else if ui
             .add_enabled(!self.bookmarks.is_empty(), egui::Button::new(idle_label))
             .clicked()
@@ -3911,25 +3977,34 @@ fn dashboard_carousel_scroll(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,
     add_contents: impl FnOnce(&mut egui::Ui),
-) {
+) -> egui::scroll_area::ScrollAreaOutput<()> {
     ui.scope(|ui| {
         ui.style_mut().always_scroll_the_only_direction = true;
         ui.visuals_mut().clip_rect_margin = CAROUSEL_CLIP_MARGIN;
         egui::ScrollArea::horizontal()
             .id_salt(id_salt)
-            .show(ui, |ui| dashboard_card_row(ui, add_contents));
-    });
+            .show(ui, |ui| {
+                apply_scroll_boost(ui, Vec2::splat(CAROUSEL_SCROLL_MULTIPLIER));
+                dashboard_card_row(ui, add_contents);
+            })
+    })
+    .inner
 }
 
-fn apply_settings_scroll_boost(ui: &mut egui::Ui) {
+fn apply_scroll_boost(ui: &mut egui::Ui, multiplier: Vec2) {
     if !ui.rect_contains_pointer(ui.clip_rect()) {
         return;
     }
     ui.ctx().input_mut(|input| {
         if !input.modifiers.ctrl && !input.modifiers.command {
-            input.smooth_scroll_delta.y *= SETTINGS_SCROLL_MULTIPLIER;
+            input.smooth_scroll_delta.x *= multiplier.x;
+            input.smooth_scroll_delta.y *= multiplier.y;
         }
     });
+}
+
+fn apply_settings_scroll_boost(ui: &mut egui::Ui) {
+    apply_scroll_boost(ui, Vec2::new(1.0, SETTINGS_SCROLL_MULTIPLIER));
 }
 
 fn discovery_refresh_button(ui: &mut egui::Ui, pending: bool) -> egui::Response {
@@ -9414,6 +9489,70 @@ mod download_detection_tests {
     }
 
     #[test]
+    fn dashboard_carousel_scroll_is_faster_than_default() {
+        let run_scroll = |boost: bool, delta: Vec2| {
+            let ctx = egui::Context::default();
+            style(&ctx);
+            let mut offset_x = 0.0_f32;
+            for step in 0..3 {
+                let events = if step == 1 {
+                    vec![
+                        egui::Event::PointerMoved(egui::Pos2::new(200.0, 200.0)),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]
+                } else {
+                    Vec::new()
+                };
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::new(800.0, 400.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            if boost {
+                                let out = dashboard_carousel_scroll(ui, "carousel_boosted", |ui| {
+                                    ui.allocate_space(Vec2::new(2000.0, 200.0));
+                                });
+                                offset_x = out.state.offset.x;
+                            } else {
+                                ui.scope(|ui| {
+                                    ui.style_mut().always_scroll_the_only_direction = true;
+                                    let out = egui::ScrollArea::horizontal()
+                                        .id_salt("carousel_default")
+                                        .show(ui, |ui| {
+                                            ui.allocate_space(Vec2::new(2000.0, 200.0));
+                                        });
+                                    offset_x = out.state.offset.x;
+                                });
+                            }
+                        });
+                    },
+                );
+            }
+            offset_x
+        };
+
+        for delta in [Vec2::new(0.0, -60.0), Vec2::new(-60.0, 0.0)] {
+            let normal = run_scroll(false, delta);
+            let boosted = run_scroll(true, delta);
+            assert!(normal > 0.0, "expected normal carousel scroll to move for {delta:?}");
+            assert!(
+                boosted >= normal * 1.75,
+                "expected boosted carousel scroll ({boosted}) to be faster than normal ({normal}) for {delta:?}"
+            );
+        }
+    }
+
+    #[test]
     fn settings_scroll_is_faster_than_default() {
         let run_scroll = |boost: bool| {
             let ctx = egui::Context::default();
@@ -10741,6 +10880,101 @@ mod download_detection_tests {
         let reloaded = load_preferences_from(&prefs_path);
         assert!(reloaded.setup_completed);
         assert!(!needs_first_run_setup(&prefs_path, &reloaded));
+    }
+
+    #[test]
+    fn checking_button_keeps_label_and_counter_positions_fixed() {
+        for right_to_left in [false, true] {
+            let ctx = egui::Context::default();
+            style(&ctx);
+            let mut app = App::new();
+            let label = text("Vérification", "Checking");
+            app.scan_total = 25;
+
+            let mut label_xs = Vec::new();
+            let mut dots_xs = Vec::new();
+            let mut suffix_xs = Vec::new();
+            let mut seen_dots = Vec::new();
+
+            for (step, (time, pending)) in
+                [(0.0, 25), (0.25, 24), (0.5, 15), (0.75, 1)].into_iter().enumerate()
+            {
+                app.scan_pending = pending;
+                let output = ctx.run(
+                    egui::RawInput {
+                        time: Some(time),
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::new(600.0, 120.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let layout = if right_to_left {
+                                egui::Layout::right_to_left(Align::Center)
+                            } else {
+                                egui::Layout::left_to_right(Align::Center)
+                            };
+                            ui.with_layout(layout, |ui| {
+                                app.check_favorites_button(ui, "Check");
+                            });
+                        });
+                    },
+                );
+
+                let texts: Vec<(f32, String)> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|cs| match &cs.shape {
+                        egui::epaint::Shape::Text(t) => {
+                            Some((t.pos.x, t.galley.text().to_string()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+
+                let label_pos = texts
+                    .iter()
+                    .find(|(_, s)| s == label)
+                    .unwrap_or_else(|| panic!("step {step}: missing checking label in {texts:?}"))
+                    .0;
+                let (dots_pos, dots_str) = texts
+                    .iter()
+                    .find(|(_, s)| s.chars().all(|c| c == '.') && !s.is_empty())
+                    .unwrap_or_else(|| panic!("step {step}: missing dots in {texts:?}"));
+                let suffix_pos = texts
+                    .iter()
+                    .find(|(_, s)| s == "/25")
+                    .unwrap_or_else(|| panic!("step {step}: missing /25 suffix in {texts:?}"))
+                    .0;
+                let expected_checked = (25 - pending).to_string();
+                let checked_pos = texts
+                    .iter()
+                    .find(|(_, s)| s == &expected_checked)
+                    .unwrap_or_else(|| {
+                        panic!("step {step}: missing checked count {expected_checked} in {texts:?}")
+                    })
+                    .0;
+
+                assert!(*dots_pos > label_pos);
+                assert!(checked_pos > *dots_pos);
+                assert!(suffix_pos > checked_pos);
+
+                label_xs.push(label_pos);
+                dots_xs.push(*dots_pos);
+                suffix_xs.push(suffix_pos);
+                seen_dots.push(dots_str.clone());
+            }
+
+            assert_eq!(seen_dots, vec![".", "..", "...", "."]);
+            for xs in [&label_xs, &dots_xs, &suffix_xs] {
+                assert!(
+                    xs.windows(2).all(|w| (w[0] - w[1]).abs() < 0.01),
+                    "positions shifted (rtl={right_to_left}): {xs:?}"
+                );
+            }
+        }
     }
 }
 
