@@ -3,7 +3,6 @@ use crate::locale::{localized_format, set_language, text, Language};
 use crate::mangadex;
 use crate::mangadot;
 use crate::mangapill;
-use crate::mihon::{self, MihonExtension};
 use crate::provider::{decode_saved_series, Provider};
 use crate::reader::{
     natural_cmp, FitMode, ProgressStore, ReaderState, ReadingDirection, ReadingMode,
@@ -212,7 +211,6 @@ enum Message {
     DownloadFailed(String, String),
     Search(u64, Result<Vec<Series>, String>),
     Discovery(DiscoverySource, Result<Vec<Series>, String>),
-    MihonCatalog(Result<Vec<MihonExtension>, String>),
     Chapters {
         series_url: String,
         output_directory: PathBuf,
@@ -600,156 +598,6 @@ fn style(ctx: &egui::Context) {
 
 type LocalChapterCache = HashMap<PathBuf, (u64, Option<SystemTime>, usize)>;
 
-#[derive(Default)]
-enum MihonCatalogStatus {
-    #[default]
-    Idle,
-    Loading,
-    Loaded(Vec<MihonExtension>),
-    Failed(String),
-}
-
-struct MihonCatalog {
-    open: bool,
-    url: String,
-    query: String,
-    status: MihonCatalogStatus,
-}
-
-impl Default for MihonCatalog {
-    fn default() -> Self {
-        Self {
-            open: false,
-            url: mihon::KEIYOUSHI_INDEX_PB_URL.to_owned(),
-            query: String::new(),
-            status: MihonCatalogStatus::Idle,
-        }
-    }
-}
-
-impl MihonCatalog {
-    fn load(&mut self, tx: &NotifySender) {
-        let url = self.url.trim().to_owned();
-        let tx = tx.clone();
-        self.status = MihonCatalogStatus::Loading;
-        if let Err(error) = thread::Builder::new()
-            .name("mihon-catalog".into())
-            .spawn(move || {
-                let result = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(anyhow::Error::from)
-                    .and_then(|runtime| runtime.block_on(mihon::fetch_extension_repo(Some(&url))))
-                    .map_err(|error| format!("{error:#}"));
-                let _ = tx.send(Message::MihonCatalog(result));
-            })
-        {
-            self.status = MihonCatalogStatus::Failed(error.to_string());
-        }
-    }
-
-    fn show(&mut self, ctx: &egui::Context, tx: &NotifySender) {
-        let mut open = self.open;
-        egui::Window::new(text("Extensions Mihon", "Mihon extensions"))
-            .id(egui::Id::new("mihon-catalog"))
-            .open(&mut open)
-            .default_width(620.0)
-            .default_height(440.0)
-            .show(ctx, |ui| {
-                ui.label(text("URL du catalogue", "Catalog URL"));
-                let loading = matches!(self.status, MihonCatalogStatus::Loading);
-                let input = ui.add_enabled(
-                    !loading,
-                    egui::TextEdit::singleline(&mut self.url)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(mihon::KEIYOUSHI_INDEX_PB_URL),
-                );
-                let load_clicked = ui
-                    .add_enabled(
-                        !loading,
-                        egui::Button::new(text("Charger le catalogue", "Load catalog")),
-                    )
-                    .clicked();
-                if !loading && (load_clicked || search_submitted_by_keyboard(&input)) {
-                    self.load(tx);
-                }
-
-                match &self.status {
-                    MihonCatalogStatus::Idle => {}
-                    MihonCatalogStatus::Loading => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(text("Chargement du catalogue…", "Loading catalog…"));
-                        });
-                    }
-                    MihonCatalogStatus::Failed(error) => {
-                        ui.label(localized_format!(
-                            "Impossible de charger le catalogue. {error}",
-                            "Could not load catalog. {error}"
-                        ));
-                    }
-                    MihonCatalogStatus::Loaded(extensions) => {
-                        let filter = ui.add(
-                            egui::TextEdit::singleline(&mut self.query)
-                                .desired_width(f32::INFINITY)
-                                .hint_text(text("Filtrer les extensions…", "Filter extensions…")),
-                        );
-                        let needle = self.query.trim().to_ascii_lowercase();
-                        let matches: Vec<_> = extensions
-                            .iter()
-                            .filter(|ext| ext.matches_query(&needle))
-                            .collect();
-                        if matches.is_empty() {
-                            ui.label(text("Aucune extension trouvée.", "No extensions found."));
-                            return;
-                        }
-                        ui.label(localized_format!(
-                            "{} extension(s) sur {}",
-                            "{} of {} extensions",
-                            matches.len(),
-                            extensions.len()
-                        ));
-
-                        let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
-                        if filter.changed() {
-                            scroll = scroll.vertical_scroll_offset(0.0);
-                        }
-                        let row_height = ui.text_style_height(&egui::TextStyle::Body)
-                            + ui.text_style_height(&egui::TextStyle::Small)
-                            + ui.spacing().item_spacing.y;
-                        scroll.show_rows(ui, row_height, matches.len(), |ui, rows| {
-                            for ext in &matches[rows] {
-                                let compatibility = match ext.native_provider {
-                                    Some(provider) => format!("RustyNeko · {}", provider.label()),
-                                    None => {
-                                        text("Aucun connecteur RustyNeko", "No RustyNeko connector")
-                                            .to_owned()
-                                    }
-                                };
-                                ui.add(
-                                    egui::Label::new(format!(
-                                        "{} · {} · v{}",
-                                        ext.name, ext.lang, ext.version
-                                    ))
-                                    .truncate(),
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!("{compatibility} · {}", ext.pkg))
-                                            .small()
-                                            .weak(),
-                                    )
-                                    .truncate(),
-                                );
-                            }
-                        });
-                    }
-                }
-            });
-        self.open = open;
-    }
-}
-
 struct App {
     rx: Receiver<Message>,
     jobs: Sender<Job>,
@@ -790,7 +638,6 @@ struct App {
     pending_search: Option<u64>,
     search_error: Option<String>,
     hakuneko_bookmarks_path: String,
-    mihon_catalog: MihonCatalog,
     bookmarks_file: String,
     bookmarks_path: PathBuf,
     preferences_path: PathBuf,
@@ -1153,7 +1000,6 @@ impl App {
             pending_search: None,
             search_error: None,
             hakuneko_bookmarks_path: String::new(),
-            mihon_catalog: MihonCatalog::default(),
             bookmarks_file,
             bookmarks_path,
             preferences_path: preferences_file,
@@ -2575,12 +2421,6 @@ impl App {
                 }
                 Message::Discovery(source, result) => {
                     self.discoveries[source as usize].finish(result, &source.cache_path());
-                }
-                Message::MihonCatalog(result) => {
-                    self.mihon_catalog.status = match result {
-                        Ok(extensions) => MihonCatalogStatus::Loaded(extensions),
-                        Err(error) => MihonCatalogStatus::Failed(error),
-                    };
                 }
                 Message::Chapters {
                     series_url,
@@ -5648,11 +5488,6 @@ impl eframe::App for App {
                                     );
                                     ui.add_space(12.0);
                                     ui.separator();
-                                    if ui.button(text("Extensions Mihon…", "Mihon extensions…")).clicked() {
-                                        self.mihon_catalog.open = true;
-                                    }
-                                    ui.add_space(12.0);
-                                    ui.separator();
                                     ui.label(
                                         RichText::new(text("Covers locales", "Local covers"))
                                             .strong()
@@ -6806,11 +6641,7 @@ impl eframe::App for App {
             }
         }
         if previous_section == 4 && self.section != 4 {
-            self.mihon_catalog.open = false;
             self.sync_pending_settings();
-        }
-        if self.section == 4 && self.mihon_catalog.open {
-            self.mihon_catalog.show(ctx, &self.local_tx);
         }
         let download_active = self.queue.iter().any(|entry| entry.state.active());
         let now = Instant::now();

@@ -21,10 +21,9 @@ downloader.
   2. **MangaDex** (official v5 API + `@Home`)
   3. **MangaPill** (HTML scraping based on HaruNeko selectors)
   4. **MangaDot** (`mangadot.rs`)
-- **Mihon / Tachiyomi compatibility** (`mihon.rs`): Pure-Rust reader for
-  `index.pb` (Keiyoushi) / `index.min.json` extension repositories and
-  `.tachibk` / `.proto.gz` backup import mapped to native RustyNeko providers
-  (no JVM or Android APK execution).
+- **Mihon / Tachiyomi compatibility** (`mihon.rs`): Pure-Rust `.tachibk` /
+  `.proto.gz` backup import mapped to native RustyNeko providers (no JVM or
+  Android APK execution).
 
 ---
 
@@ -38,7 +37,7 @@ The single `rustyneko` binary exposes multiple modes via `clap`
 | **Desktop GUI** | `cargo run -p rustyneko -- ui` | `gui` (default) | Native `eframe` / `egui` 0.29 UI (library, search, discovery, CBZ downloads, built-in reader, themes). |
 | **Direct CBZ Reader** | `cargo run -p rustyneko -- read <path.cbz>` | `gui` (default) | Opens a `.cbz` archive or chapter directory directly in the lightweight `egui` reader. |
 | **Headless Server** | `cargo run --no-default-features -p rustyneko -- headless --bind 127.0.0.1:8765` | none (`--no-default-features`) | `axum` HTTP server + periodic scheduler + embedded web dashboard and JSON API. |
-| **CLI** | `search`, `chapters`, `download [--cbz]`, `mihon-repo`, `import-tachibk` | none | Terminal commands supporting `--provider weebcentral\|mangadex\|mangapill\|mangadot`. |
+| **CLI** | `search`, `chapters`, `download [--cbz]`, `import-tachibk` | none | Terminal commands supporting `--provider weebcentral\|mangadex\|mangapill\|mangadot`. |
 
 ---
 
@@ -58,7 +57,6 @@ with Docker. Use the JSON responses for agent workflows.
 | `GET /api/bookmarks` | List followed series |
 | `POST /api/bookmarks` | Follow a series with JSON fields `title`, `url`, and `provider` |
 | `POST /api/bookmarks/import`, `POST /api/bookmarks/import-tachibk` | Import HakuNeko bookmarks or a Mihon `.tachibk` backup |
-| `GET /api/mihon/extensions` | List Mihon extension repositories |
 | `GET /api/covers/:provider/:id` | Fetch a cached cover image |
 | `DELETE /api/bookmarks/:provider/:id` | Remove a followed series by provider and series ID |
 | `POST /api/check`, `GET /api/check/progress` | Check followed titles (JSON body `{}` or `{"download":true}`) / poll the running check |
@@ -89,7 +87,7 @@ See the [Docker guide](docs/DOCKER.md) for deployment and API access.
 
 | File | Responsibility |
 | :--- | :--- |
-| `main.rs` | CLI entrypoint (`clap`), `reqwest` client setup, dispatches `ui`, `read`, `headless`, `search`, `chapters`, `download`, `mihon-repo`, `import-tachibk`. |
+| `main.rs` | CLI entrypoint (`clap`), `reqwest` client setup, dispatches `ui`, `read`, `headless`, `search`, `chapters`, `download`, `import-tachibk`. |
 | `provider.rs` | `Provider` enum (`WeebCentral`, `MangaDex`, `MangaPill`, `MangaDot`), strict HTTPS series/chapter URL validation, chapter markers. |
 | `connector.rs` | Side-effect-free HTML parsers (`scraper`) for **WeebCentral** (`parse_search_results`, `parse_homepage_results`, `parse_chapters`, `parse_image_urls`), anti-bot interstitial detection (`validate_site_response`), magic-byte image extension detection (`image_extension_from_content`). |
 | `mangadex.rs` | MangaDex v5 API client (`search`, `list_chapters`, `chapter_pages` via `@Home`), `429 Retry-After` handling, strict `@Home` host validation (`uploads.mangadex.org`, `*.mangadex.network`), scanlation group preservation. |
@@ -103,11 +101,11 @@ See the [Docker guide](docs/DOCKER.md) for deployment and API access.
 | `test_support.rs` | Unit-test only: isolated data/config root under `%TEMP%\rustyneko-tests-<pid>` so tests never touch the real bookmarks, preferences or theme. |
 | `locale.rs` | French/English UI strings and localized formatting helpers. |
 | `bookmark_import.rs` | Legacy `hakuneko.bookmarks` JSON import (10 MiB / 10,000-entry limits, deduplication, unsupported connector reporting). |
-| `mihon.rs` | Pure-Rust Protobuf wire decoder for Mihon repositories (`index.pb` Keiyoushi / `index.min.json`) and `.tachibk` (`.proto.gz`) backup import. |
+| `mihon.rs` | Pure-Rust Protobuf wire decoder for `.tachibk` (`.proto.gz`) backup import. |
 | `reader.rs` | Native reader state (`ReaderState` for folders and `.cbz` with current-page memory cache, `Contain`/`Width`/`Original` fit modes), on-demand JPEG XL transcoding, and reading progress persistence (`ProgressStore`). *(Gated by `#[cfg(feature = "gui")]`)* |
 | `theme.rs` | 6 dark presets + custom palette persisted in `theme.json`. *(Gated by `#[cfg(feature = "gui")]`)* |
 | `gui.rs` | Native `eframe`/`egui` desktop app: UI state, request workers, chapter/discovery caches, notifications, library/search/settings/reader views. *(Gated by `#[cfg(feature = "gui")]`)* |
-| `headless.rs` | Headless `axum` HTTP server: `/api/health`, `/api/bookmarks`, `/api/bookmarks/import`, `/api/bookmarks/import-tachibk`, `/api/mihon/extensions`, `/api/search`, `/api/activity`, `/api/check`, `/api/downloads`, `/api/library`, `/api/library/pages`, `/api/library/page`, optional `RUSTYNEKO_AUTH_TOKEN` middleware (Bearer/header/cookie/`?token=`), JPEG XL page transcoding, desktop-aligned per-connector pacing + `tokio` scheduler. |
+| `headless.rs` | Headless `axum` HTTP server: `/api/health`, `/api/bookmarks`, `/api/bookmarks/import`, `/api/bookmarks/import-tachibk`, `/api/search`, `/api/activity`, `/api/check`, `/api/downloads`, `/api/library`, `/api/library/pages`, `/api/library/page`, optional `RUSTYNEKO_AUTH_TOKEN` middleware (Bearer/header/cookie/`?token=`), JPEG XL page transcoding, desktop-aligned per-connector pacing + `tokio` scheduler. |
 | `headless.html` | Embedded web dashboard for library, search, activity, and administration. |
 
 ---

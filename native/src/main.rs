@@ -85,15 +85,6 @@ enum Command {
         #[arg(long)]
         cbz: bool,
     },
-    /// Inspect a Mihon extension repository (e.g. Keiyoushi index.pb).
-    MihonRepo {
-        #[arg(long)]
-        url: Option<String>,
-        #[arg(short, long)]
-        query: Option<String>,
-        #[arg(short, long, default_value_t = 50)]
-        limit: usize,
-    },
     /// Inspect and list compatible series from a Mihon/Tachiyomi .tachibk backup.
     ImportTachibk { path: PathBuf },
 }
@@ -609,7 +600,6 @@ fn main() -> Result<()> {
         Command::Search { .. } => "search",
         Command::Chapters { .. } => "chapters",
         Command::Download { .. } => "download",
-        Command::MihonRepo { .. } => "mihon-repo",
         Command::ImportTachibk { .. } => "import-tachibk",
     };
     logger::init(mode);
@@ -672,25 +662,6 @@ async fn run_cli(command: Command) -> Result<()> {
         } => {
             tokio::time::sleep(provider_delay(provider)).await;
             download(&client, provider, &chapter_url, &output, cbz).await?
-        }
-        Command::MihonRepo { url, query, limit } => {
-            let extensions = mihon::fetch_extension_repo(url.as_deref()).await?;
-            let needle = query.as_deref().unwrap_or("").trim().to_ascii_lowercase();
-            let filtered = extensions
-                .into_iter()
-                .filter(|ext| ext.matches_query(&needle))
-                .take(limit)
-                .collect::<Vec<_>>();
-            for ext in &filtered {
-                let status = ext
-                    .native_provider
-                    .map(|p| format!("RustyNeko: {}", p.label()))
-                    .unwrap_or_else(|| "Android APK (not executed)".to_owned());
-                println!("{}\t{}\t{}\t[{}]", ext.name, ext.lang, ext.version, status);
-            }
-            if filtered.is_empty() {
-                println!("No matching Mihon extension.");
-            }
         }
         Command::ImportTachibk { path } => {
             let bytes = tokio::fs::read(&path)

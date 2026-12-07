@@ -86,7 +86,6 @@ cargo run -p rustyneko -- search "20th Century Boys"
 cargo run -p rustyneko -- search "Made in Abyss" --provider mangadex
 cargo run -p rustyneko -- search "JoJo's Bizarre Adventure Part 7: Steel Ball Run"
 cargo run -p rustyneko -- chapters https://mangadex.org/title/<uuid> --provider mangadex
-cargo run -p rustyneko -- mihon-repo --query MangaDex
 cargo run -p rustyneko -- import-tachibk path/to/backup.tachibk
 ```
 
@@ -110,9 +109,8 @@ cargo run --no-default-features -p rustyneko -- headless --bind 127.0.0.1:8765
 
 The web dashboard lets you add or remove followed manga, trigger update checks,
 and inspect download activity. In **Admin**, view service health and the active
-configuration, switch from English to French, import `hakuneko.bookmarks` and Mihon
-`.tachibk` backups, or check source compatibility against the Keiyoushi extension
-catalog (`index.pb`).
+configuration, switch from English to French, or import `hakuneko.bookmarks` and Mihon
+`.tachibk` backups.
 
 Docker checks favorites every 6 hours by default and shows updates in the
 dashboard and API. Automatic downloads are off by default in both desktop and

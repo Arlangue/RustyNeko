@@ -15,7 +15,8 @@ use axum::{
     routing::{delete, get, post, put},
     Json, Router,
 };
-use image::{codecs::webp::WebPEncoder, ExtendedColorType, ImageEncoder, ImageReader};
+use image::ImageReader;
+use image_webp::{ColorType as WebPColorType, EncoderParams as WebPEncoderParams, WebPEncoder};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -30,6 +31,7 @@ use tokio::{
     net::TcpListener,
     sync::{watch, Mutex},
 };
+use tower_http::compression::CompressionLayer;
 
 const HTML: &str = include_str!("headless.html");
 const MAX_POLL_INTERVAL_SECONDS: u64 = 365 * 24 * 60 * 60;
@@ -710,7 +712,6 @@ fn build_router(state: AppState, auth: ApiAuth) -> Router {
             "/api/bookmarks/import-tachibk",
             post(import_mihon_tachibk_bookmarks).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
-        .route("/api/mihon/extensions", get(list_mihon_extensions))
         .route("/api/bookmarks/:id", delete(remove_bookmark))
         .route(
             "/api/bookmarks/:provider/:id",
@@ -736,6 +737,7 @@ fn build_router(state: AppState, auth: ApiAuth) -> Router {
             require_allowed_host,
         ))
         .layer(middleware::from_fn(security_headers))
+        .layer(CompressionLayer::new())
         .with_state(state)
 }
 
@@ -910,8 +912,19 @@ fn query_token(request: &axum::extract::Request) -> Option<(String, String)> {
     Some((token, location))
 }
 
+fn rendered_index() -> &'static str {
+    static PAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PAGE.get_or_init(|| {
+        HTML.replace("__RUSTYNEKO_VERSION__", env!("CARGO_PKG_VERSION"))
+            .replace(
+                "__RUSTYNEKO_BUILD_DATE__",
+                option_env!("RUSTYNEKO_BUILD_DATE").unwrap_or("unknown"),
+            )
+    })
+}
+
 async fn index() -> Html<&'static str> {
-    Html(HTML)
+    Html(rendered_index())
 }
 
 async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -1115,11 +1128,16 @@ fn encode_cover_webp(source: &[u8]) -> Result<Vec<u8>> {
         .decode()?;
     let thumbnail = image.thumbnail(360, 540).to_rgba8();
     let mut encoded = Vec::new();
-    WebPEncoder::new_lossless(&mut encoded).write_image(
+    let mut encoder = WebPEncoder::new(&mut encoded);
+    let mut params = WebPEncoderParams::default();
+    params.use_lossy = true;
+    params.lossy_quality = 80;
+    encoder.set_params(params);
+    encoder.encode(
         thumbnail.as_raw(),
         thumbnail.width(),
         thumbnail.height(),
-        ExtendedColorType::Rgba8,
+        WebPColorType::Rgba8,
     )?;
     Ok(encoded)
 }
@@ -1732,32 +1750,6 @@ async fn import_hakuneko_bookmarks(
         .into_response(),
         Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
     }
-}
-
-#[derive(Deserialize)]
-struct MihonRepoQuery {
-    repo: Option<String>,
-    q: Option<String>,
-}
-
-async fn list_mihon_extensions(Query(query): Query<MihonRepoQuery>) -> impl IntoResponse {
-    let extensions = match crate::mihon::fetch_extension_repo(query.repo.as_deref()).await {
-        Ok(items) => items,
-        Err(error) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": error.to_string()})),
-            )
-                .into_response();
-        }
-    };
-    let needle = query.q.as_deref().unwrap_or("").trim().to_ascii_lowercase();
-    let filtered = extensions
-        .into_iter()
-        .filter(|ext| ext.matches_query(&needle))
-        .take(100)
-        .collect::<Vec<_>>();
-    (StatusCode::OK, Json(filtered)).into_response()
 }
 
 async fn import_mihon_tachibk_bookmarks(
@@ -2513,9 +2505,16 @@ async fn download_chapter_inner(
     }
     if state.config.export_cbz {
         let archive_path = crate::archive::chapter_archive_path(&final_directory);
-        crate::archive::publish_cbz(&chapter_dir, &archive_path, |target| {
-            crate::archive::create_cbz_from_dir(&chapter_dir, target, series_title, &chapter.title)
-        })?;
+        let cbz_dir = chapter_dir.clone();
+        let series_title = series_title.to_owned();
+        let chapter_title = chapter.title.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::archive::publish_cbz(&cbz_dir, &archive_path, |target| {
+                crate::archive::create_cbz_from_dir(&cbz_dir, target, &series_title, &chapter_title)
+            })
+        })
+        .await
+        .context("join CBZ publication task")??;
     }
     if state.config.export_cbz {
         return Ok(());
@@ -2591,9 +2590,16 @@ async fn download_mangapill_chapter(
 
     if state.config.export_cbz {
         let archive_path = crate::archive::chapter_archive_path(&final_directory);
-        crate::archive::publish_cbz(&chapter_dir, &archive_path, |target| {
-            crate::archive::create_cbz_from_dir(&chapter_dir, target, series_title, &remote.title)
-        })?;
+        let cbz_dir = chapter_dir.clone();
+        let series_title = series_title.to_owned();
+        let chapter_title = remote.title.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::archive::publish_cbz(&cbz_dir, &archive_path, |target| {
+                crate::archive::create_cbz_from_dir(&cbz_dir, target, &series_title, &chapter_title)
+            })
+        })
+        .await
+        .context("join CBZ publication task")??;
     }
     if state.config.export_cbz {
         return Ok(());
@@ -2677,9 +2683,16 @@ async fn download_resolved_pages(
 
     if state.config.export_cbz {
         let archive_path = crate::archive::chapter_archive_path(&final_directory);
-        crate::archive::publish_cbz(&chapter_dir, &archive_path, |target| {
-            crate::archive::create_cbz_from_dir(&chapter_dir, target, series_title, &remote.title)
-        })?;
+        let cbz_dir = chapter_dir.clone();
+        let series_title = series_title.to_owned();
+        let chapter_title = remote.title.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::archive::publish_cbz(&cbz_dir, &archive_path, |target| {
+                crate::archive::create_cbz_from_dir(&cbz_dir, target, &series_title, &chapter_title)
+            })
+        })
+        .await
+        .context("join CBZ publication task")??;
         return Ok(());
     }
     tokio::fs::write(chapter_dir.join(".complete"), b"ok").await?;
@@ -2744,21 +2757,32 @@ async fn download_mangadex_chapter(
     }
     if state.config.export_cbz {
         let archive_path = crate::archive::chapter_archive_path(&final_directory);
-        crate::archive::publish_cbz(&chapter_dir, &archive_path, |target| {
+        let cbz_dir = chapter_dir.clone();
+        let series_title = series_title.to_owned();
+        let chapter_title = remote.title.clone();
+        let volume = chapter.volume.clone();
+        let number = chapter.chapter_number.clone();
+        let translator = chapter.scanlation_group_name.clone();
+        let language = chapter.translated_language.clone();
+        tokio::task::spawn_blocking(move || {
             let metadata = crate::archive::ComicMetadata {
-                volume: chapter.volume.as_deref(),
-                number: chapter.chapter_number.as_deref(),
-                translator: chapter.scanlation_group_name.as_deref(),
-                language: Some(&chapter.translated_language),
+                volume: volume.as_deref(),
+                number: number.as_deref(),
+                translator: translator.as_deref(),
+                language: Some(&language),
             };
-            crate::archive::create_cbz_from_dir_with_metadata(
-                &chapter_dir,
-                target,
-                series_title,
-                &remote.title,
-                Some(&metadata),
-            )
-        })?;
+            crate::archive::publish_cbz(&cbz_dir, &archive_path, |target| {
+                crate::archive::create_cbz_from_dir_with_metadata(
+                    &cbz_dir,
+                    target,
+                    &series_title,
+                    &chapter_title,
+                    Some(&metadata),
+                )
+            })
+        })
+        .await
+        .context("join CBZ publication task")??;
     }
     if state.config.export_cbz {
         return Ok(());
@@ -3242,6 +3266,15 @@ mod library_reader_tests {
         assert!(HTML.contains("Activité récente"));
         assert!(!HTML.contains("page-reader"));
         assert!(!HTML.contains("Lecteur CBZ"));
+    }
+
+    #[test]
+    fn dashboard_renders_version_and_build_date() {
+        let page = rendered_index();
+        assert!(page.contains("RustyNeko v"));
+        assert!(page.contains(env!("CARGO_PKG_VERSION")));
+        assert!(!page.contains("__RUSTYNEKO_VERSION__"));
+        assert!(!page.contains("__RUSTYNEKO_BUILD_DATE__"));
     }
 
     #[test]
@@ -3897,6 +3930,43 @@ mod auth_tests {
             assert!(headers.contains_key(name), "missing {name}");
         }
         assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+    }
+
+    #[tokio::test]
+    async fn dashboard_is_gzip_encoded_when_requested() {
+        let response = router(None)
+            .oneshot(
+                Request::get("/")
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_ENCODING).unwrap(),
+            "gzip"
+        );
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+
+        let json = router(None)
+            .oneshot(
+                Request::get("/api/health")
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(json.status(), StatusCode::OK);
+        assert_eq!(
+            json.headers().get(header::CONTENT_ENCODING).unwrap(),
+            "gzip"
+        );
     }
 
     #[tokio::test]

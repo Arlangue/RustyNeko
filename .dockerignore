@@ -23,3 +23,10 @@ mangas/
 docs/
 .github/
 .azure/
+*.tar.gz
+*.exe
+*.pdb
+*.zip
+.vscode/
+.idea/
+AGENT.md
