@@ -12,7 +12,6 @@ use std::io::Cursor;
 use std::sync::Once;
 
 /// Extensions this build can decode to pixels.
-#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub const DECODABLE_EXTENSIONS: &[&str] =
     &["jpg", "jpeg", "png", "webp", "gif", "bmp", "tiff", "jxl"];
 
@@ -47,7 +46,6 @@ pub fn install_image_decoders() {
 }
 
 /// Whether `extension` names a format this build can decode.
-#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub fn is_decodable(extension: &str) -> bool {
     DECODABLE_EXTENSIONS
         .iter()

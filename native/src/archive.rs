@@ -907,7 +907,7 @@ pub fn create_pdf_from_dir(source_dir: &Path, output_file: &Path) -> Result<()> 
     let mut files = fs::read_dir(source_dir)
         .with_context(|| format!("read chapter image directory {}", source_dir.display()))?
         .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|path| path.is_file() && is_image(path))
+        .filter(|path| path.is_file() && is_image(path) && is_pdf_capable(path))
         .collect::<Vec<_>>();
     files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
     anyhow::ensure!(!files.is_empty(), "no image files to put in PDF");
@@ -1129,6 +1129,15 @@ pub(crate) fn is_image(path: &Path) -> bool {
         .is_some_and(crate::media::is_image_extension)
 }
 
+/// PDF export embeds a decoded JPEG per page, so only formats this build can
+/// decode qualify. AVIF is a valid page for browsers and CBZ readers but has no
+/// decoder here; skipping it keeps the rest of the chapter exportable.
+fn is_pdf_capable(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(crate::media::is_decodable)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1341,6 +1350,21 @@ mod tests {
             "Chapter 57.5",
             "c57-5",
         ));
+    }
+
+    #[test]
+    fn pdf_export_skips_pages_this_build_cannot_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        image::RgbImage::from_pixel(4, 4, image::Rgb([0, 255, 0]))
+            .save(dir.path().join("001.png"))
+            .unwrap();
+        // AVIF is a valid page for browsers, but this build has no decoder.
+        std::fs::write(dir.path().join("002.avif"), b"not decodable").unwrap();
+        let pdf_path = dir.path().join("chapter.pdf");
+        create_pdf_from_dir(dir.path(), &pdf_path).unwrap();
+        let bytes = std::fs::read(&pdf_path).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(text.matches("/Subtype /Image").count(), 1);
     }
 
     #[test]
