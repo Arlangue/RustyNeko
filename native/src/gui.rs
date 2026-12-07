@@ -693,6 +693,12 @@ struct App {
     progress_save_deadline: Option<Instant>,
     theme_config: ThemeConfig,
     theme_save_deadline: Option<Instant>,
+    anilist: crate::anilist::AniListConfig,
+    anilist_auth: Option<crate::anilist::AuthReceiver>,
+    anilist_pending: bool,
+    anilist_viewer: Option<crate::anilist::Viewer>,
+    anilist_manual: String,
+    anilist_message: Option<(bool, String)>,
 }
 
 struct DownloadSettingsFrame {
@@ -1035,6 +1041,12 @@ impl App {
             progress_save_deadline: None,
             theme_config,
             theme_save_deadline: None,
+            anilist: crate::anilist::AniListConfig::load(),
+            anilist_auth: None,
+            anilist_pending: false,
+            anilist_viewer: None,
+            anilist_manual: String::new(),
+            anilist_message: None,
         };
         if !app.needs_setup && app.has_event_wakeup && app.auto_download {
             app.resume_detected_downloads();
@@ -2654,6 +2666,102 @@ impl App {
         }
     }
 
+    fn poll_anilist(&mut self) {
+        let received = self
+            .anilist_auth
+            .as_ref()
+            .map(|receiver| receiver.try_recv());
+        match received {
+            Some(Ok(Ok(auth))) => {
+                self.anilist = auth.config;
+                self.anilist_viewer = Some(auth.viewer.clone());
+                self.anilist_pending = false;
+                self.anilist_auth = None;
+                self.anilist_manual.clear();
+                self.anilist_message = Some((
+                    true,
+                    localized_format!(
+                        "Connecté à AniList en tant que {}",
+                        "Connected to AniList as {}",
+                        auth.viewer.name
+                    ),
+                ));
+            }
+            Some(Ok(Err(error))) => {
+                self.anilist_pending = false;
+                self.anilist_auth = None;
+                self.anilist_message = Some((false, error));
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                self.anilist_pending = false;
+                self.anilist_auth = None;
+                self.anilist_message = Some((
+                    false,
+                    text(
+                        "La connexion AniList s’est interrompue",
+                        "The AniList connection ended unexpectedly",
+                    )
+                    .to_owned(),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    fn start_anilist_auth(
+        &mut self,
+        ctx: &egui::Context,
+        receiver: Result<crate::anilist::AuthReceiver, String>,
+    ) {
+        match receiver {
+            Ok(receiver) => {
+                self.anilist_auth = Some(receiver);
+                self.anilist_pending = true;
+                self.anilist_message = None;
+                ctx.request_repaint();
+            }
+            Err(error) => self.anilist_message = Some((false, error)),
+        }
+    }
+
+    fn connect_anilist(&mut self, ctx: &egui::Context) {
+        let config = self.anilist.normalized();
+        if let Err(error) = config.save() {
+            self.anilist_message = Some((false, error));
+            return;
+        }
+        let receiver = crate::anilist::spawn_oauth(config);
+        self.start_anilist_auth(ctx, receiver);
+    }
+
+    fn submit_anilist_manual(&mut self, ctx: &egui::Context) {
+        let config = self.anilist.normalized();
+        let value = self.anilist_manual.clone();
+        let receiver = crate::anilist::spawn_manual(config, value);
+        self.start_anilist_auth(ctx, receiver);
+    }
+
+    fn refresh_anilist(&mut self, ctx: &egui::Context) {
+        let config = self.anilist.normalized();
+        let token = config.access_token.clone();
+        let receiver = crate::anilist::spawn_manual(config, token);
+        self.start_anilist_auth(ctx, receiver);
+    }
+
+    fn disconnect_anilist(&mut self) {
+        self.anilist.access_token.clear();
+        self.anilist_viewer = None;
+        match self.anilist.save() {
+            Ok(()) => {
+                self.anilist_message = Some((
+                    true,
+                    text("Compte AniList déconnecté", "AniList account disconnected").to_owned(),
+                ));
+            }
+            Err(error) => self.anilist_message = Some((false, error)),
+        }
+    }
+
     fn dashboard(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(18.0))
@@ -2979,16 +3087,28 @@ impl App {
                         );
                         ui.separator();
                         if reader.page_count() > 1 {
-                            let mut page_num = reader.current_page + 1;
+                            let rtl = reader.direction == ReadingDirection::RightToLeft;
                             let max_page = reader.page_count();
+                            // In right-to-left mode the progress handle starts on
+                            // the right and moves left as pages advance.
+                            let mut slider_page = if rtl {
+                                max_page - reader.current_page
+                            } else {
+                                reader.current_page + 1
+                            };
                             if ui
                                 .add(
-                                    egui::Slider::new(&mut page_num, 1..=max_page)
+                                    egui::Slider::new(&mut slider_page, 1..=max_page)
                                         .show_value(false),
                                 )
                                 .changed()
                             {
-                                reader.go_to_page(page_num - 1);
+                                let target = if rtl {
+                                    max_page + 1 - slider_page
+                                } else {
+                                    slider_page
+                                };
+                                reader.go_to_page(target - 1);
                             }
                         }
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -4143,6 +4263,10 @@ impl eframe::App for App {
             return;
         }
         self.poll();
+        self.poll_anilist();
+        if self.anilist_pending {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
         if let Some(deadline) = self.theme_save_deadline {
             let now = Instant::now();
             if now >= deadline {
@@ -4796,62 +4920,6 @@ impl eframe::App for App {
                                 ui.add_space(spacing);
                             }
 
-                            ui.add_space(12.0);
-                            egui::Frame::group(ui.style())
-                                .fill(ui.visuals().window_fill)
-                                .rounding(10.0)
-                                .inner_margin(12.0)
-                                .show(ui, |ui| {
-                                    ui.set_min_width((available - 26.0).max(160.0));
-                                    ui.label(
-                                        RichText::new(text(
-                                            "Lisibilité des petits textes",
-                                            "Small text readability",
-                                        ))
-                                        .strong(),
-                                    );
-                                    ui.label(
-                                        RichText::new(text(
-                                            "Ajuste la taille et le contraste des textes secondaires.",
-                                            "Adjust the size and contrast of secondary text.",
-                                        ))
-                                        .small()
-                                        .color(crate::theme::weak_text(ui.visuals())),
-                                    );
-                                    ui.add_space(6.0);
-                                    let mut appearance_changed = false;
-                                    appearance_changed |= ui
-                                        .add(
-                                            egui::Slider::new(
-                                                &mut self.theme_config.small_text_size,
-                                                8.0..=16.0,
-                                            )
-                                            .text(text(
-                                                "Taille des petits textes",
-                                                "Small text size",
-                                            )),
-                                        )
-                                        .changed();
-                                    appearance_changed |= ui
-                                        .add(
-                                            egui::Slider::new(
-                                                &mut self.theme_config.small_text_contrast,
-                                                0.0..=1.0,
-                                            )
-                                            .text(text(
-                                                "Contraste des petits textes",
-                                                "Small text contrast",
-                                            )),
-                                        )
-                                        .changed();
-                                    if appearance_changed {
-                                        self.theme_config.apply(ctx);
-                                        self.theme_save_deadline = Some(
-                                            Instant::now() + Duration::from_millis(350),
-                                        );
-                                    }
-                                });
-
                             ui.add_space(10.0);
                             egui::Frame::group(ui.style())
                                 .fill(ui.visuals().window_fill)
@@ -5439,6 +5507,223 @@ impl eframe::App for App {
                                             Err(error) => self.status = error,
                                         }
                                     }
+                                });
+                            ui.add_space(12.0);
+                            egui::Frame::group(ui.style())
+                                .fill(ui.visuals().window_fill)
+                                .rounding(12.0)
+                                .inner_margin(18.0)
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(text(
+                                            "Lisibilité des petits textes",
+                                            "Small text readability",
+                                        ))
+                                        .strong()
+                                        .size(17.0),
+                                    );
+                                    ui.label(
+                                        RichText::new(text(
+                                            "Ajuste la taille et le contraste des textes secondaires.",
+                                            "Adjust the size and contrast of secondary text.",
+                                        ))
+                                        .small()
+                                        .color(crate::theme::weak_text(ui.visuals())),
+                                    );
+                                    ui.add_space(6.0);
+                                    let mut appearance_changed = false;
+                                    appearance_changed |= ui
+                                        .add(
+                                            egui::Slider::new(
+                                                &mut self.theme_config.small_text_size,
+                                                8.0..=16.0,
+                                            )
+                                            .text(text(
+                                                "Taille des petits textes",
+                                                "Small text size",
+                                            )),
+                                        )
+                                        .changed();
+                                    appearance_changed |= ui
+                                        .add(
+                                            egui::Slider::new(
+                                                &mut self.theme_config.small_text_contrast,
+                                                0.0..=1.0,
+                                            )
+                                            .text(text(
+                                                "Contraste des petits textes",
+                                                "Small text contrast",
+                                            )),
+                                        )
+                                        .changed();
+                                    if appearance_changed {
+                                        self.theme_config.apply(ctx);
+                                        self.theme_save_deadline = Some(
+                                            Instant::now() + Duration::from_millis(350),
+                                        );
+                                    }
+                                });
+                            ui.add_space(12.0);
+                            egui::Frame::group(ui.style())
+                                .fill(ui.visuals().window_fill)
+                                .rounding(12.0)
+                                .inner_margin(18.0)
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("AniList").strong().size(17.0));
+                                    ui.label(
+                                        RichText::new(text(
+                                            "Connecte ton compte pour synchroniser ta liste de lecture.",
+                                            "Connect your account to sync your reading list.",
+                                        ))
+                                        .small()
+                                        .color(crate::theme::weak_text(ui.visuals())),
+                                    );
+                                    ui.add_space(8.0);
+                                    egui::Grid::new("anilist-credentials")
+                                        .num_columns(2)
+                                        .spacing(Vec2::new(10.0, 6.0))
+                                        .show(ui, |ui| {
+                                            ui.label(text("Client ID", "Client ID"));
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.anilist.client_id,
+                                                )
+                                                .desired_width(240.0),
+                                            );
+                                            ui.end_row();
+                                            ui.label(text("Client secret", "Client secret"));
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.anilist.client_secret,
+                                                )
+                                                .password(true)
+                                                .desired_width(240.0),
+                                            );
+                                            ui.end_row();
+                                            ui.label(text("URL de redirection", "Redirect URL"));
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.anilist.redirect_uri,
+                                                )
+                                                .desired_width(340.0),
+                                            );
+                                            ui.end_row();
+                                        });
+                                    ui.label(
+                                        RichText::new(localized_format!(
+                                            "Enregistre exactement « {} » dans ton application AniList (Developer Settings).",
+                                            "Register exactly “{}” in your AniList application (Developer Settings).",
+                                            self.anilist.redirect_uri.trim()
+                                        ))
+                                        .small()
+                                        .color(crate::theme::weak_text(ui.visuals())),
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        let can_start = !self.anilist_pending;
+                                        if ui
+                                            .add_enabled(
+                                                can_start,
+                                                egui::Button::new(text(
+                                                    "Connecter AniList",
+                                                    "Connect AniList",
+                                                )),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.connect_anilist(ctx);
+                                        }
+                                        if self.anilist.is_connected() {
+                                            if ui
+                                                .button(text("Déconnecter", "Disconnect"))
+                                                .clicked()
+                                            {
+                                                self.disconnect_anilist();
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    can_start,
+                                                    egui::Button::new(text(
+                                                        "Vérifier",
+                                                        "Check",
+                                                    )),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.refresh_anilist(ctx);
+                                            }
+                                        }
+                                        if self.anilist_pending {
+                                            ui.spinner();
+                                            ui.label(text(
+                                                "En attente du navigateur…",
+                                                "Waiting for the browser…",
+                                            ));
+                                        }
+                                    });
+                                    if let Some(viewer) = &self.anilist_viewer {
+                                        ui.label(
+                                            RichText::new(localized_format!(
+                                                "Connecté en tant que {}",
+                                                "Connected as {}",
+                                                viewer.name
+                                            ))
+                                            .small()
+                                            .color(crate::theme::success_text()),
+                                        );
+                                    } else if self.anilist.is_connected() {
+                                        ui.label(
+                                            RichText::new(text(
+                                                "Jeton enregistré",
+                                                "Token saved",
+                                            ))
+                                            .small()
+                                            .color(crate::theme::weak_text(ui.visuals())),
+                                        );
+                                    }
+                                    if let Some((success, message)) = &self.anilist_message {
+                                        let color = if *success {
+                                            crate::theme::success_text()
+                                        } else {
+                                            ui.visuals().error_fg_color
+                                        };
+                                        ui.label(RichText::new(message).small().color(color));
+                                    }
+                                    ui.add_space(6.0);
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new(text(
+                                            "Connexion manuelle (auth pin)",
+                                            "Manual sign-in (auth pin)",
+                                        ))
+                                        .strong(),
+                                    );
+                                    ui.label(
+                                        RichText::new(localized_format!(
+                                            "Si tu choisis l’URL « {} », colle ici le code ou le jeton affiché.",
+                                            "If you use the “{}” URL, paste the displayed code or token here.",
+                                            crate::anilist::PIN_REDIRECT_URI
+                                        ))
+                                        .small()
+                                        .color(crate::theme::weak_text(ui.visuals())),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.anilist_manual)
+                                                .password(true)
+                                                .desired_width(340.0)
+                                                .hint_text(text("code ou jeton", "code or token")),
+                                        );
+                                        if ui
+                                            .add_enabled(
+                                                !self.anilist_pending,
+                                                egui::Button::new(text("Valider", "Validate")),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.submit_anilist_manual(ctx);
+                                        }
+                                    });
                                 });
                         });
                 });

@@ -1,0 +1,707 @@
+//! AniList OAuth (authorization code grant) and account helpers.
+//!
+//! Two flows are supported:
+//! 1. local callback (`http://localhost:<port>/...`) — fully automatic;
+//! 2. AniList "auth pin" redirect — the user pastes the code or token.
+//!
+//! Tokens are stored in `anilist.json` next to `theme.json` in the config
+//! directory. They are long-lived (about one year) and there is no refresh
+//! token, so reconnecting is required after expiry.
+
+use crate::locale::{localized_format, text};
+use reqwest::{header, Client, Url};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::mpsc::Receiver,
+    time::Duration,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const AUTHORIZE_URL: &str = "https://anilist.co/api/v2/oauth/authorize";
+const TOKEN_URL: &str = "https://anilist.co/api/v2/oauth/token";
+const GRAPHQL_URL: &str = "https://graphql.anilist.co";
+
+/// Redirect URL to register in the AniList developer application.
+pub const DEFAULT_REDIRECT_URI: &str = "http://localhost:53682/anilist/callback";
+/// AniList's special redirect that displays a copyable code/token.
+pub const PIN_REDIRECT_URI: &str = "https://anilist.co/api/v2/oauth/pin";
+
+const CALLBACK_TIMEOUT: Duration = Duration::from_secs(240);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AniListConfig {
+    pub client_id: String,
+    pub client_secret: String,
+    pub redirect_uri: String,
+    pub access_token: String,
+}
+
+impl Default for AniListConfig {
+    fn default() -> Self {
+        Self {
+            client_id: String::new(),
+            client_secret: String::new(),
+            redirect_uri: DEFAULT_REDIRECT_URI.to_owned(),
+            access_token: String::new(),
+        }
+    }
+}
+
+impl AniListConfig {
+    pub fn load() -> Self {
+        fs::read(config_path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let path = config_path();
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|error| {
+            localized_format!(
+                "Impossible de créer le dossier de configuration AniList : {error}",
+                "Could not create the AniList config folder: {error}"
+            )
+        })?;
+        let bytes = serde_json::to_vec_pretty(self).map_err(|error| {
+            localized_format!(
+                "Impossible d’encoder la configuration AniList : {error}",
+                "Could not encode the AniList configuration: {error}"
+            )
+        })?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|error| {
+            localized_format!(
+                "Impossible d’écrire la configuration AniList : {error}",
+                "Could not write the AniList configuration: {error}"
+            )
+        })?;
+        temporary
+            .write_all(&bytes)
+            .and_then(|_| temporary.as_file().sync_all())
+            .map_err(|error| {
+                localized_format!(
+                    "Impossible d’écrire la configuration AniList : {error}",
+                    "Could not write the AniList configuration: {error}"
+                )
+            })?;
+        temporary
+            .persist(&path)
+            .map_err(|error| error.error.to_string())?;
+        Ok(())
+    }
+
+    pub fn is_connected(&self) -> bool {
+        !self.access_token.trim().is_empty()
+    }
+
+    /// Trimmed copy used for requests (the UI keeps the raw text).
+    pub fn normalized(&self) -> Self {
+        Self {
+            client_id: self.client_id.trim().to_owned(),
+            client_secret: self.client_secret.trim().to_owned(),
+            redirect_uri: self.redirect_uri.trim().to_owned(),
+            access_token: self.access_token.trim().to_owned(),
+        }
+    }
+}
+
+fn config_path() -> PathBuf {
+    crate::theme::config_path().with_file_name("anilist.json")
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Viewer {
+    pub id: u64,
+    pub name: String,
+}
+
+pub struct AuthResult {
+    pub config: AniListConfig,
+    pub viewer: Viewer,
+}
+
+pub type AuthReceiver = Receiver<Result<AuthResult, String>>;
+
+/// Build the AniList authorization URL without touching the network.
+pub fn authorize_url(config: &AniListConfig) -> Result<String, String> {
+    let client_id = config.client_id.trim();
+    if client_id.is_empty() {
+        return Err(text(
+            "Renseigne le client ID de ton application AniList",
+            "Enter your AniList application client ID",
+        )
+        .to_owned());
+    }
+    if !client_id.chars().all(|ch| ch.is_ascii_digit()) {
+        return Err(text(
+            "Le client ID AniList doit être numérique",
+            "The AniList client ID must be numeric",
+        )
+        .to_owned());
+    }
+    let redirect = config.redirect_uri.trim();
+    if redirect.is_empty() {
+        return Err(text(
+            "Renseigne l’URL de redirection AniList",
+            "Enter the AniList redirect URL",
+        )
+        .to_owned());
+    }
+    Url::parse(redirect).map_err(|error| {
+        localized_format!(
+            "URL de redirection AniList invalide : {error}",
+            "Invalid AniList redirect URL: {error}"
+        )
+    })?;
+    Url::parse_with_params(
+        AUTHORIZE_URL,
+        &[
+            ("client_id", client_id),
+            ("redirect_uri", redirect),
+            ("response_type", "code"),
+        ],
+    )
+    .map(|url| url.to_string())
+    .map_err(|error| {
+        localized_format!(
+            "Impossible de construire l’URL AniList : {error}",
+            "Could not build the AniList URL: {error}"
+        )
+    })
+}
+
+/// Heuristic: AniList access tokens are JWTs with three dot-separated parts.
+pub fn is_access_token(value: &str) -> bool {
+    let parts = value.split('.').collect::<Vec<_>>();
+    parts.len() == 3 && parts.iter().all(|part| !part.is_empty())
+}
+
+/// Start the browser flow with the local callback listener.
+pub fn spawn_oauth(config: AniListConfig) -> Result<AuthReceiver, String> {
+    let config = config.normalized();
+    let auth_url = authorize_url(&config)?;
+    if config.client_secret.is_empty() {
+        return Err(text(
+            "Renseigne le client secret de ton application AniList",
+            "Enter your AniList application client secret",
+        )
+        .to_owned());
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = block_on_oauth(config, &auth_url);
+        let _ = sender.send(result);
+    });
+    Ok(receiver)
+}
+
+/// Validate a pasted authorization code or access token (auth-pin flow).
+pub fn spawn_manual(config: AniListConfig, code_or_token: String) -> Result<AuthReceiver, String> {
+    let config = config.normalized();
+    let value = code_or_token.trim().to_owned();
+    if value.is_empty() {
+        return Err(text(
+            "Colle le code ou le jeton AniList",
+            "Paste the AniList code or token",
+        )
+        .to_owned());
+    }
+    if !is_access_token(&value) {
+        authorize_url(&config)?;
+        if config.client_secret.is_empty() {
+            return Err(text(
+                "Renseigne le client secret pour échanger le code AniList",
+                "Enter the client secret to exchange the AniList code",
+            )
+            .to_owned());
+        }
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = block_on_manual(config, value);
+        let _ = sender.send(result);
+    });
+    Ok(receiver)
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| {
+            localized_format!(
+                "Impossible de démarrer le client AniList : {error}",
+                "Could not start the AniList client: {error}"
+            )
+        })
+}
+
+fn block_on_oauth(config: AniListConfig, auth_url: &str) -> Result<AuthResult, String> {
+    let runtime = runtime()?;
+    runtime.block_on(async {
+        let listener = CallbackListener::bind(&config.redirect_uri).await?;
+        open_url(auth_url)?;
+        let code = tokio::time::timeout(CALLBACK_TIMEOUT, listener.wait_for_code())
+            .await
+            .map_err(|_| {
+                text(
+                    "Délai d’authentification AniList dépassé",
+                    "AniList authentication timed out",
+                )
+                .to_owned()
+            })??;
+        finish_auth(config, Some(&code), None).await
+    })
+}
+
+fn block_on_manual(config: AniListConfig, value: String) -> Result<AuthResult, String> {
+    let runtime = runtime()?;
+    runtime.block_on(async {
+        if is_access_token(&value) {
+            finish_auth(config, None, Some(&value)).await
+        } else {
+            finish_auth(config, Some(&value), None).await
+        }
+    })
+}
+
+async fn finish_auth(
+    mut config: AniListConfig,
+    code: Option<&str>,
+    token: Option<&str>,
+) -> Result<AuthResult, String> {
+    let client = Client::builder()
+        .user_agent("RustyNeko/0.1 (native manga client)")
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|error| {
+            localized_format!(
+                "Impossible de créer le client HTTP AniList : {error}",
+                "Could not create the AniList HTTP client: {error}"
+            )
+        })?;
+    let token = match token {
+        Some(token) => token.to_owned(),
+        None => exchange_code(&client, &config, code.unwrap_or_default()).await?,
+    };
+    let viewer = fetch_viewer(&client, &token).await?;
+    config.access_token = token;
+    config.save()?;
+    Ok(AuthResult { config, viewer })
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: Option<String>,
+}
+
+async fn exchange_code(
+    client: &Client,
+    config: &AniListConfig,
+    code: &str,
+) -> Result<String, String> {
+    if code.trim().is_empty() {
+        return Err(text("Code AniList manquant", "Missing AniList code").to_owned());
+    }
+    let response = client
+        .post(TOKEN_URL)
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("client_id", config.client_id.trim()),
+            ("client_secret", config.client_secret.trim()),
+            ("redirect_uri", config.redirect_uri.trim()),
+            ("code", code.trim()),
+        ])
+        .send()
+        .await
+        .map_err(|error| {
+            localized_format!(
+                "Impossible de joindre AniList : {error}",
+                "Could not reach AniList: {error}"
+            )
+        })?;
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(localized_format!(
+            "AniList a refusé l’échange du code ({status}) : {}",
+            "AniList rejected the code exchange ({status}): {}",
+            error_detail(&body)
+        ));
+    }
+    let payload: TokenResponse = serde_json::from_str(&body).map_err(|error| {
+        localized_format!(
+            "Réponse AniList invalide : {error}",
+            "Invalid AniList response: {error}"
+        )
+    })?;
+    payload.access_token.ok_or_else(|| {
+        text(
+            "AniList n’a renvoyé aucun jeton d’accès",
+            "AniList returned no access token",
+        )
+        .to_owned()
+    })
+}
+
+#[derive(Deserialize)]
+struct GraphQlError {
+    message: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ViewerData {
+    #[serde(rename = "Viewer")]
+    viewer: Viewer,
+}
+
+#[derive(Deserialize)]
+struct ViewerEnvelope {
+    data: Option<ViewerData>,
+    errors: Option<Vec<GraphQlError>>,
+}
+
+async fn fetch_viewer(client: &Client, token: &str) -> Result<Viewer, String> {
+    let response = client
+        .post(GRAPHQL_URL)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .json(&serde_json::json!({
+            "query": "query { Viewer { id name } }"
+        }))
+        .send()
+        .await
+        .map_err(|error| {
+            localized_format!(
+                "Impossible de joindre AniList : {error}",
+                "Could not reach AniList: {error}"
+            )
+        })?;
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    let envelope: ViewerEnvelope = serde_json::from_str(&body).unwrap_or(ViewerEnvelope {
+        data: None,
+        errors: None,
+    });
+    if let Some(data) = envelope.data {
+        return Ok(data.viewer);
+    }
+    let detail = envelope
+        .errors
+        .and_then(|errors| {
+            errors
+                .into_iter()
+                .filter_map(|error| error.message)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .next()
+        })
+        .unwrap_or_else(|| error_detail(&body));
+    Err(localized_format!(
+        "Connexion AniList refusée ({status}) : {detail}",
+        "AniList sign-in failed ({status}): {detail}"
+    ))
+}
+
+fn error_detail(body: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            ["error", "message", "error_description"]
+                .iter()
+                .find_map(|key| {
+                    value
+                        .get(key)
+                        .and_then(|item| item.as_str())
+                        .map(str::to_owned)
+                })
+        })
+        .unwrap_or_else(|| body.chars().take(200).collect())
+}
+
+struct CallbackListener {
+    listeners: Vec<tokio::net::TcpListener>,
+    path: String,
+}
+
+enum CallbackOutcome {
+    Code(String),
+    Error(String),
+    Ignore,
+}
+
+impl CallbackListener {
+    async fn bind(redirect_uri: &str) -> Result<Self, String> {
+        let url = Url::parse(redirect_uri).map_err(|error| {
+            localized_format!(
+                "URL de redirection AniList invalide : {error}",
+                "Invalid AniList redirect URL: {error}"
+            )
+        })?;
+        let host = url.host_str().unwrap_or_default();
+        if url.scheme() != "http" || !matches!(host, "localhost" | "127.0.0.1" | "::1") {
+            return Err(localized_format!(
+                "La connexion automatique exige une URL http://localhost/… (reçue : {redirect_uri}). Utilise la connexion manuelle avec l’URL AniList pin.",
+                "Automatic sign-in requires an http://localhost/… URL (got: {redirect_uri}). Use manual sign-in with the AniList pin URL."
+            ));
+        }
+        let port = url.port_or_known_default().unwrap_or(80);
+        // Bind both loopback families: browsers may resolve "localhost" to
+        // either 127.0.0.1 or ::1.
+        let mut listeners = Vec::new();
+        let mut last_error = None;
+        for address in ["127.0.0.1", "::1"] {
+            match tokio::net::TcpListener::bind((address, port)).await {
+                Ok(listener) => listeners.push(listener),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        if listeners.is_empty() {
+            return Err(localized_format!(
+                "Impossible d’écouter sur le port {port} pour AniList : {}",
+                "Could not listen on port {port} for AniList: {}",
+                last_error
+                    .map(|error| error.to_string())
+                    .unwrap_or_else(|| "unknown error".to_owned())
+            ));
+        }
+        Ok(Self {
+            listeners,
+            path: url.path().to_owned(),
+        })
+    }
+
+    async fn wait_for_code(&self) -> Result<String, String> {
+        loop {
+            let accept = async {
+                if self.listeners.len() > 1 {
+                    tokio::select! {
+                        result = self.listeners[0].accept() => result,
+                        result = self.listeners[1].accept() => result,
+                    }
+                } else {
+                    self.listeners[0].accept().await
+                }
+            };
+            let (mut socket, _) = accept.await.map_err(|error| {
+                localized_format!(
+                    "Erreur du serveur de callback AniList : {error}",
+                    "AniList callback server error: {error}"
+                )
+            })?;
+            let mut buffer = vec![0u8; 8192];
+            let read = match tokio::time::timeout(Duration::from_secs(10), socket.read(&mut buffer))
+                .await
+            {
+                Ok(Ok(count)) => count,
+                _ => 0,
+            };
+            let request = String::from_utf8_lossy(&buffer[..read]);
+            let first_line = request.lines().next().unwrap_or_default();
+            match parse_callback_line(first_line, &self.path) {
+                CallbackOutcome::Code(code) => {
+                    let _ = write_response(&mut socket, 200, "OK", &success_page()).await;
+                    return Ok(code);
+                }
+                CallbackOutcome::Error(error) => {
+                    let _ =
+                        write_response(&mut socket, 400, "Bad Request", &error_page(&error)).await;
+                    return Err(error);
+                }
+                CallbackOutcome::Ignore => {
+                    let _ = write_response(&mut socket, 404, "Not Found", "Not found").await;
+                }
+            }
+        }
+    }
+}
+
+async fn write_response(
+    socket: &mut tokio::net::TcpStream,
+    status: u16,
+    reason: &str,
+    body: &str,
+) -> std::io::Result<()> {
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    socket.write_all(response.as_bytes()).await?;
+    socket.flush().await
+}
+
+fn parse_callback_line(line: &str, expected_path: &str) -> CallbackOutcome {
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or_default();
+    let target = parts.next().unwrap_or_default();
+    if method != "GET" || target.is_empty() {
+        return CallbackOutcome::Ignore;
+    }
+    let path = target
+        .split_once('?')
+        .map(|(path, _)| path)
+        .unwrap_or(target);
+    if path != expected_path {
+        return CallbackOutcome::Ignore;
+    }
+    let Ok(url) = Url::parse(&format!("http://localhost{target}")) else {
+        return CallbackOutcome::Error(
+            text("Requête de callback invalide", "Invalid callback request").to_owned(),
+        );
+    };
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "code" if !value.is_empty() => return CallbackOutcome::Code(value.into_owned()),
+            "error" => {
+                let description = url
+                    .query_pairs()
+                    .find(|(key, _)| key == "error_description")
+                    .map(|(_, value)| value.into_owned())
+                    .unwrap_or_else(|| value.into_owned());
+                return CallbackOutcome::Error(description);
+            }
+            _ => {}
+        }
+    }
+    CallbackOutcome::Error(
+        text(
+            "AniList n’a renvoyé aucun code d’autorisation",
+            "AniList returned no authorization code",
+        )
+        .to_owned(),
+    )
+}
+
+fn success_page() -> String {
+    html_page(
+        "Connexion AniList réussie",
+        "AniList sign-in successful",
+        "Tu peux fermer cet onglet et revenir dans RustyNeko.",
+        "You can close this tab and return to RustyNeko.",
+    )
+}
+
+fn error_page(message: &str) -> String {
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>RustyNeko</title></head>\
+<body style=\"font-family:system-ui,sans-serif;background:#11151d;color:#f1f4fa;display:flex;\
+align-items:center;justify-content:center;height:100vh;margin:0\"><div style=\"max-width:520px;\
+text-align:center\"><h1>RustyNeko</h1><p>{}</p></div></body></html>",
+        escape_html(message)
+    )
+}
+
+fn html_page(title_fr: &str, title_en: &str, fr: &str, en: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"fr\"><head><meta charset=\"utf-8\"><title>RustyNeko</title>\
+</head><body style=\"font-family:system-ui,sans-serif;background:#11151d;color:#f1f4fa;\
+display:flex;align-items:center;justify-content:center;height:100vh;margin:0\">\
+<div style=\"max-width:520px;text-align:center\"><h1>RustyNeko</h1><p><strong>{}</strong><br>{}</p>\
+<p style=\"color:#9aa8ba\">{}</p></div></body></html>",
+        escape_html(title_fr),
+        escape_html(fr),
+        escape_html(&format!("{title_en} — {en}"))
+    )
+}
+
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn open_url(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = std::process::Command::new("cmd");
+        command.args(["/C", "start", "", url]);
+        command
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = std::process::Command::new("open");
+        command.arg(url);
+        command
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(url);
+        command
+    };
+    command.spawn().map(|_| ()).map_err(|error| {
+        localized_format!(
+            "Impossible d’ouvrir le navigateur : {error}",
+            "Could not open the browser: {error}"
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authorize_url_contains_client_id_and_encoded_redirect() {
+        let config = AniListConfig {
+            client_id: "1234".to_owned(),
+            client_secret: "secret".to_owned(),
+            redirect_uri: DEFAULT_REDIRECT_URI.to_owned(),
+            access_token: String::new(),
+        };
+        let url = authorize_url(&config).unwrap();
+        assert!(url.starts_with(AUTHORIZE_URL));
+        assert!(url.contains("client_id=1234"));
+        assert!(url.contains("response_type=code"));
+        assert!(url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A53682%2Fanilist%2Fcallback"));
+    }
+
+    #[test]
+    fn authorize_url_rejects_non_numeric_client_id() {
+        let config = AniListConfig {
+            client_id: "abc".to_owned(),
+            ..AniListConfig::default()
+        };
+        assert!(authorize_url(&config).is_err());
+    }
+
+    #[test]
+    fn parses_callback_code_and_error() {
+        assert!(matches!(
+            parse_callback_line(
+                "GET /anilist/callback?code=abc123 HTTP/1.1",
+                "/anilist/callback"
+            ),
+            CallbackOutcome::Code(code) if code == "abc123"
+        ));
+        assert!(matches!(
+            parse_callback_line(
+                "GET /anilist/callback?error=access_denied&error_description=Nope HTTP/1.1",
+                "/anilist/callback"
+            ),
+            CallbackOutcome::Error(message) if message == "access_denied"
+                || message == "Nope"
+        ));
+        assert!(matches!(
+            parse_callback_line("GET /favicon.ico HTTP/1.1", "/anilist/callback"),
+            CallbackOutcome::Ignore
+        ));
+    }
+
+    #[test]
+    fn detects_access_tokens_but_not_codes() {
+        assert!(is_access_token("aaa.bbb.ccc"));
+        assert!(!is_access_token("plain-code"));
+        assert!(!is_access_token("aaa.bbb"));
+    }
+}

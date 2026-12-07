@@ -95,6 +95,7 @@ See the [Docker guide](docs/DOCKER.md) for deployment and API access.
 
 - **Desktop GUI**:
   - Bookmarks, discovery caches, notifications, and reading progress live under `data_local_dir()/RustyNeko`. Preferences and themes live under `config_dir()/RustyNeko`.
+  - AniList credentials and access token live in `config_dir()/RustyNeko/anilist.json`. The default OAuth redirect URL is `http://localhost:53682/anilist/callback` (register it in the AniList developer application); the AniList `auth pin` URL can be used with the manual code/token field instead.
   - English is used until a language is selected. Automatic checks run every 60 minutes by default. Automatic downloads are opt-in. The Linux desktop uses `notify-send` to deliver notifications.
   - Downloads are organized per series: `<download_dir>/<Series>/<Chapter>.cbz` (or `<Chapter>/` folder when CBZ export is disabled).
 - **Headless service and Docker**:

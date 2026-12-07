@@ -13,6 +13,8 @@ use std::{
 };
 use tokio::{fs::File, io::AsyncWriteExt};
 
+#[cfg(feature = "gui")]
+mod anilist;
 mod archive;
 mod bookmark_import;
 mod connector;
