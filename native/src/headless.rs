@@ -41,6 +41,9 @@ struct Bookmark {
     latest: String,
     #[serde(default)]
     latest_id: String,
+    /// Publication date of the latest chapter, when the connector exposes one.
+    #[serde(default)]
+    latest_date: String,
     #[serde(default)]
     cover_url: Option<String>,
 }
@@ -55,6 +58,18 @@ struct AppState {
     request_gate: Arc<Mutex<()>>,
     activity: Arc<Mutex<Vec<ActivityItem>>>,
     check_progress: Arc<Mutex<CheckProgress>>,
+    downloads: Arc<Mutex<Vec<ActiveDownload>>>,
+}
+
+/// A chapter download in progress, shown on the web dashboard.
+#[derive(Clone, Debug, Serialize)]
+struct ActiveDownload {
+    series: String,
+    chapter: String,
+    provider: &'static str,
+    pages_done: usize,
+    pages_total: usize,
+    started_at: u64,
 }
 
 /// Shared secret guarding the dashboard and JSON API.
@@ -115,6 +130,51 @@ async fn bump_check_progress(state: &AppState, series_checked: usize, chapters: 
     let mut progress = state.check_progress.lock().await;
     progress.series_checked = series_checked;
     progress.chapters_checked += chapters;
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+async fn begin_download(state: &AppState, series: &str, chapter: &str, provider: Provider) {
+    let mut downloads = state.downloads.lock().await;
+    downloads.retain(|job| job.series != series || job.chapter != chapter);
+    downloads.push(ActiveDownload {
+        series: series.to_owned(),
+        chapter: chapter.to_owned(),
+        provider: provider.id(),
+        pages_done: 0,
+        pages_total: 0,
+        started_at: unix_now(),
+    });
+}
+
+async fn update_download_progress(
+    state: &AppState,
+    series: &str,
+    chapter: &str,
+    pages_done: usize,
+    pages_total: usize,
+) {
+    let mut downloads = state.downloads.lock().await;
+    if let Some(job) = downloads
+        .iter_mut()
+        .find(|job| job.series == series && job.chapter == chapter)
+    {
+        job.pages_done = pages_done;
+        job.pages_total = pages_total;
+    }
+}
+
+async fn finish_download(state: &AppState, series: &str, chapter: &str) {
+    state
+        .downloads
+        .lock()
+        .await
+        .retain(|job| job.series != series || job.chapter != chapter);
 }
 
 #[derive(Clone, Debug)]
@@ -255,6 +315,7 @@ struct RemoteChapter {
     title: String,
     url: Option<Url>,
     mangadex: Option<mangadex::Chapter>,
+    published_at: Option<String>,
 }
 
 /// Start the web UI and scheduled manga checks using explicit container config.
@@ -286,6 +347,7 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
         request_gate: Arc::new(Mutex::new(())),
         activity: Arc::new(Mutex::new(Vec::new())),
         check_progress: Arc::new(Mutex::new(CheckProgress::default())),
+        downloads: Arc::new(Mutex::new(Vec::new())),
     };
     let auth = ApiAuth::new(state.config.auth_token.clone());
     if auth.required() && !address.ip().is_loopback() {
@@ -353,6 +415,7 @@ fn build_router(state: AppState, auth: ApiAuth) -> Router {
         .route("/api/activity", get(get_activity))
         .route("/api/check", post(check_bookmarks))
         .route("/api/check/progress", get(check_progress))
+        .route("/api/downloads", get(downloads))
         .route("/api/library", get(list_library))
         .route("/api/library/pages", get(library_cbz_pages))
         .route("/api/library/page", get(library_cbz_page))
@@ -743,7 +806,7 @@ async fn search_manga(
     }
     let _gate = state.request_gate.lock().await;
     if params.provider == Provider::WeebCentral {
-        tokio::time::sleep(state.config.request_delay).await;
+        tokio::time::sleep(provider_delay(&state.config, params.provider)).await;
         let url = match Url::parse_with_params(
             "https://weebcentral.com/search/data",
             &[
@@ -812,7 +875,7 @@ async fn search_manga(
     }
 
     if params.provider == Provider::MangaPill {
-        tokio::time::sleep(state.config.request_delay).await;
+        tokio::time::sleep(provider_delay(&state.config, params.provider)).await;
         let manga = match crate::mangapill::search(&state.client, query, 32).await {
             Ok(results) => results,
             Err(error) => {
@@ -985,6 +1048,7 @@ async fn add_bookmark(
         provider: input.provider,
         latest: String::new(),
         latest_id: String::new(),
+        latest_date: String::new(),
         cover_url,
     };
     bookmarks.push(bookmark.clone());
@@ -1039,6 +1103,7 @@ async fn import_hakuneko_bookmarks(
             provider: item.provider,
             latest: String::new(),
             latest_id: String::new(),
+            latest_date: String::new(),
             cover_url: None,
         });
         imported += 1;
@@ -1142,6 +1207,7 @@ async fn import_mihon_tachibk_bookmarks(
             provider: item.provider,
             latest: String::new(),
             latest_id: String::new(),
+            latest_date: String::new(),
             cover_url: item.cover_url,
         });
         imported += 1;
@@ -1274,6 +1340,10 @@ async fn check_progress(State(state): State<AppState>) -> Json<CheckProgress> {
     Json(state.check_progress.lock().await.clone())
 }
 
+async fn downloads(State(state): State<AppState>) -> Json<Vec<ActiveDownload>> {
+    Json(state.downloads.lock().await.clone())
+}
+
 async fn perform_check(state: &AppState, auto_download: Option<bool>) -> CheckReport {
     let auto_download = auto_download.unwrap_or(state.config.auto_download);
     let _request_gate = state.request_gate.lock().await;
@@ -1304,7 +1374,7 @@ async fn perform_check(state: &AppState, auto_download: Option<bool>) -> CheckRe
         )
         .await;
         if index > 0 {
-            tokio::time::sleep(state.config.request_delay).await;
+            tokio::time::sleep(provider_delay(&state.config, bookmark.provider)).await;
         }
         let series_id = match provider_series_id(bookmark.provider, &bookmark.url) {
             Ok(id) => id,
@@ -1334,6 +1404,9 @@ async fn perform_check(state: &AppState, auto_download: Option<bool>) -> CheckRe
         };
         bump_check_progress(state, index + 1, chapters.len()).await;
         let newest = &chapters[0];
+        if let Some(published_at) = newest.published_at.as_deref() {
+            bookmark.latest_date = published_at.to_owned();
+        }
         bookmark.latest_id = bookmark.provider.chapter_marker(&bookmark.latest_id);
         if bookmark.latest_id.is_empty() {
             bookmark.latest_id = newest.id.clone();
@@ -1503,6 +1576,7 @@ async fn load_remote_chapters(
                         title: chapter.title,
                         url: Some(chapter.url),
                         mangadex: None,
+                        published_at: chapter.published_at,
                     })
                     .collect()
             })
@@ -1516,16 +1590,20 @@ async fn load_remote_chapters(
             .await?;
             Ok(chapters
                 .into_iter()
-                .map(|chapter| RemoteChapter {
-                    id: chapter.id.clone(),
-                    title: chapter.display_title(),
-                    url: None,
-                    mangadex: Some(chapter),
+                .map(|chapter| {
+                    let published_at = chapter.published_at.clone();
+                    RemoteChapter {
+                        id: chapter.id.clone(),
+                        title: chapter.display_title(),
+                        url: None,
+                        mangadex: Some(chapter),
+                        published_at,
+                    }
                 })
                 .collect())
         }
         Provider::MangaPill => {
-            tokio::time::sleep(state.config.request_delay).await;
+            tokio::time::sleep(provider_delay(&state.config, bookmark.provider)).await;
             let chapters = crate::mangapill::list_chapters(&state.client, &bookmark.url).await?;
             Ok(chapters
                 .into_iter()
@@ -1534,6 +1612,7 @@ async fn load_remote_chapters(
                     title: chapter.title,
                     url: Some(chapter.url),
                     mangadex: None,
+                    published_at: None,
                 })
                 .collect())
         }
@@ -1551,6 +1630,7 @@ async fn load_remote_chapters(
                     title: chapter.title,
                     url: Some(chapter.url),
                     mangadex: None,
+                    published_at: None,
                 })
                 .collect())
         }
@@ -1564,6 +1644,7 @@ async fn load_remote_chapters(
                     title: chapter.title,
                     url: Some(chapter.url),
                     mangadex: None,
+                    published_at: chapter.added_at,
                 })
                 .collect())
         }
@@ -1615,6 +1696,18 @@ async fn download_chapter(
     provider: Provider,
     series_title: &str,
 ) -> Result<()> {
+    begin_download(state, series_title, &chapter.title, provider).await;
+    let result = download_chapter_inner(state, chapter, provider, series_title).await;
+    finish_download(state, series_title, &chapter.title).await;
+    result
+}
+
+async fn download_chapter_inner(
+    state: &AppState,
+    chapter: &RemoteChapter,
+    provider: Provider,
+    series_title: &str,
+) -> Result<()> {
     if provider == Provider::MangaDex {
         return download_mangadex_chapter(state, chapter, series_title).await;
     }
@@ -1631,7 +1724,7 @@ async fn download_chapter(
         .url
         .as_ref()
         .context("WeebCentral chapter URL missing")?;
-    tokio::time::sleep(state.config.request_delay).await;
+    tokio::time::sleep(provider_delay(&state.config, provider)).await;
     let mut images_url = chapter_url.clone();
     images_url
         .path_segments_mut()
@@ -1669,6 +1762,7 @@ async fn download_chapter(
     }
     tokio::fs::write(chapter_dir.join(".in-progress"), b"downloading").await?;
     for (index, image_url) in image_urls.iter().enumerate() {
+        tokio::time::sleep(provider_delay(&state.config, provider)).await;
         let response = state
             .client
             .get(image_url.clone())
@@ -1699,6 +1793,14 @@ async fn download_chapter(
         tokio::fs::write(&page_path, &bytes)
             .await
             .with_context(|| format!("write {}", page_path.display()))?;
+        update_download_progress(
+            state,
+            series_title,
+            &chapter.title,
+            index + 1,
+            image_urls.len(),
+        )
+        .await;
     }
     if state.config.export_cbz {
         let archive_path = crate::archive::chapter_archive_path(&final_directory);
@@ -1723,7 +1825,7 @@ async fn download_mangapill_chapter(
         .url
         .as_ref()
         .context("MangaPill chapter URL missing")?;
-    tokio::time::sleep(state.config.request_delay).await;
+    tokio::time::sleep(provider_delay(&state.config, Provider::MangaPill)).await;
     let page_urls = crate::mangapill::page_urls(&state.client, chapter_url.as_str()).await?;
     anyhow::ensure!(
         !page_urls.is_empty(),
@@ -1750,7 +1852,7 @@ async fn download_mangapill_chapter(
     tokio::fs::write(&progress_marker, b"downloading").await?;
 
     for (index, page_url) in page_urls.iter().enumerate() {
-        tokio::time::sleep(state.config.request_delay).await;
+        tokio::time::sleep(provider_delay(&state.config, Provider::MangaPill)).await;
         let response = state
             .client
             .get(page_url.clone())
@@ -1777,6 +1879,14 @@ async fn download_mangapill_chapter(
         tokio::fs::write(&page_path, &bytes)
             .await
             .with_context(|| format!("write {}", page_path.display()))?;
+        update_download_progress(
+            state,
+            series_title,
+            &remote.title,
+            index + 1,
+            page_urls.len(),
+        )
+        .await;
     }
 
     if state.config.export_cbz {
@@ -1903,6 +2013,14 @@ async fn download_resolved_pages(
         tokio::fs::write(&page_path, &bytes)
             .await
             .with_context(|| format!("write {}", page_path.display()))?;
+        update_download_progress(
+            state,
+            series_title,
+            &remote.title,
+            index + 1,
+            page_urls.len(),
+        )
+        .await;
     }
 
     if state.config.export_cbz {
@@ -1917,12 +2035,17 @@ async fn download_resolved_pages(
     Ok(())
 }
 
+/// Per-connector pacing. The floors mirror the desktop defaults
+/// (WeebCentral 2.5 s, MangaDex 1.6 s, MangaPill/MangaDot 1.2 s, Kagane 20 s);
+/// `RUSTYNEKO_REQUEST_DELAY_MS` can only make them slower.
 fn provider_delay(config: &HeadlessConfig, provider: Provider) -> Duration {
-    match provider {
-        Provider::WeebCentral => Duration::from_millis(2500),
-        Provider::Kagane => config.request_delay.max(Duration::from_secs(20)),
-        _ => config.request_delay,
-    }
+    let floor = match provider {
+        Provider::WeebCentral => Duration::from_millis(2_500),
+        Provider::MangaDex => Duration::from_millis(1_600),
+        Provider::MangaPill | Provider::MangaDot => Duration::from_millis(1_200),
+        Provider::Kagane => Duration::from_secs(20),
+    };
+    config.request_delay.max(floor)
 }
 
 async fn download_mangadex_chapter(
@@ -1953,7 +2076,7 @@ async fn download_mangadex_chapter(
     }
     tokio::fs::write(chapter_dir.join(".in-progress"), b"downloading").await?;
     for (index, page_url) in pages.iter().enumerate() {
-        tokio::time::sleep(state.config.request_delay.max(Duration::from_millis(900))).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
         let response = state
             .client
             .get(page_url.clone())
@@ -1982,6 +2105,7 @@ async fn download_mangadex_chapter(
         )
         .await
         .with_context(|| format!("write MangaDex page {}", index + 1))?;
+        update_download_progress(state, series_title, &remote.title, index + 1, pages.len()).await;
     }
     if state.config.export_cbz {
         let archive_path = crate::archive::chapter_archive_path(&final_directory);
@@ -2497,6 +2621,36 @@ mod library_reader_tests {
     }
 
     #[test]
+    fn provider_delays_match_the_desktop_defaults() {
+        let config = HeadlessConfig {
+            poll_interval: Duration::ZERO,
+            auto_download: false,
+            download_dir: PathBuf::new(),
+            export_cbz: true,
+            request_delay: Duration::ZERO,
+            mangadex_language: Some("en".to_owned()),
+            log_enabled: false,
+            auth_token: None,
+        };
+        assert_eq!(
+            provider_delay(&config, Provider::WeebCentral),
+            Duration::from_millis(2_500)
+        );
+        assert_eq!(
+            provider_delay(&config, Provider::MangaDex),
+            Duration::from_millis(1_600)
+        );
+        assert_eq!(
+            provider_delay(&config, Provider::MangaPill),
+            Duration::from_millis(1_200)
+        );
+        assert_eq!(
+            provider_delay(&config, Provider::Kagane),
+            Duration::from_secs(20)
+        );
+    }
+
+    #[test]
     fn resolve_cbz_path_rejects_traversal_and_non_cbz() {
         let temp = tempfile::tempdir().unwrap();
         let series_dir = temp.path().join("GALAXIAS");
@@ -2639,6 +2793,7 @@ mod auth_tests {
             request_gate: Arc::new(Mutex::new(())),
             activity: Arc::new(Mutex::new(Vec::new())),
             check_progress: Arc::new(Mutex::new(CheckProgress::default())),
+            downloads: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -2650,6 +2805,22 @@ mod auth_tests {
 
     async fn status(app: Router, request: Request<Body>) -> StatusCode {
         app.oneshot(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn download_registry_tracks_pages_and_clears_finished_jobs() {
+        let state = test_state(None);
+        begin_download(&state, "Series", "Chapter 1", Provider::WeebCentral).await;
+        update_download_progress(&state, "Series", "Chapter 1", 2, 5).await;
+        let jobs = state.downloads.lock().await.clone();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].series, "Series");
+        assert_eq!(jobs[0].chapter, "Chapter 1");
+        assert_eq!(jobs[0].provider, "weebcentral");
+        assert_eq!(jobs[0].pages_done, 2);
+        assert_eq!(jobs[0].pages_total, 5);
+        finish_download(&state, "Series", "Chapter 1").await;
+        assert!(state.downloads.lock().await.is_empty());
     }
 
     #[test]

@@ -63,6 +63,7 @@ with Docker. Use the JSON responses for agent workflows.
 | `GET /api/covers/:provider/:id` | Fetch a cached cover image |
 | `DELETE /api/bookmarks/:provider/:id` | Remove a followed series by provider and series ID |
 | `POST /api/check`, `GET /api/check/progress` | Check followed titles / poll the running check |
+| `GET /api/downloads` | List chapter downloads in progress with page progress |
 | `GET /api/activity` | Read recent check and download activity |
 | `GET /api/library` | List downloaded CBZ archives |
 | `GET /api/library/pages`, `GET /api/library/page` | Inspect an archive's pages using the series and chapter filenames |
@@ -100,7 +101,7 @@ See the [Docker guide](docs/DOCKER.md) for deployment and API access.
 | `reader.rs` | Native reader state (`ReaderState` for folders and `.cbz` with current-page memory cache, `Contain`/`Width`/`Original` fit modes), on-demand JPEG XL transcoding, and reading progress persistence (`ProgressStore`). *(Gated by `#[cfg(feature = "gui")]`)* |
 | `theme.rs` | 6 dark presets + custom palette persisted in `theme.json`. *(Gated by `#[cfg(feature = "gui")]`)* |
 | `gui.rs` | Native `eframe`/`egui` desktop app: UI state, request workers, chapter/discovery caches, notifications, library/search/settings/reader views. *(Gated by `#[cfg(feature = "gui")]`)* |
-| `headless.rs` | Headless `axum` HTTP server: `/api/health`, `/api/bookmarks`, `/api/bookmarks/import`, `/api/bookmarks/import-tachibk`, `/api/mihon/extensions`, `/api/search`, `/api/activity`, `/api/check`, `/api/library`, `/api/library/pages`, `/api/library/page`, optional `RUSTYNEKO_AUTH_TOKEN` middleware (Bearer/header/cookie/`?token=`), JPEG XL page transcoding + `tokio` scheduler. |
+| `headless.rs` | Headless `axum` HTTP server: `/api/health`, `/api/bookmarks`, `/api/bookmarks/import`, `/api/bookmarks/import-tachibk`, `/api/mihon/extensions`, `/api/search`, `/api/activity`, `/api/check`, `/api/downloads`, `/api/library`, `/api/library/pages`, `/api/library/page`, optional `RUSTYNEKO_AUTH_TOKEN` middleware (Bearer/header/cookie/`?token=`), JPEG XL page transcoding, desktop-aligned per-connector pacing + `tokio` scheduler. |
 | `headless.html` | Embedded web dashboard for library, search, activity, and administration. |
 
 ---
@@ -131,7 +132,7 @@ See the [Docker guide](docs/DOCKER.md) for deployment and API access.
 ## 6. Mandatory Rules & Invariants
 
 1. **No anti-bot / CAPTCHA bypassing**: If a site returns an interstitial (Cloudflare, "Verify you are human", etc.), the request **must stop cleanly** with a clear error (`validate_site_response` / `validate_response`).
-2. **Respectful request pacing**: Requests remain sequential with delays (≥ 900 ms for WeebCentral/MangaPill, ≥ 1,600 ms for MangaDex, honoring `Retry-After` on HTTP 429).
+2. **Respectful request pacing**: Requests remain sequential with delays matching the desktop defaults (≥ 2,500 ms for WeebCentral, ≥ 1,600 ms for MangaDex, ≥ 1,200 ms for MangaPill/MangaDot, 20 s for Kagane, honoring `Retry-After` on HTTP 429). `RUSTYNEKO_REQUEST_DELAY_MS` can only raise these floors.
 3. **URL and path safety**:
    - Accept `https://` only and strictly validate allowed hosts per connector (`Provider::from_series_url`, `ensure_at_home_host`).
    - Always sanitize series/chapter names via `archive::safe_path_component` before touching disk.
