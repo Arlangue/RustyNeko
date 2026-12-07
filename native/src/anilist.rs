@@ -15,7 +15,11 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::mpsc::Receiver,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::Receiver,
+        Arc,
+    },
     time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -28,6 +32,8 @@ const GRAPHQL_URL: &str = "https://graphql.anilist.co";
 pub const DEFAULT_REDIRECT_URI: &str = "http://localhost:53682/anilist/callback";
 /// AniList's special redirect that displays a copyable code/token.
 pub const PIN_REDIRECT_URI: &str = "https://anilist.co/api/v2/oauth/pin";
+/// Where the user creates an AniList developer application.
+pub const DEVELOPER_URL: &str = "https://anilist.co/settings/developer";
 
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(240);
 
@@ -184,8 +190,21 @@ pub fn is_access_token(value: &str) -> bool {
     parts.len() == 3 && parts.iter().all(|part| !part.is_empty())
 }
 
+/// A running sign-in attempt: the result channel plus a cancellation flag.
+pub struct AuthSession {
+    pub receiver: AuthReceiver,
+    cancel: Arc<AtomicBool>,
+}
+
+impl AuthSession {
+    /// Ask the worker to stop waiting for the browser callback.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Start the browser flow with the local callback listener.
-pub fn spawn_oauth(config: AniListConfig) -> Result<AuthReceiver, String> {
+pub fn spawn_oauth(config: AniListConfig) -> Result<AuthSession, String> {
     let config = config.normalized();
     let auth_url = authorize_url(&config)?;
     if config.client_secret.is_empty() {
@@ -196,15 +215,17 @@ pub fn spawn_oauth(config: AniListConfig) -> Result<AuthReceiver, String> {
         .to_owned());
     }
     let (sender, receiver) = std::sync::mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let thread_cancel = Arc::clone(&cancel);
     std::thread::spawn(move || {
-        let result = block_on_oauth(config, &auth_url);
+        let result = block_on_oauth(config, &auth_url, &thread_cancel);
         let _ = sender.send(result);
     });
-    Ok(receiver)
+    Ok(AuthSession { receiver, cancel })
 }
 
 /// Validate a pasted authorization code or access token (auth-pin flow).
-pub fn spawn_manual(config: AniListConfig, code_or_token: String) -> Result<AuthReceiver, String> {
+pub fn spawn_manual(config: AniListConfig, code_or_token: String) -> Result<AuthSession, String> {
     let config = config.normalized();
     let value = code_or_token.trim().to_owned();
     if value.is_empty() {
@@ -225,11 +246,12 @@ pub fn spawn_manual(config: AniListConfig, code_or_token: String) -> Result<Auth
         }
     }
     let (sender, receiver) = std::sync::mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
     std::thread::spawn(move || {
         let result = block_on_manual(config, value);
         let _ = sender.send(result);
     });
-    Ok(receiver)
+    Ok(AuthSession { receiver, cancel })
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, String> {
@@ -244,12 +266,16 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
         })
 }
 
-fn block_on_oauth(config: AniListConfig, auth_url: &str) -> Result<AuthResult, String> {
+fn block_on_oauth(
+    config: AniListConfig,
+    auth_url: &str,
+    cancel: &AtomicBool,
+) -> Result<AuthResult, String> {
     let runtime = runtime()?;
     runtime.block_on(async {
         let listener = CallbackListener::bind(&config.redirect_uri).await?;
         open_url(auth_url)?;
-        let code = tokio::time::timeout(CALLBACK_TIMEOUT, listener.wait_for_code())
+        let code = tokio::time::timeout(CALLBACK_TIMEOUT, listener.wait_for_code(cancel))
             .await
             .map_err(|_| {
                 text(
@@ -478,8 +504,13 @@ impl CallbackListener {
         })
     }
 
-    async fn wait_for_code(&self) -> Result<String, String> {
+    async fn wait_for_code(&self, cancel: &AtomicBool) -> Result<String, String> {
         loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(
+                    text("Connexion AniList annulée", "AniList sign-in cancelled").to_owned(),
+                );
+            }
             let accept = async {
                 if self.listeners.len() > 1 {
                     tokio::select! {
@@ -490,7 +521,11 @@ impl CallbackListener {
                     self.listeners[0].accept().await
                 }
             };
-            let (mut socket, _) = accept.await.map_err(|error| {
+            let accepted = match tokio::time::timeout(Duration::from_millis(400), accept).await {
+                Ok(result) => result,
+                Err(_) => continue,
+            };
+            let (mut socket, _) = accepted.map_err(|error| {
                 localized_format!(
                     "Erreur du serveur de callback AniList : {error}",
                     "AniList callback server error: {error}"
@@ -620,7 +655,7 @@ fn escape_html(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn open_url(url: &str) -> Result<(), String> {
+pub fn open_url(url: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let mut command = {
         let mut command = std::process::Command::new("cmd");
