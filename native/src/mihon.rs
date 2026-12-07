@@ -49,6 +49,18 @@ pub struct MihonExtension {
     pub native_provider: Option<Provider>,
 }
 
+impl MihonExtension {
+    pub fn matches_query(&self, needle: &str) -> bool {
+        needle.is_empty()
+            || self.name.to_ascii_lowercase().contains(needle)
+            || self.pkg.to_ascii_lowercase().contains(needle)
+            || self
+                .sources
+                .iter()
+                .any(|source| source.name.to_ascii_lowercase().contains(needle))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ImportedMihonBookmark {
     pub title: String,
@@ -139,10 +151,7 @@ fn is_disallowed_ip(ip: IpAddr) -> bool {
 }
 
 /// Fetch and parse a Mihon extension repository (`index.pb` or `index.min.json`).
-pub async fn fetch_extension_repo(
-    _client: &Client,
-    repo_url: Option<&str>,
-) -> Result<Vec<MihonExtension>> {
+pub async fn fetch_extension_repo(repo_url: Option<&str>) -> Result<Vec<MihonExtension>> {
     let raw_url = repo_url
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -201,9 +210,32 @@ pub async fn fetch_extension_repo(
 /// Parse a binary `index.pb` (optionally gzip-compressed) into extension entries.
 pub fn parse_index_pb(raw: &[u8]) -> Result<Vec<MihonExtension>> {
     let decoded = maybe_gunzip(raw, MAX_REPO_BYTES)?;
-    let bytes = decoded.as_slice();
+    let mut index = ProtoReader::new(&decoded, 0);
+    // Keiyoushi index.proto puts the inline ExtensionList in field 101.
+    while let Some((field, wire)) = index.next_field()? {
+        match (field, wire) {
+            (101, WireType::LengthDelimited) => {
+                return parse_extension_list(index.read_bytes()?, IndexFormat::V2);
+            }
+            (102, WireType::LengthDelimited) => {
+                bail!("Mihon repository index points to a separate extension list");
+            }
+            _ => index.skip(wire)?,
+        }
+    }
+    parse_extension_list(&decoded, IndexFormat::Flat)
+}
+
+#[derive(Clone, Copy)]
+enum IndexFormat {
+    V2,
+    Flat,
+}
+
+fn parse_extension_list(bytes: &[u8], format: IndexFormat) -> Result<Vec<MihonExtension>> {
     let mut extensions = Vec::new();
-    let mut reader = ProtoReader::new(bytes, 0);
+    let depth = usize::from(matches!(format, IndexFormat::V2));
+    let mut reader = ProtoReader::new(bytes, depth);
     while let Some((field, wire)) = reader.next_field()? {
         if field == 1 && wire == WireType::LengthDelimited {
             ensure!(
@@ -211,7 +243,7 @@ pub fn parse_index_pb(raw: &[u8]) -> Result<Vec<MihonExtension>> {
                 "Mihon repository extension count exceeds safety limit"
             );
             let chunk = reader.read_bytes()?;
-            extensions.push(parse_extension_proto(chunk, 1)?);
+            extensions.push(parse_extension_proto(chunk, depth + 1, format)?);
         } else {
             reader.skip(wire)?;
         }
@@ -365,9 +397,6 @@ fn detect_native_provider(name: &str, pkg: &str, sources: &[MihonSourceEntry]) -
         if normalized.contains("mangapill") {
             return Some(Provider::MangaPill);
         }
-        if normalized.contains("kagane") {
-            return Some(Provider::Kagane);
-        }
         if normalized.contains("mangadot") {
             return Some(Provider::MangaDot);
         }
@@ -391,7 +420,6 @@ fn resolve_backup_series(source_name: Option<&str>, raw_url: &str) -> Option<(Pr
         Provider::WeebCentral => "https://weebcentral.com/",
         Provider::MangaDex => "https://mangadex.org/",
         Provider::MangaPill => "https://mangapill.com/",
-        Provider::Kagane => "https://kagane.org/",
         Provider::MangaDot => "https://mangadot.net/",
     };
     let base_url = Url::parse(base).ok()?;
@@ -413,7 +441,11 @@ struct RawBackupManga {
     thumbnail_url: String,
 }
 
-fn parse_extension_proto(bytes: &[u8], depth: usize) -> Result<MihonExtension> {
+fn parse_extension_proto(
+    bytes: &[u8],
+    depth: usize,
+    format: IndexFormat,
+) -> Result<MihonExtension> {
     let mut reader = ProtoReader::new(bytes, depth);
     let mut name = String::new();
     let mut pkg = String::new();
@@ -425,25 +457,54 @@ fn parse_extension_proto(bytes: &[u8], depth: usize) -> Result<MihonExtension> {
     let mut sources = Vec::new();
 
     while let Some((field, wire)) = reader.next_field()? {
-        match (field, wire) {
-            (1, WireType::LengthDelimited) => name = reader.read_string()?,
-            (2, WireType::LengthDelimited) => pkg = reader.read_string()?,
-            (3, WireType::LengthDelimited) => apk = reader.read_string()?,
-            (4, WireType::LengthDelimited) => lang = reader.read_string()?,
-            (5, WireType::Varint) => code = reader.read_varint()? as i64,
-            (6, WireType::LengthDelimited) => version = reader.read_string()?,
-            (7, WireType::Varint) => nsfw = reader.read_varint()? != 0,
-            (9, WireType::LengthDelimited) => {
+        match (format, field, wire) {
+            (_, 1, WireType::LengthDelimited) => name = reader.read_string()?,
+            (_, 2, WireType::LengthDelimited) => pkg = reader.read_string()?,
+            (IndexFormat::V2, 3, WireType::LengthDelimited) => {
+                let mut resources = ProtoReader::new(reader.read_bytes()?, depth + 1);
+                while let Some((field, wire)) = resources.next_field()? {
+                    if field == 1 && wire == WireType::LengthDelimited {
+                        let url = resources.read_string()?;
+                        apk = url.rsplit('/').next().unwrap_or("").to_owned();
+                    } else {
+                        resources.skip(wire)?;
+                    }
+                }
+            }
+            (IndexFormat::Flat, 3, WireType::LengthDelimited) => apk = reader.read_string()?,
+            (IndexFormat::Flat, 4, WireType::LengthDelimited) => lang = reader.read_string()?,
+            (_, 5, WireType::Varint) => code = reader.read_varint()? as i64,
+            (_, 6, WireType::LengthDelimited) => version = reader.read_string()?,
+            (IndexFormat::V2, 7, WireType::Varint) => nsfw = reader.read_varint()? >= 2,
+            (IndexFormat::Flat, 7, WireType::Varint) => nsfw = reader.read_varint()? != 0,
+            (IndexFormat::V2, 8, WireType::LengthDelimited)
+            | (IndexFormat::Flat, 9, WireType::LengthDelimited) => {
                 ensure!(
                     sources.len() < MAX_EXTENSION_SOURCES,
                     "Mihon extension source count exceeds safety limit"
                 );
-                sources.push(parse_source_proto(reader.read_bytes()?, depth + 1)?);
+                sources.push(parse_source_proto(reader.read_bytes()?, depth + 1, format)?);
             }
             _ => reader.skip(wire)?,
         }
     }
 
+    if matches!(format, IndexFormat::V2) {
+        lang = pkg
+            .split_once(".extension.")
+            .and_then(|(_, suffix)| suffix.split_once('.'))
+            .map(|(lang, _)| lang)
+            .or_else(|| {
+                let first = sources.first()?.lang.as_str();
+                Some(if sources.iter().all(|source| source.lang == first) {
+                    first
+                } else {
+                    "all"
+                })
+            })
+            .unwrap_or_default()
+            .to_owned();
+    }
     let native_provider = detect_native_provider(&name, &pkg, &sources);
     Ok(MihonExtension {
         name,
@@ -458,7 +519,7 @@ fn parse_extension_proto(bytes: &[u8], depth: usize) -> Result<MihonExtension> {
     })
 }
 
-fn parse_source_proto(bytes: &[u8], depth: usize) -> Result<MihonSourceEntry> {
+fn parse_source_proto(bytes: &[u8], depth: usize, format: IndexFormat) -> Result<MihonSourceEntry> {
     let mut reader = ProtoReader::new(bytes, depth);
     let mut name = String::new();
     let mut lang = String::new();
@@ -466,11 +527,15 @@ fn parse_source_proto(bytes: &[u8], depth: usize) -> Result<MihonSourceEntry> {
     let mut base_url = String::new();
 
     while let Some((field, wire)) = reader.next_field()? {
-        match (field, wire) {
-            (1, WireType::LengthDelimited) => name = reader.read_string()?,
-            (2, WireType::LengthDelimited) => lang = reader.read_string()?,
-            (3, WireType::Varint) => id = reader.read_varint()? as i64,
-            (4, WireType::LengthDelimited) => base_url = reader.read_string()?,
+        match (format, field, wire) {
+            (IndexFormat::V2, 1, WireType::Varint) | (IndexFormat::Flat, 3, WireType::Varint) => {
+                id = reader.read_varint()? as i64;
+            }
+            (IndexFormat::V2, 2, WireType::LengthDelimited)
+            | (IndexFormat::Flat, 1, WireType::LengthDelimited) => name = reader.read_string()?,
+            (IndexFormat::V2, 3, WireType::LengthDelimited)
+            | (IndexFormat::Flat, 2, WireType::LengthDelimited) => lang = reader.read_string()?,
+            (_, 4, WireType::LengthDelimited) => base_url = reader.read_string()?,
             _ => reader.skip(wire)?,
         }
     }
@@ -670,7 +735,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_keiyoushi_index_pb_and_detects_native_providers() {
+    fn parses_legacy_flat_index_and_detects_native_providers() {
         let mut src = Vec::new();
         encode_bytes_field(1, b"MangaDex", &mut src);
         encode_bytes_field(2, b"en", &mut src);
@@ -695,6 +760,64 @@ mod tests {
         assert_eq!(parsed[0].name, "MangaDex");
         assert_eq!(parsed[0].native_provider, Some(Provider::MangaDex));
         assert_eq!(parsed[0].sources[0].base_url, "https://mangadex.org");
+    }
+
+    #[test]
+    fn parses_gzipped_keiyoushi_v2_index() {
+        let mut source = Vec::new();
+        encode_varint_field(1, 2499283573021220255, &mut source);
+        encode_bytes_field(2, b"MangaDex (French)", &mut source);
+        encode_bytes_field(3, b"fr", &mut source);
+        encode_bytes_field(4, b"https://mangadex.org", &mut source);
+
+        let mut resources = Vec::new();
+        encode_bytes_field(
+            1,
+            b"https://example.org/release/mangadex.apk",
+            &mut resources,
+        );
+        encode_bytes_field(
+            501,
+            b"https://example.org/release/mangadex.jar",
+            &mut resources,
+        );
+
+        let mut extension = Vec::new();
+        encode_bytes_field(1, b"MangaDex", &mut extension);
+        encode_bytes_field(
+            2,
+            b"eu.kanade.tachiyomi.extension.all.mangadex",
+            &mut extension,
+        );
+        encode_bytes_field(3, &resources, &mut extension);
+        encode_bytes_field(4, b"1.6", &mut extension);
+        encode_varint_field(5, 200, &mut extension);
+        encode_bytes_field(6, b"1.6.200", &mut extension);
+        encode_varint_field(7, 1, &mut extension);
+        encode_bytes_field(8, &source, &mut extension);
+
+        let mut list = Vec::new();
+        encode_bytes_field(1, &extension, &mut list);
+        let mut index = Vec::new();
+        encode_bytes_field(1, b"Keiyoushi", &mut index);
+        encode_bytes_field(101, &list, &mut index);
+        let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+        gzip.write_all(&index).unwrap();
+        let extensions = parse_index_pb(&gzip.finish().unwrap()).unwrap();
+
+        assert_eq!(extensions.len(), 1);
+        let entry = &extensions[0];
+        assert_eq!(entry.name, "MangaDex");
+        assert_eq!(entry.apk, "mangadex.apk");
+        assert_eq!(entry.lang, "all");
+        assert_eq!(entry.code, 200);
+        assert_eq!(entry.version, "1.6.200");
+        assert!(!entry.nsfw);
+        assert_eq!(entry.native_provider, Some(Provider::MangaDex));
+        assert_eq!(entry.sources[0].id, 2499283573021220255);
+        assert_eq!(entry.sources[0].lang, "fr");
+        assert_eq!(entry.sources[0].base_url, "https://mangadex.org");
+        assert!(entry.matches_query("french"));
     }
 
     #[test]

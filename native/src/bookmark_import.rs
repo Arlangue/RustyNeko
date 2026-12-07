@@ -51,7 +51,6 @@ pub fn export_hakuneko_bookmarks(bookmarks: &[ImportedBookmark]) -> Result<Vec<u
                 Provider::WeebCentral => "weebcentral",
                 Provider::MangaDex => "mangadex",
                 Provider::MangaPill => "mangapill",
-                Provider::Kagane => "kagane",
                 Provider::MangaDot => "mangadot",
             };
             let manga_key = Url::parse(&entry.url)
@@ -149,7 +148,6 @@ fn provider_from_legacy_id(connector: &str) -> Option<Provider> {
         "weebcentral" => Some(Provider::WeebCentral),
         "mangadex" => Some(Provider::MangaDex),
         "mangapill" => Some(Provider::MangaPill),
-        "kagane" | "kaganemoe" => Some(Provider::Kagane),
         "mangadot" | "mangadotnet" => Some(Provider::MangaDot),
         _ => None,
     }
@@ -174,16 +172,6 @@ fn legacy_series_url(provider: Provider, key: &str) -> Option<Url> {
             let base = Url::parse("https://mangapill.com/").ok()?;
             let url = Url::parse(key).or_else(|_| base.join(key)).ok()?;
             (url.scheme() == "https" && provider.series_id_from_url(&url).is_some()).then_some(url)
-        }
-        Provider::Kagane => {
-            let base = Url::parse("https://kagane.moe/").ok()?;
-            let relative = if is_uuid(key) {
-                format!("series/{key}")
-            } else {
-                key.to_owned()
-            };
-            let url = Url::parse(key).or_else(|_| base.join(&relative)).ok()?;
-            (provider.series_id_from_url(&url).is_some()).then_some(url)
         }
         Provider::MangaDot => {
             let base = Url::parse("https://mangadot.net/").ok()?;
@@ -213,20 +201,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn imports_kagane_and_mangadot_bookmarks_from_legacy_keys() {
+    fn imports_mangadot_bookmarks_from_legacy_keys() {
         let input = br#"[
-            {"title":{"connector":"Kagane","manga":"Series A"},"key":{"connector":"Kagane","manga":"123e4567-e89b-12d3-a456-426614174000"}},
             {"title":{"connector":"MangaDot","manga":"Series B"},"key":{"connector":"MangaDot","manga":"115"}}
         ]"#;
         let report = parse_hakuneko_bookmarks(input).unwrap();
-        assert_eq!(report.bookmarks.len(), 2);
-        assert_eq!(report.bookmarks[0].provider, Provider::Kagane);
-        assert_eq!(
-            report.bookmarks[0].url,
-            "https://kagane.moe/series/123e4567-e89b-12d3-a456-426614174000"
-        );
-        assert_eq!(report.bookmarks[1].provider, Provider::MangaDot);
-        assert_eq!(report.bookmarks[1].url, "https://mangadot.net/manga/115");
+        assert_eq!(report.bookmarks.len(), 1);
+        assert_eq!(report.bookmarks[0].provider, Provider::MangaDot);
+        assert_eq!(report.bookmarks[0].url, "https://mangadot.net/manga/115");
     }
 
     #[test]

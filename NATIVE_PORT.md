@@ -15,7 +15,7 @@ feature. The same crate builds the CLI and the headless HTTP service with
 | Headless HTTP service | Web dashboard, JSON API, update scheduling, and optional automatic downloads |
 
 The desktop, CLI, and server share five manga connectors: WeebCentral,
-MangaDex, MangaPill, Kagane, and MangaDot. The port retains compatibility with
+MangaDex, MangaPill, and MangaDot. The port retains compatibility with
 supported HakuNeko bookmarks, Mihon backups, and existing chapter archives.
 
 - [Desktop and CLI commands](README.md)

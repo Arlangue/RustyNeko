@@ -18,9 +18,6 @@ pub enum Provider {
     #[serde(rename = "mangapill", alias = "manga_pill")]
     #[value(name = "mangapill")]
     MangaPill,
-    #[serde(rename = "kagane")]
-    #[value(name = "kagane")]
-    Kagane,
     #[serde(rename = "mangadot", alias = "manga_dot")]
     #[value(name = "mangadot")]
     MangaDot,
@@ -32,7 +29,6 @@ impl Provider {
             Self::WeebCentral => "weebcentral",
             Self::MangaDex => "mangadex",
             Self::MangaPill => "mangapill",
-            Self::Kagane => "kagane",
             Self::MangaDot => "mangadot",
         }
     }
@@ -42,7 +38,6 @@ impl Provider {
             Self::WeebCentral => "WeebCentral",
             Self::MangaDex => "MangaDex",
             Self::MangaPill => "MangaPill",
-            Self::Kagane => "Kagane",
             Self::MangaDot => "MangaDot",
         }
     }
@@ -53,7 +48,6 @@ impl Provider {
             Self::WeebCentral => "https://www.google.com/s2/favicons?domain=weebcentral.com&sz=32",
             Self::MangaDex => "https://www.google.com/s2/favicons?domain=mangadex.org&sz=32",
             Self::MangaPill => "https://www.google.com/s2/favicons?domain=mangapill.com&sz=32",
-            Self::Kagane => "https://www.google.com/s2/favicons?domain=kagane.org&sz=32",
             Self::MangaDot => "https://www.google.com/s2/favicons?domain=mangadot.to&sz=32",
         }
     }
@@ -69,9 +63,6 @@ impl Provider {
             }
             "mangadex.org" if series_path_id(&url, "title").is_some() => Some(Self::MangaDex),
             "mangapill.com" if manga_pill_series_id(&url).is_some() => Some(Self::MangaPill),
-            host if kagane_host(host) && crate::kagane::series_id_from_url(&url).is_some() => {
-                Some(Self::Kagane)
-            }
             host if mangadot_host(host) && manga_dot_series_id(&url).is_some() => {
                 Some(Self::MangaDot)
             }
@@ -88,9 +79,6 @@ impl Provider {
                 series_path_id(url, "title")
             }
             Self::MangaPill if url.host_str() == Some("mangapill.com") => manga_pill_series_id(url),
-            Self::Kagane if url.scheme() == "https" && url.host_str().is_some_and(kagane_host) => {
-                crate::kagane::series_id_from_url(url)
-            }
             Self::MangaDot
                 if url.scheme() == "https" && url.host_str().is_some_and(mangadot_host) =>
             {
@@ -129,9 +117,6 @@ impl Provider {
                     && id.bytes().all(|byte| byte.is_ascii_digit() || byte == b'-'))
                 .then(|| id.to_owned())
             }
-            Self::Kagane if url.scheme() == "https" && url.host_str().is_some_and(kagane_host) => {
-                crate::kagane::chapter_id_from_url(url)
-            }
             Self::MangaDot
                 if url.scheme() == "https" && url.host_str().is_some_and(mangadot_host) =>
             {
@@ -140,13 +125,6 @@ impl Provider {
             _ => None,
         }
     }
-}
-
-fn kagane_host(host: &str) -> bool {
-    matches!(
-        host,
-        "kagane.moe" | "kagane.org" | "kagane.net" | "kagane.cx"
-    )
 }
 
 fn mangadot_host(host: &str) -> bool {
@@ -175,6 +153,21 @@ impl fmt::Display for Provider {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.id())
     }
+}
+
+/// Skip unsupported sources in saved lists while still validating supported entries.
+pub fn decode_saved_series<T: serde::de::DeserializeOwned>(
+    mut entries: Vec<serde_json::Value>,
+    provider_path: &str,
+) -> serde_json::Result<(Vec<T>, usize)> {
+    let total = entries.len();
+    entries.retain(|entry| match entry.pointer(provider_path) {
+        Some(value @ serde_json::Value::String(_)) => Provider::deserialize(value).is_ok(),
+        _ => true,
+    });
+    let unsupported = total - entries.len();
+    let series = serde_json::from_value(serde_json::Value::Array(entries))?;
+    Ok((series, unsupported))
 }
 
 fn series_path_id(url: &Url, resource: &str) -> Option<String> {
@@ -214,28 +207,8 @@ fn is_uuid(value: &str) -> bool {
 mod tests {
     use super::*;
 
-    const SERIES_UUID: &str = "123e4567-e89b-12d3-a456-426614174000";
-    const CHAPTER_UUID: &str = "123e4567-e89b-12d3-a456-426614174001";
-
     #[test]
-    fn identifies_kagane_and_mangadot_series_and_chapters() {
-        assert_eq!(
-            Provider::from_series_url(&format!("https://kagane.moe/series/{SERIES_UUID}")),
-            Some(Provider::Kagane)
-        );
-        assert_eq!(
-            Provider::from_series_url(&format!("https://kagane.cx/series/read-{SERIES_UUID}")),
-            Some(Provider::Kagane)
-        );
-        assert_eq!(
-            Provider::Kagane.chapter_id_from_url(
-                &Url::parse(&format!(
-                    "https://kagane.moe/series/{SERIES_UUID}/reader/{CHAPTER_UUID}"
-                ))
-                .unwrap()
-            ),
-            Some(CHAPTER_UUID.to_owned())
-        );
+    fn identifies_mangadot_series_and_chapters() {
         assert_eq!(
             Provider::from_series_url("https://mangadot.net/manga/123/berserk"),
             Some(Provider::MangaDot)
@@ -255,7 +228,7 @@ mod tests {
     #[test]
     fn rejects_lookalike_domains_and_invalid_provider_paths() {
         assert_eq!(
-            Provider::from_series_url(&format!("https://notkagane.moe/series/{SERIES_UUID}")),
+            Provider::from_series_url("https://notmangadot.net/manga/123"),
             None
         );
         assert_eq!(

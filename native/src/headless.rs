@@ -3,14 +3,14 @@
 //! Wire into the binary with `mod headless;` and call
 //! `headless::serve("127.0.0.1:8765".parse()?).await` from a Tokio runtime.
 
-use crate::provider::Provider;
-use crate::{connector, kagane, mangadex, mangadot};
-use anyhow::{Context, Result};
+use crate::provider::{decode_saved_series, Provider};
+use crate::{connector, mangadex, mangadot};
+use anyhow::{bail, Context, Result};
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
-    http::{header, StatusCode},
-    middleware,
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
+    middleware::{self, Next},
     response::{Html, IntoResponse},
     routing::{delete, get, post, put},
     Json, Router,
@@ -24,11 +24,20 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tokio::{net::TcpListener, sync::Mutex};
+use tokio::{
+    net::TcpListener,
+    sync::{watch, Mutex},
+};
 
 const HTML: &str = include_str!("headless.html");
+const MAX_POLL_INTERVAL_SECONDS: u64 = 365 * 24 * 60 * 60;
+
+#[derive(Deserialize, Serialize)]
+struct SchedulerSettings {
+    poll_interval_seconds: u64,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Bookmark {
@@ -56,6 +65,7 @@ struct AppState {
     cover_client: Client,
     bookmarks: Arc<Mutex<Vec<Bookmark>>>,
     storage_path: PathBuf,
+    poll_interval: Arc<Mutex<watch::Sender<u64>>>,
     destination_roots: Arc<Vec<PathBuf>>,
     extra_destinations: Arc<Mutex<Vec<PathBuf>>>,
     config: HeadlessConfig,
@@ -85,38 +95,100 @@ struct ActiveDownload {
 #[derive(Clone, Default)]
 struct ApiAuth {
     token: Option<Arc<str>>,
+    cookie_secure: bool,
+    throttle: Arc<std::sync::Mutex<AuthThrottle>>,
 }
 
 const AUTH_COOKIE: &str = "rustyneko_token";
 const AUTH_HEADER: &str = "x-auth-token";
+const MIN_AUTH_TOKEN_LEN: usize = 16;
+const AUTH_FAILURE_LIMIT: u32 = 10;
+const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+const AUTH_BLOCK_DURATION: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct AuthThrottle {
+    failures: u32,
+    window_started: Option<Instant>,
+    blocked_until: Option<Instant>,
+}
 
 impl ApiAuth {
-    fn new(token: Option<String>) -> Self {
+    fn new(token: Option<String>, cookie_secure: bool) -> Self {
         let token = token
             .map(|token| token.trim().to_owned())
             .filter(|token| !token.is_empty())
             .map(Arc::from);
-        Self { token }
+        Self {
+            token,
+            cookie_secure,
+            throttle: Arc::new(std::sync::Mutex::new(AuthThrottle::default())),
+        }
     }
 
     fn required(&self) -> bool {
         self.token.is_some()
     }
 
-    /// Compare in constant time so a wrong token cannot be guessed byte by byte.
+    /// Compare digests in constant time so a wrong token cannot be guessed byte by byte.
     fn matches(&self, candidate: &str) -> bool {
+        use subtle::ConstantTimeEq;
+
         let Some(expected) = self.token.as_deref() else {
             return false;
         };
-        let (expected, candidate) = (expected.as_bytes(), candidate.as_bytes());
-        if expected.len() != candidate.len() {
-            return false;
+        expected.as_bytes().ct_eq(candidate.as_bytes()).into()
+    }
+
+    /// Seconds left before another unauthenticated attempt is allowed.
+    fn retry_after(&self) -> Option<u64> {
+        let mut throttle = self.lock_throttle();
+        let until = throttle.blocked_until?;
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            throttle.blocked_until = None;
+            None
+        } else {
+            Some(remaining.as_secs().max(1))
         }
-        let mut difference = 0u8;
-        for (left, right) in expected.iter().zip(candidate.iter()) {
-            difference |= left ^ right;
+    }
+
+    fn note_failure(&self) {
+        let mut throttle = self.lock_throttle();
+        let now = Instant::now();
+        if throttle
+            .window_started
+            .is_none_or(|started| now.duration_since(started) > AUTH_FAILURE_WINDOW)
+        {
+            throttle.failures = 0;
+            throttle.window_started = Some(now);
         }
-        difference == 0
+        throttle.failures = throttle.failures.saturating_add(1);
+        if throttle.failures >= AUTH_FAILURE_LIMIT {
+            throttle.failures = 0;
+            throttle.window_started = Some(now);
+            throttle.blocked_until = Some(now + AUTH_BLOCK_DURATION);
+        }
+    }
+
+    fn note_success(&self) {
+        let mut throttle = self.lock_throttle();
+        throttle.failures = 0;
+        throttle.window_started = None;
+        throttle.blocked_until = None;
+    }
+
+    fn lock_throttle(&self) -> std::sync::MutexGuard<'_, AuthThrottle> {
+        self.throttle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn cookie_header(&self, token: &str, max_age: u32) -> String {
+        format!(
+            "{AUTH_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{}",
+            if self.cookie_secure { "; Secure" } else { "" }
+        )
     }
 }
 
@@ -128,6 +200,7 @@ struct CheckProgress {
     series_checked: usize,
     series_total: usize,
     chapters_checked: usize,
+    last_report: Option<CheckReport>,
 }
 
 async fn bump_check_progress(state: &AppState, series_checked: usize, chapters: usize) {
@@ -186,7 +259,6 @@ pub struct ConnectorDelays {
     pub weebcentral_ms: u64,
     pub mangadex_ms: u64,
     pub mangapill_ms: u64,
-    pub kagane_ms: u64,
     pub mangadot_ms: u64,
 }
 
@@ -197,7 +269,6 @@ impl Default for ConnectorDelays {
             weebcentral_ms: 2_500,
             mangadex_ms: 1_600,
             mangapill_ms: 1_200,
-            kagane_ms: 20_000,
             mangadot_ms: 1_200,
         }
     }
@@ -218,8 +289,6 @@ impl ConnectorDelays {
                 .unwrap_or_else(|| base(defaults.mangadex_ms)),
             mangapill_ms: env_u64_opt("RUSTYNEKO_MANGAPILL_DELAY_MS")
                 .unwrap_or_else(|| base(defaults.mangapill_ms)),
-            kagane_ms: env_u64_opt("RUSTYNEKO_KAGANE_DELAY_MS")
-                .unwrap_or_else(|| base(defaults.kagane_ms)),
             mangadot_ms: env_u64_opt("RUSTYNEKO_MANGADOT_DELAY_MS")
                 .unwrap_or_else(|| base(defaults.mangadot_ms)),
         }
@@ -230,7 +299,6 @@ impl ConnectorDelays {
             Provider::WeebCentral => self.weebcentral_ms,
             Provider::MangaDex => self.mangadex_ms.max(1_600),
             Provider::MangaPill => self.mangapill_ms.max(900),
-            Provider::Kagane => self.kagane_ms.max(20_000),
             Provider::MangaDot => self.mangadot_ms.max(900),
         }
     }
@@ -250,11 +318,15 @@ pub struct HeadlessConfig {
     pub log_enabled: bool,
     /// Optional shared secret required by the dashboard and JSON API.
     pub auth_token: Option<String>,
+    /// Extra `Host` header values accepted in addition to loopback names.
+    pub allowed_hosts: Vec<String>,
+    /// Mark the authentication cookie as `Secure` (use behind TLS).
+    pub cookie_secure: bool,
 }
 
 impl HeadlessConfig {
     /// Read container-friendly settings from `RUSTYNEKO_*` environment values.
-    pub fn from_env() -> Self {
+    pub fn from_env() -> Result<Self> {
         let seconds = env_u64("RUSTYNEKO_POLL_SECONDS", 6 * 60 * 60);
         let delay_ms = env_u64("RUSTYNEKO_REQUEST_DELAY_MS", 1200).max(900);
         let mangadex_language = match std::env::var("RUSTYNEKO_MANGADEX_LANG") {
@@ -268,7 +340,12 @@ impl HeadlessConfig {
             }
             Err(_) => Some("en".to_owned()),
         };
-        Self {
+        let allowed_hosts = std::env::var("RUSTYNEKO_ALLOWED_HOSTS")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(normalize_allowed_host)
+            .collect();
+        Ok(Self {
             poll_interval: Duration::from_secs(seconds),
             auto_download: env_bool("RUSTYNEKO_AUTO_DOWNLOAD", false),
             download_dir: std::env::var_os("RUSTYNEKO_DOWNLOAD_DIR")
@@ -279,9 +356,116 @@ impl HeadlessConfig {
             connector_delays: ConnectorDelays::from_env(),
             mangadex_language,
             log_enabled: env_bool("RUSTYNEKO_LOG_ENABLED", false),
-            auth_token: std::env::var("RUSTYNEKO_AUTH_TOKEN").ok(),
+            auth_token: read_auth_token()?,
+            allowed_hosts,
+            cookie_secure: env_bool("RUSTYNEKO_COOKIE_SECURE", false),
+        })
+    }
+}
+
+/// Read the shared secret from `RUSTYNEKO_AUTH_TOKEN_FILE` (Docker secrets) or
+/// `RUSTYNEKO_AUTH_TOKEN`. A file wins when both are present.
+fn read_auth_token() -> Result<Option<String>> {
+    if let Some(path) = std::env::var_os("RUSTYNEKO_AUTH_TOKEN_FILE") {
+        if !path.is_empty() {
+            let path = PathBuf::from(path);
+            let contents = fs::read_to_string(&path)
+                .with_context(|| format!("read RUSTYNEKO_AUTH_TOKEN_FILE {}", path.display()))?;
+            return Ok(Some(contents.trim_end_matches(['\r', '\n']).to_owned()));
         }
     }
+    match std::env::var("RUSTYNEKO_AUTH_TOKEN") {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!("RUSTYNEKO_AUTH_TOKEN must be valid UTF-8")
+        }
+    }
+}
+
+fn normalize_allowed_host(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let raw = raw.split("://").last().unwrap_or(raw);
+    let raw = raw.split('/').next().unwrap_or(raw);
+    let host = if let Some(rest) = raw.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        match raw.rsplit_once(':') {
+            Some((host, port)) if port.chars().all(|ch| ch.is_ascii_digit()) => host,
+            _ => raw,
+        }
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+/// Reject a configured token that would silently disable authentication or
+/// break the cookie/query formats. Short tokens are tolerated on loopback only.
+fn validate_auth_config(token: Option<&str>, address: SocketAddr) -> Result<()> {
+    let Some(raw) = token else {
+        return Ok(());
+    };
+    if raw.is_empty() {
+        eprintln!(
+            "warning: RUSTYNEKO_AUTH_TOKEN is empty; authentication is disabled. \
+             Set a random token or keep the bind address on loopback."
+        );
+        return Ok(());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("RUSTYNEKO_AUTH_TOKEN contains only whitespace");
+    }
+    if !trimmed.chars().all(|ch| {
+        ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~' | '+' | '/' | '=')
+    }) {
+        bail!(
+            "RUSTYNEKO_AUTH_TOKEN must use URL- and cookie-safe characters \
+             (letters, digits, '-', '_', '.', '~', '+', '/', '=')"
+        );
+    }
+    if trimmed.len() < MIN_AUTH_TOKEN_LEN {
+        if address.ip().is_loopback() {
+            eprintln!(
+                "warning: RUSTYNEKO_AUTH_TOKEN is shorter than {MIN_AUTH_TOKEN_LEN} characters; \
+                 use a long random value before exposing the service."
+            );
+        } else {
+            bail!(
+                "RUSTYNEKO_AUTH_TOKEN must contain at least {MIN_AUTH_TOKEN_LEN} characters when \
+                 binding {address}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn host_is_allowed(raw: &str, allowed: &[String]) -> bool {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let without_port = if let Some(rest) = raw.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        match raw.rsplit_once(':') {
+            Some((host, port)) if port.chars().all(|ch| ch.is_ascii_digit()) => host,
+            _ => raw,
+        }
+    };
+    let host = without_port.trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost" {
+        return true;
+    }
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return ip.is_loopback();
+    }
+    allowed
+        .iter()
+        .any(|entry| entry.eq_ignore_ascii_case(&host))
 }
 
 /// Container path on Linux, and a writable per-user folder elsewhere so a
@@ -296,7 +480,7 @@ fn default_download_dir() -> PathBuf {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 struct CheckReport {
     updated: usize,
     unchanged: usize,
@@ -374,7 +558,6 @@ mod provider_id_serde {
             "weebcentral" | "weeb_central" => Ok(Provider::WeebCentral),
             "mangadex" | "manga_dex" => Ok(Provider::MangaDex),
             "mangapill" | "manga_pill" => Ok(Provider::MangaPill),
-            "kagane" => Ok(Provider::Kagane),
             "mangadot" | "manga_dot" => Ok(Provider::MangaDot),
             value => Err(serde::de::Error::custom(format!(
                 "unsupported provider `{value}`"
@@ -397,8 +580,17 @@ struct RemoteChapter {
 /// to make the dashboard reachable through a container port mapping.
 pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConfig) -> Result<()> {
     let address = address.unwrap_or(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8765));
+    validate_auth_config(config.auth_token.as_deref(), address)?;
     let storage_path = bookmarks_path();
     let bookmarks = read_bookmarks(&storage_path)?;
+    let saved_schedule: Option<SchedulerSettings> =
+        read_json(&storage_path.with_file_name("scheduler.json"))?;
+    let initial_interval = saved_schedule
+        .map_or(config.poll_interval.as_secs(), |settings| {
+            settings.poll_interval_seconds
+        })
+        .min(MAX_POLL_INTERVAL_SECONDS);
+    let (poll_interval, schedule) = watch::channel(initial_interval);
     let extra_destinations = read_list(&storage_path.with_file_name("destinations.json"))?;
     let destination_roots = std::env::var_os("RUSTYNEKO_DESTINATION_ROOTS")
         .map(|value| {
@@ -425,6 +617,7 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
         cover_client,
         bookmarks: Arc::new(Mutex::new(bookmarks)),
         storage_path,
+        poll_interval: Arc::new(Mutex::new(poll_interval)),
         destination_roots: Arc::new(destination_roots),
         extra_destinations: Arc::new(Mutex::new(extra_destinations)),
         config,
@@ -433,7 +626,13 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
         check_progress: Arc::new(Mutex::new(CheckProgress::default())),
         downloads: Arc::new(Mutex::new(Vec::new())),
     };
-    let auth = ApiAuth::new(state.config.auth_token.clone());
+    let auth = ApiAuth::new(state.config.auth_token.clone(), state.config.cookie_secure);
+    if !state.config.allowed_hosts.is_empty() {
+        crate::logger::info(format!(
+            "RustyNeko accepts extra Host values: {}",
+            state.config.allowed_hosts.join(", ")
+        ));
+    }
     if auth.required() && !address.ip().is_loopback() {
         crate::logger::info(format!(
             "RustyNeko API on {address} requires the configured token"
@@ -453,34 +652,51 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
         .with_context(|| format!("bind local web dashboard at {address}"))?;
     println!("RustyNeko web dashboard: http://{address}/");
     crate::logger::info(format!("RustyNeko web dashboard: http://{address}/"));
-    if !state.config.poll_interval.is_zero() {
-        let scheduler_state = state.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(scheduler_state.config.poll_interval).await;
-                let report = perform_check(&scheduler_state, None).await;
-                let summary = format!(
-                    "Scheduled manga check: {} updated, {} unchanged, {} downloaded, {} errors",
-                    report.updated,
-                    report.unchanged,
-                    report.downloaded,
-                    report.errors.len()
-                );
-                println!("{summary}");
-                crate::logger::info(&summary);
-            }
-        });
-    }
+    tokio::spawn(run_scheduler(state.clone(), schedule));
     axum::serve(listener, app)
         .await
         .context("serve local dashboard")?;
     Ok(())
 }
 
+async fn run_scheduler(state: AppState, mut schedule: watch::Receiver<u64>) {
+    loop {
+        let seconds = *schedule.borrow_and_update();
+        if seconds == 0 {
+            if schedule.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
+        tokio::select! {
+            biased;
+            changed = schedule.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                continue;
+            }
+            _ = tokio::time::sleep(Duration::from_secs(seconds)) => {}
+        }
+        let report = perform_check(&state, None).await;
+        let summary = format!(
+            "Scheduled manga check: {} updated, {} unchanged, {} downloaded, {} errors",
+            report.updated,
+            report.unchanged,
+            report.downloaded,
+            report.errors.len()
+        );
+        println!("{summary}");
+        crate::logger::info(&summary);
+    }
+}
+
 fn build_router(state: AppState, auth: ApiAuth) -> Router {
-    Router::new()
+    let allowed_hosts = Arc::new(state.config.allowed_hosts.clone());
+    let protected = Router::new()
         .route("/", get(index))
         .route("/api/health", get(health))
+        .route("/api/settings/scheduler", put(update_scheduler))
         .route("/api/bookmarks", get(get_bookmarks))
         .route("/api/covers/:provider/:id", get(get_cover))
         .route("/api/bookmarks", post(add_bookmark))
@@ -493,6 +709,10 @@ fn build_router(state: AppState, auth: ApiAuth) -> Router {
             put(update_bookmark_destination),
         )
         .route("/api/bookmarks/import", post(import_hakuneko_bookmarks))
+        .route(
+            "/api/bookmarks/import-rustyneko",
+            post(import_rustyneko_bookmarks),
+        )
         .route(
             "/api/bookmarks/import-tachibk",
             post(import_mihon_tachibk_bookmarks).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
@@ -511,30 +731,103 @@ fn build_router(state: AppState, auth: ApiAuth) -> Router {
         .route("/api/library", get(list_library))
         .route("/api/library/pages", get(library_cbz_pages))
         .route("/api/library/page", get(library_cbz_page))
+        .route("/api/auth/logout", post(logout))
         .layer(DefaultBodyLimit::max(10 * 1024 * 1024))
-        .layer(middleware::from_fn_with_state(auth, require_auth))
+        .layer(middleware::from_fn_with_state(auth, require_auth));
+
+    Router::new()
+        .route("/healthz", get(liveness))
+        .merge(protected)
+        .layer(middleware::from_fn_with_state(
+            allowed_hosts,
+            require_allowed_host,
+        ))
+        .layer(middleware::from_fn(security_headers))
         .with_state(state)
+}
+
+async fn liveness() -> &'static str {
+    "ok"
+}
+
+async fn logout(State(state): State<AppState>) -> impl IntoResponse {
+    let secure = if state.config.cookie_secure {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!("{AUTH_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure}");
+    (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)])
+}
+
+/// Add hardening headers to every response, including authentication failures.
+async fn security_headers(request: axum::extract::Request, next: Next) -> axum::response::Response {
+    const HEADERS: [(&str, &str); 5] = [
+        (
+            "content-security-policy",
+            "default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; \
+             script-src 'self' 'unsafe-inline'; connect-src 'self'; font-src 'self'; \
+             object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        ),
+        ("x-frame-options", "DENY"),
+        ("referrer-policy", "no-referrer"),
+        ("x-content-type-options", "nosniff"),
+        (
+            "permissions-policy",
+            "geolocation=(), camera=(), microphone=()",
+        ),
+    ];
+
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    for (name, value) in HEADERS {
+        headers
+            .entry(HeaderName::from_static(name))
+            .or_insert(HeaderValue::from_static(value));
+    }
+    headers
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
+    response
+}
+
+/// Reject foreign `Host` values so a malicious page cannot reach the local API
+/// through DNS rebinding. Missing `Host` is tolerated for HTTP/1.0-style clients.
+async fn require_allowed_host(
+    State(allowed): State<Arc<Vec<String>>>,
+    request: axum::extract::Request,
+    next: Next,
+) -> axum::response::Response {
+    if let Some(value) = request.headers().get(header::HOST) {
+        let Ok(host) = value.to_str() else {
+            return (StatusCode::MISDIRECTED_REQUEST, "invalid Host header").into_response();
+        };
+        if !host_is_allowed(host, &allowed) {
+            return (StatusCode::MISDIRECTED_REQUEST, "unexpected Host header").into_response();
+        }
+    }
+    next.run(request).await
 }
 
 /// Reject unauthenticated requests when a token is configured.
 async fn require_auth(
     State(auth): State<ApiAuth>,
     request: axum::extract::Request,
-    next: middleware::Next,
+    next: Next,
 ) -> axum::response::Response {
     if !auth.required() {
         return next.run(request).await;
     }
     if bearer_matches(&auth, &request) || cookie_matches(&auth, &request) {
+        auth.note_success();
         return next.run(request).await;
     }
     // A browser cannot send a header on navigation, so a `?token=` link trades
     // the secret for a cookie and redirects to the same URL without it.
     if let Some((candidate, location)) = query_token(&request) {
         if auth.matches(&candidate) {
-            let cookie = format!(
-                "{AUTH_COOKIE}={candidate}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000"
-            );
+            auth.note_success();
+            let cookie = auth.cookie_header(&candidate, 31_536_000);
             return (
                 StatusCode::SEE_OTHER,
                 [(header::LOCATION, location), (header::SET_COOKIE, cookie)],
@@ -542,6 +835,15 @@ async fn require_auth(
                 .into_response();
         }
     }
+    if let Some(seconds) = auth.retry_after() {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, seconds.to_string())],
+            "too many authentication failures",
+        )
+            .into_response();
+    }
+    auth.note_failure();
     (
         StatusCode::UNAUTHORIZED,
         [(header::WWW_AUTHENTICATE, "Bearer")],
@@ -613,12 +915,13 @@ async fn index() -> Html<&'static str> {
 
 async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     let (cached_covers, cover_bytes) = cover_cache_stats(&state.storage_path);
+    let poll_interval = *state.poll_interval.lock().await.borrow();
     Json(serde_json::json!({
         "ok": true,
         "product": "RustyNeko",
-        "connector": "weebcentral, mangadex, mangapill, kagane, mangadot",
+        "connector": "weebcentral, mangadex, mangapill, mangadot",
         "scope": "manga",
-        "poll_interval_seconds": state.config.poll_interval.as_secs(),
+        "poll_interval_seconds": poll_interval,
         "auto_download": state.config.auto_download,
         "export_cbz": state.config.export_cbz,
         "download_directory": state.config.download_dir,
@@ -630,7 +933,6 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
             "weebcentral": state.config.connector_delays.for_provider(Provider::WeebCentral),
             "mangadex": state.config.connector_delays.for_provider(Provider::MangaDex),
             "mangapill": state.config.connector_delays.for_provider(Provider::MangaPill),
-            "kagane": state.config.connector_delays.for_provider(Provider::Kagane),
             "mangadot": state.config.connector_delays.for_provider(Provider::MangaDot),
         },
         "auth_required": state
@@ -639,6 +941,34 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
             .as_deref()
             .is_some_and(|token| !token.trim().is_empty()),
     }))
+}
+
+async fn update_scheduler(
+    State(state): State<AppState>,
+    Json(settings): Json<SchedulerSettings>,
+) -> axum::response::Response {
+    let seconds = settings.poll_interval_seconds;
+    if seconds != 0 && !(60..=MAX_POLL_INTERVAL_SECONDS).contains(&seconds) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Indiquez zéro ou un intervalle entre une minute et un an.",
+        );
+    }
+    let schedule = state.poll_interval.lock().await;
+    if let Err(error) = write_json(
+        &state.storage_path.with_file_name("scheduler.json"),
+        &settings,
+    ) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+    }
+    schedule.send_if_modified(|current| {
+        if *current == seconds {
+            return false;
+        }
+        *current = seconds;
+        true
+    });
+    Json(settings).into_response()
 }
 
 async fn get_bookmarks(State(state): State<AppState>) -> Json<Vec<Bookmark>> {
@@ -760,6 +1090,11 @@ async fn get_cover(
 
 const MAX_COVER_DOWNLOAD_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_COVER_PIXELS: u64 = 40_000_000;
+/// Per-page ceiling for chapter downloads. Covers larger than this are rejected
+/// before decoding so a hostile page cannot exhaust memory or disk.
+const MAX_PAGE_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+/// Refuse pathological chapter listings that would otherwise run for days.
+const MAX_PAGES_PER_CHAPTER: usize = 1_000;
 
 fn encode_cover_webp(source: &[u8]) -> Result<Vec<u8>> {
     use std::io::Cursor;
@@ -793,7 +1128,7 @@ fn cover_response(bytes: Vec<u8>) -> axum::response::Response {
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "image/webp"),
-            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            (header::CACHE_CONTROL, "private, max-age=3600"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         bytes,
@@ -806,7 +1141,6 @@ fn parse_provider(raw: &str) -> Option<Provider> {
         "weebcentral" => Some(Provider::WeebCentral),
         "mangadex" => Some(Provider::MangaDex),
         "mangapill" => Some(Provider::MangaPill),
-        "kagane" => Some(Provider::Kagane),
         "mangadot" => Some(Provider::MangaDot),
         _ => None,
     }
@@ -827,10 +1161,6 @@ fn validated_cover_url(provider: Provider, raw: &str) -> Option<Url> {
             Some("cdn.readdetectiveconan.com" | "mangapill.com")
         ),
         Provider::MangaDex => false,
-        Provider::Kagane => matches!(
-            cover.host_str(),
-            Some("kagane.moe" | "kagane.org" | "kagane.net" | "kagane.cx")
-        ),
         Provider::MangaDot => matches!(cover.host_str(), Some("mangadot.net" | "mangadot.to")),
     };
     allowed_host.then_some(cover)
@@ -1011,31 +1341,9 @@ async fn search_manga(
         return (StatusCode::OK, Json(results)).into_response();
     }
 
-    if matches!(params.provider, Provider::Kagane | Provider::MangaDot) {
-        let delay = provider_delay(&state.config, params.provider);
-        if params.provider != Provider::Kagane {
-            tokio::time::sleep(delay).await;
-        }
-        let mangas = match params.provider {
-            Provider::Kagane => kagane::search_with_delay(&state.client, query, 32, delay)
-                .await
-                .map(|results| {
-                    results
-                        .into_iter()
-                        .map(|manga| (manga.title, manga.url, manga.cover_url))
-                        .collect::<Vec<_>>()
-                }),
-            Provider::MangaDot => mangadot::search(&state.client, query, 32)
-                .await
-                .map(|results| {
-                    results
-                        .into_iter()
-                        .map(|manga| (manga.title, manga.url, manga.cover_url))
-                        .collect::<Vec<_>>()
-                }),
-            _ => unreachable!(),
-        };
-        let mangas = match mangas {
+    if params.provider == Provider::MangaDot {
+        tokio::time::sleep(provider_delay(&state.config, params.provider)).await;
+        let mangas = match mangadot::search(&state.client, query, 32).await {
             Ok(results) => results,
             Err(error) => {
                 eprintln!("{} search failed: {error:#}", params.provider.label());
@@ -1052,8 +1360,10 @@ async fn search_manga(
             .collect();
         let results = mangas
             .into_iter()
-            .map(|(title, url, cover_url)| {
-                let id = provider_series_id(params.provider, url.as_str()).unwrap_or_default();
+            .map(|manga| {
+                let id =
+                    provider_series_id(params.provider, manga.url.as_str()).unwrap_or_default();
+                let (title, url, cover_url) = (manga.title, manga.url, manga.cover_url);
                 SearchResult {
                     title,
                     url: url.to_string(),
@@ -1129,8 +1439,24 @@ async fn get_destinations(State(state): State<AppState>) -> Json<serde_json::Val
     Json(serde_json::json!({"default": state.config.download_dir, "paths": paths}))
 }
 
-fn destination_error(status: StatusCode, error: &str) -> axum::response::Response {
+fn json_error(status: StatusCode, error: &str) -> axum::response::Response {
     (status, Json(serde_json::json!({"error": error}))).into_response()
+}
+
+fn content_type_is(headers: &HeaderMap, allowed: &[&str]) -> bool {
+    let Some(value) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let mime = value
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    allowed.iter().any(|candidate| mime == *candidate)
 }
 
 async fn add_destination(
@@ -1138,7 +1464,7 @@ async fn add_destination(
     Json(input): Json<DestinationInput>,
 ) -> axum::response::Response {
     if resolve_destination(&state, &input.path).is_none() {
-        return destination_error(
+        return json_error(
             StatusCode::BAD_REQUEST,
             "Choisissez un dossier existant dans les emplacements de téléchargement autorisés.",
         );
@@ -1156,7 +1482,7 @@ async fn add_destination(
         &extras,
     ) {
         extras.pop();
-        return destination_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
     }
     StatusCode::CREATED.into_response()
 }
@@ -1180,19 +1506,19 @@ async fn update_bookmark_destination(
     Json(input): Json<BookmarkDestination>,
 ) -> axum::response::Response {
     if !is_selectable_destination(&state, input.destination.as_deref()).await {
-        return destination_error(StatusCode::BAD_REQUEST, "Destination indisponible.");
+        return json_error(StatusCode::BAD_REQUEST, "Destination indisponible.");
     }
     let mut bookmarks = state.bookmarks.lock().await;
     let Some(index) = bookmarks.iter().position(|bookmark| {
         bookmark.provider == provider
             && provider_series_id(provider, &bookmark.url).is_ok_and(|value| value == id)
     }) else {
-        return destination_error(StatusCode::NOT_FOUND, "Manga introuvable.");
+        return json_error(StatusCode::NOT_FOUND, "Manga introuvable.");
     };
     let previous = std::mem::replace(&mut bookmarks[index].destination, input.destination);
     if let Err(error) = write_bookmarks(&state.storage_path, &bookmarks) {
         bookmarks[index].destination = previous;
-        return destination_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -1227,7 +1553,7 @@ async fn add_bookmark(
         .cover_url
         .filter(|raw| validated_cover_url(input.provider, raw).is_some());
     if !is_selectable_destination(&state, input.destination.as_deref()).await {
-        return destination_error(StatusCode::BAD_REQUEST, "Destination indisponible.");
+        return json_error(StatusCode::BAD_REQUEST, "Destination indisponible.");
     }
     let mut bookmarks = state.bookmarks.lock().await;
     if bookmarks.iter().any(|bookmark| {
@@ -1265,10 +1591,118 @@ async fn add_bookmark(
     (StatusCode::CREATED, Json(bookmark)).into_response()
 }
 
+#[derive(Default)]
+struct BookmarkMerge {
+    imported: usize,
+    duplicates: usize,
+    invalid: usize,
+    total: usize,
+}
+
+async fn merge_bookmarks(
+    state: &AppState,
+    entries: impl IntoIterator<Item = Bookmark>,
+) -> Result<BookmarkMerge> {
+    let mut bookmarks = state.bookmarks.lock().await;
+    let previous_len = bookmarks.len();
+    let mut known = bookmarks
+        .iter()
+        .filter_map(|bookmark| {
+            let id = provider_series_id(bookmark.provider, &bookmark.url).ok()?;
+            Some((bookmark.provider, id))
+        })
+        .collect::<std::collections::HashSet<_>>();
+    let mut report = BookmarkMerge::default();
+    for mut bookmark in entries {
+        let Ok(id) = provider_series_id(bookmark.provider, &bookmark.url) else {
+            report.invalid += 1;
+            continue;
+        };
+        let title = bookmark.title.trim();
+        if title.is_empty() || title.len() > 500 {
+            report.invalid += 1;
+            continue;
+        }
+        if !known.insert((bookmark.provider, id)) {
+            report.duplicates += 1;
+            continue;
+        }
+        bookmark.title = title.to_owned();
+        bookmarks.push(bookmark);
+        report.imported += 1;
+    }
+    if report.imported > 0 {
+        if let Err(error) = write_bookmarks(&state.storage_path, &bookmarks) {
+            bookmarks.truncate(previous_len);
+            return Err(error);
+        }
+    }
+    report.total = bookmarks.len();
+    Ok(report)
+}
+
+async fn import_rustyneko_bookmarks(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> axum::response::Response {
+    if !content_type_is(&headers, &["application/json"]) {
+        return json_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type application/json requis.",
+        );
+    }
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    let invalid_file = || {
+        json_error(
+            StatusCode::BAD_REQUEST,
+            "Le fichier ne contient pas une liste de favoris RustyNeko valide.",
+        )
+    };
+    let entries: Vec<serde_json::Value> = match serde_json::from_slice(bytes) {
+        Ok(entries) => entries,
+        Err(_) => return invalid_file(),
+    };
+    if entries.len() > 10_000 {
+        return json_error(StatusCode::BAD_REQUEST, "La liste dépasse 10 000 favoris.");
+    }
+    let (mut entries, unsupported): (Vec<Bookmark>, _) =
+        match decode_saved_series(entries, "/provider") {
+            Ok(decoded) => decoded,
+            Err(_) => return invalid_file(),
+        };
+    for bookmark in &mut entries {
+        bookmark.cover_url = bookmark
+            .cover_url
+            .take()
+            .filter(|url| validated_cover_url(bookmark.provider, url).is_some());
+        if !is_selectable_destination(&state, bookmark.destination.as_deref()).await {
+            bookmark.destination = None;
+        }
+    }
+    match merge_bookmarks(&state, entries).await {
+        Ok(report) => Json(serde_json::json!({
+            "imported": report.imported,
+            "duplicates": report.duplicates,
+            "unsupported": unsupported + report.invalid,
+            "total": report.total,
+        }))
+        .into_response(),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
+}
+
 async fn import_hakuneko_bookmarks(
     State(state): State<AppState>,
+    headers: HeaderMap,
     bytes: Bytes,
 ) -> impl IntoResponse {
+    if !content_type_is(&headers, &["application/json"]) {
+        return json_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type application/json requis.",
+        );
+    }
     let report = match crate::bookmark_import::parse_hakuneko_bookmarks(&bytes) {
         Ok(report) => report,
         Err(error) => {
@@ -1280,56 +1714,23 @@ async fn import_hakuneko_bookmarks(
         }
     };
 
-    let mut bookmarks = state.bookmarks.lock().await;
-    let previous = bookmarks.clone();
-    let mut known = bookmarks
-        .iter()
-        .filter_map(|bookmark| {
-            let id = provider_series_id(bookmark.provider, &bookmark.url).ok()?;
-            Some((bookmark.provider, id))
-        })
-        .collect::<std::collections::HashSet<_>>();
-    let mut imported = 0usize;
-    let mut duplicates = report.duplicates;
-    for item in report.bookmarks {
-        let Ok(id) = provider_series_id(item.provider, &item.url) else {
-            continue;
-        };
-        if !known.insert((item.provider, id)) {
-            duplicates += 1;
-            continue;
-        }
-        bookmarks.push(Bookmark {
-            title: item.title,
-            url: item.url,
-            provider: item.provider,
-            latest: String::new(),
-            latest_id: String::new(),
-            latest_date: String::new(),
-            cover_url: None,
-            destination: None,
-        });
-        imported += 1;
-    }
-    if let Err(error) = write_bookmarks(&state.storage_path, &bookmarks) {
-        *bookmarks = previous;
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": error.to_string()})),
-        )
-            .into_response();
-    }
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "imported": imported,
-            "duplicates": duplicates,
-            "unsupported": report.unsupported,
+    let entries = report.bookmarks.into_iter().map(|item| Bookmark {
+        title: item.title,
+        url: item.url,
+        provider: item.provider,
+        ..Bookmark::default()
+    });
+    match merge_bookmarks(&state, entries).await {
+        Ok(result) => Json(serde_json::json!({
+            "imported": result.imported,
+            "duplicates": report.duplicates + result.duplicates,
+            "unsupported": report.unsupported + result.invalid,
             "unsupported_connectors": report.unsupported_connectors,
-            "total": bookmarks.len(),
-        })),
-    )
-        .into_response()
+            "total": result.total,
+        }))
+        .into_response(),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1338,33 +1739,21 @@ struct MihonRepoQuery {
     q: Option<String>,
 }
 
-async fn list_mihon_extensions(
-    State(state): State<AppState>,
-    Query(query): Query<MihonRepoQuery>,
-) -> impl IntoResponse {
-    let extensions =
-        match crate::mihon::fetch_extension_repo(&state.client, query.repo.as_deref()).await {
-            Ok(items) => items,
-            Err(error) => {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(serde_json::json!({"error": error.to_string()})),
-                )
-                    .into_response();
-            }
-        };
+async fn list_mihon_extensions(Query(query): Query<MihonRepoQuery>) -> impl IntoResponse {
+    let extensions = match crate::mihon::fetch_extension_repo(query.repo.as_deref()).await {
+        Ok(items) => items,
+        Err(error) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({"error": error.to_string()})),
+            )
+                .into_response();
+        }
+    };
     let needle = query.q.as_deref().unwrap_or("").trim().to_ascii_lowercase();
     let filtered = extensions
         .into_iter()
-        .filter(|ext| {
-            needle.is_empty()
-                || ext.name.to_ascii_lowercase().contains(&needle)
-                || ext.pkg.to_ascii_lowercase().contains(&needle)
-                || ext
-                    .sources
-                    .iter()
-                    .any(|src| src.name.to_ascii_lowercase().contains(&needle))
-        })
+        .filter(|ext| ext.matches_query(&needle))
         .take(100)
         .collect::<Vec<_>>();
     (StatusCode::OK, Json(filtered)).into_response()
@@ -1372,8 +1761,24 @@ async fn list_mihon_extensions(
 
 async fn import_mihon_tachibk_bookmarks(
     State(state): State<AppState>,
+    headers: HeaderMap,
     bytes: Bytes,
 ) -> impl IntoResponse {
+    if !content_type_is(
+        &headers,
+        &[
+            "application/octet-stream",
+            "application/gzip",
+            "application/x-gzip",
+            "application/x-protobuf",
+            "application/protobuf",
+        ],
+    ) {
+        return json_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type binaire (application/octet-stream ou application/gzip) requis.",
+        );
+    }
     let report = match crate::mihon::parse_tachibk_backup(&bytes) {
         Ok(report) => report,
         Err(error) => {
@@ -1385,56 +1790,24 @@ async fn import_mihon_tachibk_bookmarks(
         }
     };
 
-    let mut bookmarks = state.bookmarks.lock().await;
-    let previous = bookmarks.clone();
-    let mut known = bookmarks
-        .iter()
-        .filter_map(|bookmark| {
-            let id = provider_series_id(bookmark.provider, &bookmark.url).ok()?;
-            Some((bookmark.provider, id))
-        })
-        .collect::<std::collections::HashSet<_>>();
-    let mut imported = 0usize;
-    let mut duplicates = report.duplicates;
-    for item in report.bookmarks {
-        let Ok(id) = provider_series_id(item.provider, &item.url) else {
-            continue;
-        };
-        if !known.insert((item.provider, id)) {
-            duplicates += 1;
-            continue;
-        }
-        bookmarks.push(Bookmark {
-            title: item.title,
-            url: item.url,
-            provider: item.provider,
-            latest: String::new(),
-            latest_id: String::new(),
-            latest_date: String::new(),
-            cover_url: item.cover_url,
-            destination: None,
-        });
-        imported += 1;
-    }
-    if let Err(error) = write_bookmarks(&state.storage_path, &bookmarks) {
-        *bookmarks = previous;
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": error.to_string()})),
-        )
-            .into_response();
-    }
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "imported": imported,
-            "duplicates": duplicates,
-            "unsupported": report.unsupported,
+    let entries = report.bookmarks.into_iter().map(|item| Bookmark {
+        title: item.title,
+        url: item.url,
+        provider: item.provider,
+        cover_url: item.cover_url,
+        ..Bookmark::default()
+    });
+    match merge_bookmarks(&state, entries).await {
+        Ok(result) => Json(serde_json::json!({
+            "imported": result.imported,
+            "duplicates": report.duplicates + result.duplicates,
+            "unsupported": report.unsupported + result.invalid,
             "unsupported_sources": report.unsupported_sources,
-            "total": bookmarks.len(),
-        })),
-    )
-        .into_response()
+            "total": result.total,
+        }))
+        .into_response(),
+        Err(error) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
+    }
 }
 
 async fn remove_bookmark(
@@ -1452,7 +1825,6 @@ async fn remove_bookmark_by_provider(
         "weebcentral" => Provider::WeebCentral,
         "mangadex" => Provider::MangaDex,
         "mangapill" => Provider::MangaPill,
-        "kagane" => Provider::Kagane,
         "mangadot" => Provider::MangaDot,
         _ => return StatusCode::BAD_REQUEST,
     };
@@ -1534,10 +1906,46 @@ struct CheckRequest {
 
 async fn check_bookmarks(
     State(state): State<AppState>,
-    body: Option<Json<CheckRequest>>,
-) -> impl IntoResponse {
-    let opt_in = body.and_then(|Json(request)| request.download);
-    (StatusCode::OK, Json(perform_check(&state, opt_in).await))
+    headers: HeaderMap,
+    body: Bytes,
+) -> axum::response::Response {
+    // Requiring JSON keeps cross-site HTML forms from starting a check.
+    if !content_type_is(&headers, &["application/json"]) {
+        return json_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type application/json requis.",
+        );
+    }
+    let opt_in = if body.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice::<CheckRequest>(&body) {
+            Ok(request) => request.download,
+            Err(_) => {
+                return json_error(StatusCode::BAD_REQUEST, "Corps JSON invalide.");
+            }
+        }
+    };
+    let snapshot = {
+        let mut progress = state.check_progress.lock().await;
+        if progress.active {
+            return (StatusCode::ACCEPTED, Json(progress.clone())).into_response();
+        }
+        let series_total = state.bookmarks.lock().await.len();
+        *progress = CheckProgress {
+            active: true,
+            series_checked: 0,
+            series_total,
+            chapters_checked: 0,
+            last_report: None,
+        };
+        progress.clone()
+    };
+    let bg_state = state.clone();
+    tokio::spawn(async move {
+        let _ = perform_check(&bg_state, opt_in).await;
+    });
+    (StatusCode::ACCEPTED, Json(snapshot)).into_response()
 }
 
 async fn check_progress(State(state): State<AppState>) -> Json<CheckProgress> {
@@ -1551,7 +1959,7 @@ async fn downloads(State(state): State<AppState>) -> Json<Vec<ActiveDownload>> {
 async fn perform_check(state: &AppState, auto_download: Option<bool>) -> CheckReport {
     let auto_download = auto_download.unwrap_or(state.config.auto_download);
     let _request_gate = state.request_gate.lock().await;
-    let mut list = state.bookmarks.lock().await;
+    let mut list = state.bookmarks.lock().await.clone();
     {
         let mut progress = state.check_progress.lock().await;
         *progress = CheckProgress {
@@ -1559,6 +1967,7 @@ async fn perform_check(state: &AppState, auto_download: Option<bool>) -> CheckRe
             series_checked: 0,
             series_total: list.len(),
             chapters_checked: 0,
+            last_report: None,
         };
     }
     let mut report = CheckReport {
@@ -1758,11 +2167,27 @@ async fn perform_check(state: &AppState, auto_download: Option<bool>) -> CheckRe
             .await;
         }
     }
-    state.check_progress.lock().await.active = false;
-    if let Err(error) = write_bookmarks(&state.storage_path, &list) {
-        report
-            .errors
-            .push(format!("could not save bookmarks: {error}"));
+    {
+        let mut current = state.bookmarks.lock().await;
+        for updated in &list {
+            if let Some(target) = current.iter_mut().find(|bookmark| {
+                bookmark.provider == updated.provider && bookmark.url == updated.url
+            }) {
+                target.latest_id = updated.latest_id.clone();
+                target.latest = updated.latest.clone();
+                target.latest_date = updated.latest_date.clone();
+            }
+        }
+        if let Err(error) = write_bookmarks(&state.storage_path, &current) {
+            report
+                .errors
+                .push(format!("could not save bookmarks: {error}"));
+        }
+    }
+    {
+        let mut progress = state.check_progress.lock().await;
+        progress.active = false;
+        progress.last_report = Some(report.clone());
     }
     report
 }
@@ -1821,7 +2246,6 @@ async fn load_remote_chapters(
                 .collect())
         }
         Provider::MangaPill => {
-            tokio::time::sleep(provider_delay(&state.config, bookmark.provider)).await;
             let chapters = crate::mangapill::list_chapters(&state.client, &bookmark.url).await?;
             Ok(chapters
                 .into_iter()
@@ -1834,26 +2258,7 @@ async fn load_remote_chapters(
                 })
                 .collect())
         }
-        Provider::Kagane => {
-            let chapters = kagane::list_chapters_with_delay(
-                &state.client,
-                &bookmark.url,
-                provider_delay(&state.config, bookmark.provider),
-            )
-            .await?;
-            Ok(chapters
-                .into_iter()
-                .map(|chapter| RemoteChapter {
-                    id: chapter.id,
-                    title: chapter.title,
-                    url: Some(chapter.url),
-                    mangadex: None,
-                    published_at: None,
-                })
-                .collect())
-        }
         Provider::MangaDot => {
-            tokio::time::sleep(provider_delay(&state.config, bookmark.provider)).await;
             let chapters = mangadot::list_chapters(&state.client, &bookmark.url).await?;
             Ok(chapters
                 .into_iter()
@@ -1908,6 +2313,112 @@ async fn set_activity(
     activity.truncate(80);
 }
 
+fn is_disallowed_download_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+        }
+    }
+}
+
+/// Chapter pages must be plain HTTPS images on the public internet. This blocks
+/// obvious SSRF targets and non-TLS downgrades even when a source page is hostile.
+fn validate_remote_fetch_url(url: &Url) -> Result<()> {
+    anyhow::ensure!(
+        url.scheme() == "https",
+        "refusing non-HTTPS download URL: {url}"
+    );
+    anyhow::ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "refusing download URL with credentials: {url}"
+    );
+    let host = url.host_str().context("download URL missing host")?;
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        anyhow::ensure!(
+            !is_disallowed_download_ip(ip),
+            "refusing private or local download host: {host}"
+        );
+        return Ok(());
+    }
+    let lower = host.to_ascii_lowercase();
+    anyhow::ensure!(
+        !(lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local")),
+        "refusing local download host: {host}"
+    );
+    Ok(())
+}
+
+async fn fetch_page_bytes(
+    state: &AppState,
+    url: &Url,
+    referer: &str,
+    provider: Provider,
+    index: usize,
+) -> Result<(Vec<u8>, &'static str)> {
+    validate_remote_fetch_url(url)?;
+    let mut response = state
+        .client
+        .get(url.clone())
+        .header(header::REFERER, referer)
+        .send()
+        .await?
+        .error_for_status()?;
+    validate_remote_fetch_url(response.url())?;
+    if let Some(length) = response.content_length() {
+        anyhow::ensure!(
+            length <= MAX_PAGE_DOWNLOAD_BYTES,
+            "{} page {} is too large ({} bytes)",
+            provider.label(),
+            index + 1,
+            length
+        );
+    }
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    anyhow::ensure!(
+        !content_type.starts_with("text/html"),
+        "{} returned HTML at page {} (possible site challenge)",
+        provider.label(),
+        index + 1
+    );
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(
+            (bytes.len() as u64).saturating_add(chunk.len() as u64) <= MAX_PAGE_DOWNLOAD_BYTES,
+            "{} page {} exceeds the {} MiB limit",
+            provider.label(),
+            index + 1,
+            MAX_PAGE_DOWNLOAD_BYTES / (1024 * 1024)
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    anyhow::ensure!(
+        !bytes.is_empty(),
+        "empty {} page {}",
+        provider.label(),
+        index + 1
+    );
+    let extension = connector::image_extension_from_content(response.url(), &content_type, &bytes)
+        .with_context(|| format!("could not determine {} image format", provider.label()))?;
+    Ok((bytes, extension))
+}
+
 async fn download_chapter(
     state: &AppState,
     chapter: &RemoteChapter,
@@ -1931,9 +2442,6 @@ async fn download_chapter_inner(
     }
     if provider == Provider::MangaPill {
         return download_mangapill_chapter(state, chapter, series_title).await;
-    }
-    if provider == Provider::Kagane {
-        return download_kagane_chapter(state, chapter, series_title).await;
     }
     if provider == Provider::MangaDot {
         return download_mangadot_chapter(state, chapter, series_title).await;
@@ -1962,6 +2470,12 @@ async fn download_chapter_inner(
         .error_for_status()?;
     let body = response.text().await?;
     let image_urls = connector::parse_image_urls(&body, chapter_url)?;
+    anyhow::ensure!(
+        image_urls.len() <= MAX_PAGES_PER_CHAPTER,
+        "{} chapter has too many pages ({})",
+        provider.label(),
+        image_urls.len()
+    );
 
     let final_directory = chapter_directory(state, series_title, &chapter.title, &chapter.id);
     let staging = state
@@ -1981,32 +2495,8 @@ async fn download_chapter_inner(
     tokio::fs::write(chapter_dir.join(".in-progress"), b"downloading").await?;
     for (index, image_url) in image_urls.iter().enumerate() {
         tokio::time::sleep(provider_delay(&state.config, provider)).await;
-        let response = state
-            .client
-            .get(image_url.clone())
-            .header(header::REFERER, chapter_url.as_str())
-            .send()
-            .await?
-            .error_for_status()?;
-        let content_type = response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        anyhow::ensure!(
-            !content_type.starts_with("text/html"),
-            "image request returned HTML at page {}",
-            index + 1
-        );
-        let bytes = response.bytes().await?;
-        anyhow::ensure!(
-            !bytes.is_empty(),
-            "empty image response at page {}",
-            index + 1
-        );
-        let extension = connector::image_extension_from_content(image_url, &content_type, &bytes)
-            .context("could not determine downloaded image format")?;
+        let (bytes, extension) =
+            fetch_page_bytes(state, image_url, chapter_url.as_str(), provider, index).await?;
         let page_path = chapter_dir.join(format!("{:03}.{extension}", index + 1));
         tokio::fs::write(&page_path, &bytes)
             .await
@@ -2049,6 +2539,11 @@ async fn download_mangapill_chapter(
         !page_urls.is_empty(),
         "MangaPill chapter has no page images"
     );
+    anyhow::ensure!(
+        page_urls.len() <= MAX_PAGES_PER_CHAPTER,
+        "MangaPill chapter has too many pages ({})",
+        page_urls.len()
+    );
 
     let final_directory = chapter_directory(state, series_title, &remote.title, &remote.id);
     let staging = state
@@ -2071,28 +2566,14 @@ async fn download_mangapill_chapter(
 
     for (index, page_url) in page_urls.iter().enumerate() {
         tokio::time::sleep(provider_delay(&state.config, Provider::MangaPill)).await;
-        let response = state
-            .client
-            .get(page_url.clone())
-            .header(header::REFERER, chapter_url.as_str())
-            .send()
-            .await?
-            .error_for_status()?;
-        let content_type = response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        anyhow::ensure!(
-            !content_type.starts_with("text/html"),
-            "MangaPill returned HTML at page {} (possible site challenge)",
-            index + 1
-        );
-        let bytes = response.bytes().await?;
-        anyhow::ensure!(!bytes.is_empty(), "empty MangaPill page {}", index + 1);
-        let extension = connector::image_extension_from_content(page_url, &content_type, &bytes)
-            .context("could not determine MangaPill image format")?;
+        let (bytes, extension) = fetch_page_bytes(
+            state,
+            page_url,
+            chapter_url.as_str(),
+            Provider::MangaPill,
+            index,
+        )
+        .await?;
         let page_path = chapter_dir.join(format!("{:03}.{extension}", index + 1));
         tokio::fs::write(&page_path, &bytes)
             .await
@@ -2121,31 +2602,6 @@ async fn download_mangapill_chapter(
     Ok(())
 }
 
-async fn download_kagane_chapter(
-    state: &AppState,
-    remote: &RemoteChapter,
-    series_title: &str,
-) -> Result<()> {
-    let chapter_url = remote.url.as_ref().context("Kagane chapter URL missing")?;
-    let page_urls = kagane::page_urls_with_delay(
-        &state.client,
-        chapter_url.as_str(),
-        provider_delay(&state.config, Provider::Kagane),
-    )
-    .await?;
-    anyhow::ensure!(!page_urls.is_empty(), "Kagane chapter has no page images");
-    download_resolved_pages(
-        state,
-        remote,
-        series_title,
-        &page_urls,
-        chapter_url,
-        Some(chapter_url.origin().ascii_serialization()),
-        Provider::Kagane,
-    )
-    .await
-}
-
 async fn download_mangadot_chapter(
     state: &AppState,
     remote: &RemoteChapter,
@@ -2164,7 +2620,6 @@ async fn download_mangadot_chapter(
         series_title,
         &page_urls,
         chapter_url,
-        None,
         Provider::MangaDot,
     )
     .await
@@ -2176,9 +2631,14 @@ async fn download_resolved_pages(
     series_title: &str,
     page_urls: &[Url],
     referer: &Url,
-    origin: Option<String>,
     provider: Provider,
 ) -> Result<()> {
+    anyhow::ensure!(
+        page_urls.len() <= MAX_PAGES_PER_CHAPTER,
+        "{} chapter has too many pages ({})",
+        provider.label(),
+        page_urls.len()
+    );
     let final_directory = chapter_directory(state, series_title, &remote.title, &remote.id);
     let staging = state
         .config
@@ -2198,35 +2658,8 @@ async fn download_resolved_pages(
     let delay = provider_delay(&state.config, provider);
     for (index, page_url) in page_urls.iter().enumerate() {
         tokio::time::sleep(delay).await;
-        let mut request = state
-            .client
-            .get(page_url.clone())
-            .header(header::REFERER, referer.as_str());
-        if let Some(origin) = origin.as_deref() {
-            request = request.header(header::ORIGIN, origin);
-        }
-        let response = request.send().await?.error_for_status()?;
-        let content_type = response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        anyhow::ensure!(
-            !content_type.starts_with("text/html"),
-            "{} returned HTML at page {} (possible site challenge)",
-            provider.label(),
-            index + 1
-        );
-        let bytes = response.bytes().await?;
-        anyhow::ensure!(
-            !bytes.is_empty(),
-            "empty {} page {}",
-            provider.label(),
-            index + 1
-        );
-        let extension = connector::image_extension_from_content(page_url, &content_type, &bytes)
-            .with_context(|| format!("could not determine {} image format", provider.label()))?;
+        let (bytes, extension) =
+            fetch_page_bytes(state, page_url, referer.as_str(), provider, index).await?;
         let page_path = chapter_dir.join(format!("{:03}.{extension}", index + 1));
         tokio::fs::write(&page_path, &bytes)
             .await
@@ -2269,6 +2702,11 @@ async fn download_mangadex_chapter(
         .context("MangaDex chapter metadata missing")?;
     let pages = mangadex::chapter_pages(&state.client, &chapter.id).await?;
     anyhow::ensure!(!pages.is_empty(), "MangaDex chapter has no pages");
+    anyhow::ensure!(
+        pages.len() <= MAX_PAGES_PER_CHAPTER,
+        "MangaDex chapter has too many pages ({})",
+        pages.len()
+    );
     let final_directory = chapter_directory(state, series_title, &remote.title, &chapter.id);
     let staging = state
         .config
@@ -2287,28 +2725,14 @@ async fn download_mangadex_chapter(
     tokio::fs::write(chapter_dir.join(".in-progress"), b"downloading").await?;
     for (index, page_url) in pages.iter().enumerate() {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let response = state
-            .client
-            .get(page_url.clone())
-            .header(header::REFERER, "https://mangadex.org/")
-            .send()
-            .await?
-            .error_for_status()?;
-        let content_type = response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        anyhow::ensure!(
-            !content_type.starts_with("text/html"),
-            "MangaDex returned HTML at page {}",
-            index + 1
-        );
-        let bytes = response.bytes().await?;
-        anyhow::ensure!(!bytes.is_empty(), "empty MangaDex page {}", index + 1);
-        let extension = connector::image_extension_from_content(page_url, &content_type, &bytes)
-            .context("could not determine MangaDex image format")?;
+        let (bytes, extension) = fetch_page_bytes(
+            state,
+            page_url,
+            "https://mangadex.org/",
+            Provider::MangaDex,
+            index,
+        )
+        .await?;
         tokio::fs::write(
             chapter_dir.join(format!("{:03}.{extension}", index + 1)),
             &bytes,
@@ -2367,16 +2791,25 @@ fn bookmarks_path() -> PathBuf {
 }
 
 fn read_bookmarks(path: &Path) -> Result<Vec<Bookmark>> {
-    read_list(path)
+    let entries = read_list(path)?;
+    decode_saved_series(entries, "/provider")
+        .map(|(bookmarks, _)| bookmarks)
+        .with_context(|| format!("parse {}", path.display()))
 }
 
 fn read_list<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
+    Ok(read_json(path)?.unwrap_or_default())
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
-    serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .with_context(|| format!("parse {}", path.display()))
 }
 
 fn write_bookmarks(path: &Path, bookmarks: &[Bookmark]) -> Result<()> {
@@ -2384,12 +2817,16 @@ fn write_bookmarks(path: &Path, bookmarks: &[Bookmark]) -> Result<()> {
 }
 
 fn write_list<T: Serialize>(path: &Path, items: &[T]) -> Result<()> {
+    write_json(path, items)
+}
+
+fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
     fs::create_dir_all(parent)?;
-    let bytes = serde_json::to_vec_pretty(items)?;
+    let bytes = serde_json::to_vec_pretty(value)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)
         .with_context(|| format!("create temporary file in {}", parent.display()))?;
     temporary
@@ -2807,36 +3244,10 @@ mod library_reader_tests {
     }
 
     #[test]
-    fn provider_selection_accepts_kagane_and_mangadot() {
-        let kagane: SearchQuery =
-            serde_json::from_str(r#"{"q":"one piece","provider":"kagane"}"#).unwrap();
+    fn provider_selection_accepts_mangadot() {
         let mangadot: SearchQuery =
             serde_json::from_str(r#"{"q":"one piece","provider":"mangadot"}"#).unwrap();
-        assert_eq!(kagane.provider, Provider::Kagane);
         assert_eq!(mangadot.provider, Provider::MangaDot);
-    }
-
-    #[test]
-    fn kagane_request_delay_has_twenty_second_floor() {
-        let config = HeadlessConfig {
-            poll_interval: Duration::ZERO,
-            auto_download: false,
-            download_dir: PathBuf::new(),
-            export_cbz: true,
-            request_delay: Duration::from_secs(2),
-            connector_delays: ConnectorDelays::default(),
-            mangadex_language: Some("en".to_owned()),
-            log_enabled: false,
-            auth_token: None,
-        };
-        assert_eq!(
-            provider_delay(&config, Provider::Kagane),
-            Duration::from_secs(20)
-        );
-        assert_eq!(
-            provider_delay(&config, Provider::MangaDot),
-            Duration::from_millis(1_200)
-        );
     }
 
     #[test]
@@ -2851,6 +3262,8 @@ mod library_reader_tests {
             mangadex_language: Some("en".to_owned()),
             log_enabled: false,
             auth_token: None,
+            allowed_hosts: Vec::new(),
+            cookie_secure: false,
         };
         assert_eq!(
             provider_delay(&config, Provider::WeebCentral),
@@ -2863,10 +3276,6 @@ mod library_reader_tests {
         assert_eq!(
             provider_delay(&config, Provider::MangaPill),
             Duration::from_millis(1_200)
-        );
-        assert_eq!(
-            provider_delay(&config, Provider::Kagane),
-            Duration::from_secs(20)
         );
     }
 
@@ -3000,6 +3409,7 @@ mod auth_tests {
             cover_client: Client::new(),
             bookmarks: Arc::new(Mutex::new(Vec::new())),
             storage_path: PathBuf::from("bookmarks.json"),
+            poll_interval: Arc::new(Mutex::new(watch::channel(0).0)),
             destination_roots: Arc::new(Vec::new()),
             extra_destinations: Arc::new(Mutex::new(Vec::new())),
             config: HeadlessConfig {
@@ -3012,6 +3422,8 @@ mod auth_tests {
                 mangadex_language: Some("en".to_owned()),
                 log_enabled: false,
                 auth_token: auth_token.map(str::to_owned),
+                allowed_hosts: Vec::new(),
+                cookie_secure: false,
             },
             request_gate: Arc::new(Mutex::new(())),
             activity: Arc::new(Mutex::new(Vec::new())),
@@ -3022,12 +3434,120 @@ mod auth_tests {
 
     fn router(auth_token: Option<&str>) -> Router {
         let state = test_state(auth_token);
-        let auth = ApiAuth::new(state.config.auth_token.clone());
+        let auth = ApiAuth::new(state.config.auth_token.clone(), state.config.cookie_secure);
         build_router(state, auth)
     }
 
     async fn status(app: Router, request: Request<Body>) -> StatusCode {
         app.oneshot(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn updates_to_the_check_interval_are_persisted_and_sent_to_the_scheduler() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = test_state(None);
+        state.storage_path = directory.path().join("bookmarks.json");
+        let mut schedule = state.poll_interval.lock().await.subscribe();
+        let app = build_router(state.clone(), ApiAuth::default());
+        let update = |seconds: u64| {
+            Request::put("/api/settings/scheduler")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"poll_interval_seconds": seconds}).to_string(),
+                ))
+                .unwrap()
+        };
+        assert_eq!(status(app.clone(), update(21_600)).await, StatusCode::OK);
+        assert!(schedule.has_changed().unwrap());
+        assert_eq!(*schedule.borrow_and_update(), 21_600);
+        assert_eq!(
+            status(app.clone(), update(1)).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(!schedule.has_changed().unwrap());
+        assert_eq!(status(app, update(0)).await, StatusCode::OK);
+        assert_eq!(*schedule.borrow_and_update(), 0);
+
+        let saved: SchedulerSettings = read_json(&directory.path().join("scheduler.json"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.poll_interval_seconds, 0);
+    }
+
+    #[tokio::test]
+    async fn native_bookmark_import_preserves_markers_and_keeps_existing_entries() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut state = test_state(None);
+        state.storage_path = temporary.path().join("bookmarks.json");
+        let library = temporary.path().join("library");
+        fs::create_dir(&library).unwrap();
+        state.config.download_dir = library.clone();
+        state.destination_roots = Arc::new(vec![library.clone()]);
+        let router = build_router(state.clone(), ApiAuth::default());
+        let entries = serde_json::json!([
+            {
+                "title": "Berserk",
+                "url": "https://mangadex.org/title/801513ba-a712-498c-8f57-cae55b38cc92",
+                "provider": "mangadex",
+                "latest": "Chapter 100",
+                "latest_id": "chapter-marker",
+                "destination": library
+            },
+            {
+                "title": "Local cover",
+                "url": "https://weebcentral.com/series/01TEST/Local-Cover",
+                "cover_url": "C:/users/cover.webp",
+                "destination": temporary.path()
+            },
+            {
+                "title": "Invalid",
+                "url": "https://example.com/series/123"
+            },
+            {
+                "title": "From a retired connector",
+                "url": "https://example.org/series/456",
+                "provider": "retired"
+            }
+        ]);
+        fs::write(&state.storage_path, entries.to_string()).unwrap();
+        let saved = read_bookmarks(&state.storage_path).unwrap();
+        assert_eq!(saved.len(), 3);
+        assert_eq!(saved[0].latest_id, "chapter-marker");
+        fs::remove_file(&state.storage_path).unwrap();
+
+        let request = |body: String| {
+            Request::post("/api/bookmarks/import-rustyneko")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let response = router
+            .clone()
+            .oneshot(request(entries.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(report["unsupported"], 2);
+        let saved = read_bookmarks(&state.storage_path).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].latest_id, "chapter-marker");
+        assert_eq!(saved[0].destination.as_ref(), Some(&library));
+        assert!(saved[1].cover_url.is_none());
+        assert!(saved[1].destination.is_none());
+
+        let mut duplicate = entries[0].clone();
+        duplicate["latest_id"] = serde_json::json!("different-marker");
+        assert_eq!(
+            status(router, request(serde_json::json!([duplicate]).to_string())).await,
+            StatusCode::OK
+        );
+        let saved = read_bookmarks(&state.storage_path).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].latest_id, "chapter-marker");
     }
 
     #[tokio::test]
@@ -3131,16 +3651,73 @@ mod auth_tests {
         assert!(state.downloads.lock().await.is_empty());
     }
 
+    #[tokio::test]
+    async fn async_check_returns_accepted_and_records_final_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = test_state(None);
+        state.storage_path = dir.path().join("bookmarks.json");
+        let auth = ApiAuth::new(state.config.auth_token.clone(), false);
+        let app = build_router(state, auth);
+
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/check")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(r#"{"download":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let started: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(started["active"], true);
+
+        let mut finished = None;
+        for _ in 0..40 {
+            let poll = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/api/check/progress")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(poll.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(poll.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let progress: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if progress["active"] == false {
+                finished = Some(progress);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let finished = finished.expect("background check should finish");
+        assert!(finished["last_report"].is_object());
+        assert_eq!(finished["last_report"]["updated"], 0);
+        assert_eq!(finished["last_report"]["unchanged"], 0);
+    }
+
     #[test]
     fn token_comparison_is_exact_and_constant_time_shaped() {
-        let auth = ApiAuth::new(Some("  s3cret  ".to_owned()));
+        let auth = ApiAuth::new(Some("  s3cret  ".to_owned()), false);
         assert!(auth.required());
         assert!(auth.matches("s3cret"));
         assert!(!auth.matches("s3cres"));
         assert!(!auth.matches("s3cret "));
         assert!(!auth.matches(""));
-        assert!(!ApiAuth::new(None).required());
-        assert!(!ApiAuth::new(Some("   ".to_owned())).required());
+        assert!(!ApiAuth::new(None, false).required());
+        assert!(!ApiAuth::new(Some("   ".to_owned()), false).required());
     }
 
     #[tokio::test]
@@ -3249,5 +3826,178 @@ mod auth_tests {
         assert_eq!(parse("/x?q=1"), None);
         assert_eq!(parse("/x"), None);
         assert_eq!(parse("/x?token="), None);
+    }
+
+    #[test]
+    fn host_allowlist_accepts_loopback_and_configured_hosts() {
+        let allowed = vec!["dashboard.example.com".to_owned()];
+        assert!(host_is_allowed("127.0.0.1:8765", &allowed));
+        assert!(host_is_allowed("localhost", &allowed));
+        assert!(host_is_allowed("[::1]:8765", &allowed));
+        assert!(host_is_allowed("dashboard.example.com:443", &allowed));
+        assert!(!host_is_allowed("evil.example", &allowed));
+        assert!(!host_is_allowed("127.0.0.1.evil.example", &allowed));
+        assert!(!host_is_allowed("", &allowed));
+    }
+
+    #[tokio::test]
+    async fn foreign_hosts_are_rejected() {
+        assert_eq!(
+            status(
+                router(None),
+                Request::get("/api/health")
+                    .header(header::HOST, "evil.example")
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await,
+            StatusCode::MISDIRECTED_REQUEST
+        );
+        assert_eq!(
+            status(
+                router(None),
+                Request::get("/api/health")
+                    .header(header::HOST, "127.0.0.1:8765")
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn healthz_stays_public() {
+        assert_eq!(
+            status(
+                router(Some("correct-token")),
+                Request::get("/healthz").body(Body::empty()).unwrap()
+            )
+            .await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn dashboard_sets_security_headers() {
+        let response = router(None)
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers();
+        for name in [
+            "content-security-policy",
+            "x-frame-options",
+            "referrer-policy",
+            "x-content-type-options",
+            "permissions-policy",
+        ] {
+            assert!(headers.contains_key(name), "missing {name}");
+        }
+        assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+    }
+
+    #[tokio::test]
+    async fn mutating_routes_require_json_content_type() {
+        let app = router(None);
+        assert_eq!(
+            status(
+                app.clone(),
+                Request::post("/api/check")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from("x=1"))
+                    .unwrap()
+            )
+            .await,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+        assert_eq!(
+            status(
+                app.clone(),
+                Request::post("/api/bookmarks/import-rustyneko")
+                    .header(header::CONTENT_TYPE, "text/plain")
+                    .body(Body::from("[]"))
+                    .unwrap()
+            )
+            .await,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+        assert_eq!(
+            status(
+                app,
+                Request::post("/api/check")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap()
+            )
+            .await,
+            StatusCode::ACCEPTED
+        );
+    }
+
+    #[tokio::test]
+    async fn authentication_failures_are_throttled() {
+        let app = router(Some("correct-token"));
+        for _ in 0..AUTH_FAILURE_LIMIT {
+            assert_eq!(
+                status(
+                    app.clone(),
+                    Request::get("/api/health").body(Body::empty()).unwrap()
+                )
+                .await,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            status(
+                app.clone(),
+                Request::get("/api/health").body(Body::empty()).unwrap()
+            )
+            .await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            status(
+                app,
+                Request::get("/api/health")
+                    .header(AUTH_HEADER, "correct-token")
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await,
+            StatusCode::OK
+        );
+    }
+
+    #[test]
+    fn remote_download_urls_reject_private_hosts_and_plain_http() {
+        for raw in [
+            "http://example.com/page.jpg",
+            "https://127.0.0.1/page.jpg",
+            "https://192.168.1.10/page.jpg",
+            "https://[::1]/page.jpg",
+            "https://localhost/page.jpg",
+            "https://user:pass@example.com/page.jpg",
+        ] {
+            assert!(
+                validate_remote_fetch_url(&Url::parse(raw).unwrap()).is_err(),
+                "{raw} should be rejected"
+            );
+        }
+        assert!(
+            validate_remote_fetch_url(&Url::parse("https://example.com/page.jpg").unwrap()).is_ok()
+        );
+    }
+
+    #[test]
+    fn auth_token_validation_rejects_weak_or_unsafe_tokens() {
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 8765));
+        let public = SocketAddr::from(([0, 0, 0, 0], 8765));
+        assert!(validate_auth_config(Some("short"), loopback).is_ok());
+        assert!(validate_auth_config(Some("   "), loopback).is_err());
+        assert!(validate_auth_config(Some("bad token;with cold"), loopback).is_err());
+        assert!(validate_auth_config(Some("short"), public).is_err());
+        assert!(validate_auth_config(Some("0123456789abcdef0123456789abcdef"), public).is_ok());
     }
 }

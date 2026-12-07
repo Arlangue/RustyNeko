@@ -1,13 +1,14 @@
 use crate::connector;
 use crate::locale::{localized_format, set_language, text, Language};
 use crate::mangadex;
+use crate::mangadot;
 use crate::mangapill;
-use crate::provider::Provider;
+use crate::mihon::{self, MihonExtension};
+use crate::provider::{decode_saved_series, Provider};
 use crate::reader::{
     natural_cmp, FitMode, ProgressStore, ReaderState, ReadingDirection, ReadingMode,
 };
 use crate::theme::{ThemeChoice, ThemeColors, ThemeConfig};
-use crate::{kagane, mangadot};
 use eframe::egui::{self, Align, Color32, RichText, Stroke, Vec2};
 use reqwest::{header, Client, Url};
 use serde::{Deserialize, Serialize};
@@ -26,11 +27,10 @@ use std::{
 const BASE: &str = "https://weebcentral.com";
 const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const DISCOVERY_CARD_LIMIT: usize = 20;
-const SEARCH_PROVIDERS: [Provider; 5] = [
+const SEARCH_PROVIDERS: [Provider; 4] = [
     Provider::WeebCentral,
     Provider::MangaDex,
     Provider::MangaPill,
-    Provider::Kagane,
     Provider::MangaDot,
 ];
 #[cfg(test)]
@@ -212,6 +212,7 @@ enum Message {
     DownloadFailed(String, String),
     Search(u64, Result<Vec<Series>, String>),
     Discovery(DiscoverySource, Result<Vec<Series>, String>),
+    MihonCatalog(Result<Vec<MihonExtension>, String>),
     Chapters {
         series_url: String,
         output_directory: PathBuf,
@@ -425,7 +426,6 @@ struct ConnectorDelays {
     #[serde(default = "default_mangadex_page_ms")]
     mangadex_page_ms: u64,
     mangapill_ms: u64,
-    kagane_ms: u64,
     mangadot_ms: u64,
 }
 
@@ -436,7 +436,6 @@ impl Default for ConnectorDelays {
             mangadex_ms: 1600,
             mangadex_page_ms: default_mangadex_page_ms(),
             mangapill_ms: 1200,
-            kagane_ms: 20_000,
             mangadot_ms: 1200,
         }
     }
@@ -448,7 +447,6 @@ impl ConnectorDelays {
             Provider::WeebCentral => self.weebcentral_ms,
             Provider::MangaDex => self.mangadex_ms.max(1600),
             Provider::MangaPill => self.mangapill_ms.max(900),
-            Provider::Kagane => self.kagane_ms.max(20_000),
             Provider::MangaDot => self.mangadot_ms.max(900),
         }
     }
@@ -459,7 +457,6 @@ impl ConnectorDelays {
             mangadex_ms: request_delay_ms.max(1600),
             mangadex_page_ms: default_mangadex_page_ms(),
             mangapill_ms: request_delay_ms.max(900),
-            kagane_ms: request_delay_ms.max(20_000),
             mangadot_ms: request_delay_ms.max(900),
         }
     }
@@ -528,20 +525,27 @@ fn run_with_renderer(
 }
 
 fn launch_with_initial_cbz(initial_cbz: Option<PathBuf>) -> eframe::Result<()> {
-    let force_glow = std::env::var("RUSTYNEKO_RENDERER")
-        .map(|val| val.eq_ignore_ascii_case("glow"))
-        .unwrap_or(false);
-    if force_glow {
-        return run_with_renderer(eframe::Renderer::Glow, initial_cbz);
+    use eframe::Renderer::{Glow, Wgpu};
+
+    let renderer = std::env::var("RUSTYNEKO_RENDERER").unwrap_or_default();
+    if renderer.eq_ignore_ascii_case("glow") {
+        return run_with_renderer(Glow, initial_cbz);
     }
 
-    match run_with_renderer(eframe::Renderer::Wgpu, initial_cbz.clone()) {
+    // WGPU probes several graphics backends on Windows, which loads extra driver code.
+    let (primary, fallback) =
+        if cfg!(target_os = "windows") && !renderer.eq_ignore_ascii_case("wgpu") {
+            (Glow, Wgpu)
+        } else {
+            (Wgpu, Glow)
+        };
+    match run_with_renderer(primary, initial_cbz.clone()) {
         Ok(()) => Ok(()),
-        Err(wgpu_err) => {
+        Err(error) => {
             crate::logger::error(format!(
-                "wgpu renderer failed ({wgpu_err}), falling back to glow"
+                "{primary:?} renderer failed ({error}), falling back to {fallback:?}"
             ));
-            run_with_renderer(eframe::Renderer::Glow, initial_cbz)
+            run_with_renderer(fallback, initial_cbz)
         }
     }
 }
@@ -596,6 +600,156 @@ fn style(ctx: &egui::Context) {
 
 type LocalChapterCache = HashMap<PathBuf, (u64, Option<SystemTime>, usize)>;
 
+#[derive(Default)]
+enum MihonCatalogStatus {
+    #[default]
+    Idle,
+    Loading,
+    Loaded(Vec<MihonExtension>),
+    Failed(String),
+}
+
+struct MihonCatalog {
+    open: bool,
+    url: String,
+    query: String,
+    status: MihonCatalogStatus,
+}
+
+impl Default for MihonCatalog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            url: mihon::KEIYOUSHI_INDEX_PB_URL.to_owned(),
+            query: String::new(),
+            status: MihonCatalogStatus::Idle,
+        }
+    }
+}
+
+impl MihonCatalog {
+    fn load(&mut self, tx: &NotifySender) {
+        let url = self.url.trim().to_owned();
+        let tx = tx.clone();
+        self.status = MihonCatalogStatus::Loading;
+        if let Err(error) = thread::Builder::new()
+            .name("mihon-catalog".into())
+            .spawn(move || {
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|runtime| runtime.block_on(mihon::fetch_extension_repo(Some(&url))))
+                    .map_err(|error| format!("{error:#}"));
+                let _ = tx.send(Message::MihonCatalog(result));
+            })
+        {
+            self.status = MihonCatalogStatus::Failed(error.to_string());
+        }
+    }
+
+    fn show(&mut self, ctx: &egui::Context, tx: &NotifySender) {
+        let mut open = self.open;
+        egui::Window::new(text("Extensions Mihon", "Mihon extensions"))
+            .id(egui::Id::new("mihon-catalog"))
+            .open(&mut open)
+            .default_width(620.0)
+            .default_height(440.0)
+            .show(ctx, |ui| {
+                ui.label(text("URL du catalogue", "Catalog URL"));
+                let loading = matches!(self.status, MihonCatalogStatus::Loading);
+                let input = ui.add_enabled(
+                    !loading,
+                    egui::TextEdit::singleline(&mut self.url)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(mihon::KEIYOUSHI_INDEX_PB_URL),
+                );
+                let load_clicked = ui
+                    .add_enabled(
+                        !loading,
+                        egui::Button::new(text("Charger le catalogue", "Load catalog")),
+                    )
+                    .clicked();
+                if !loading && (load_clicked || search_submitted_by_keyboard(&input)) {
+                    self.load(tx);
+                }
+
+                match &self.status {
+                    MihonCatalogStatus::Idle => {}
+                    MihonCatalogStatus::Loading => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(text("Chargement du catalogue…", "Loading catalog…"));
+                        });
+                    }
+                    MihonCatalogStatus::Failed(error) => {
+                        ui.label(localized_format!(
+                            "Impossible de charger le catalogue. {error}",
+                            "Could not load catalog. {error}"
+                        ));
+                    }
+                    MihonCatalogStatus::Loaded(extensions) => {
+                        let filter = ui.add(
+                            egui::TextEdit::singleline(&mut self.query)
+                                .desired_width(f32::INFINITY)
+                                .hint_text(text("Filtrer les extensions…", "Filter extensions…")),
+                        );
+                        let needle = self.query.trim().to_ascii_lowercase();
+                        let matches: Vec<_> = extensions
+                            .iter()
+                            .filter(|ext| ext.matches_query(&needle))
+                            .collect();
+                        if matches.is_empty() {
+                            ui.label(text("Aucune extension trouvée.", "No extensions found."));
+                            return;
+                        }
+                        ui.label(localized_format!(
+                            "{} extension(s) sur {}",
+                            "{} of {} extensions",
+                            matches.len(),
+                            extensions.len()
+                        ));
+
+                        let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
+                        if filter.changed() {
+                            scroll = scroll.vertical_scroll_offset(0.0);
+                        }
+                        let row_height = ui.text_style_height(&egui::TextStyle::Body)
+                            + ui.text_style_height(&egui::TextStyle::Small)
+                            + ui.spacing().item_spacing.y;
+                        scroll.show_rows(ui, row_height, matches.len(), |ui, rows| {
+                            for ext in &matches[rows] {
+                                let compatibility = match ext.native_provider {
+                                    Some(provider) => format!("RustyNeko · {}", provider.label()),
+                                    None => {
+                                        text("Aucun connecteur RustyNeko", "No RustyNeko connector")
+                                            .to_owned()
+                                    }
+                                };
+                                ui.add(
+                                    egui::Label::new(format!(
+                                        "{} · {} · v{}",
+                                        ext.name, ext.lang, ext.version
+                                    ))
+                                    .truncate(),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("{compatibility} · {}", ext.pkg))
+                                            .small()
+                                            .weak(),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                        });
+                    }
+                }
+            });
+        self.open = open;
+    }
+}
+
 struct App {
     rx: Receiver<Message>,
     jobs: Sender<Job>,
@@ -636,6 +790,7 @@ struct App {
     pending_search: Option<u64>,
     search_error: Option<String>,
     hakuneko_bookmarks_path: String,
+    mihon_catalog: MihonCatalog,
     bookmarks_file: String,
     bookmarks_path: PathBuf,
     preferences_path: PathBuf,
@@ -884,7 +1039,7 @@ impl App {
                             .clone()
                     });
                     let _connector_guard = connector_gate.as_ref().map(|gate| gate.lock().unwrap());
-                    if !is_manual && job.provider() != Provider::Kagane {
+                    if !is_manual {
                         thread::sleep(Duration::from_millis(request_delay_ms));
                     }
                     // Release the configuration lock before network work so the
@@ -998,6 +1153,7 @@ impl App {
             pending_search: None,
             search_error: None,
             hakuneko_bookmarks_path: String::new(),
+            mihon_catalog: MihonCatalog::default(),
             bookmarks_file,
             bookmarks_path,
             preferences_path: preferences_file,
@@ -2275,11 +2431,6 @@ impl App {
                 0,
             ),
             ("MangaPill", &mut self.request_delays.mangapill_ms, 900),
-            (
-                text("Kagane (3 req/min min.)", "Kagane (up to 3 requests/min)"),
-                &mut self.request_delays.kagane_ms,
-                20_000,
-            ),
             ("MangaDot", &mut self.request_delays.mangadot_ms, 900),
         ]
         .into_iter()
@@ -2304,9 +2455,12 @@ impl App {
             self.sync_download_preferences_with_status();
         }
         ui.label(
-            RichText::new(text("MangaDex garde un minimum de 1 600 ms. Kagane garde au moins 20 s entre les requêtes conformément au rythme de son extension.", "MangaDex waits at least 1,600 ms between requests. Kagane waits at least 20 seconds to match its extension."))
-                .small()
-                .color(crate::theme::weak_text(ui.visuals())),
+            RichText::new(text(
+                "MangaDex garde un minimum de 1 600 ms.",
+                "MangaDex waits at least 1,600 ms between requests.",
+            ))
+            .small()
+            .color(crate::theme::weak_text(ui.visuals())),
         );
         ui.label(text("Dossier de destination", "Destination folder"));
         let mut directory_sync_result = None;
@@ -2421,6 +2575,12 @@ impl App {
                 }
                 Message::Discovery(source, result) => {
                     self.discoveries[source as usize].finish(result, &source.cache_path());
+                }
+                Message::MihonCatalog(result) => {
+                    self.mihon_catalog.status = match result {
+                        Ok(extensions) => MihonCatalogStatus::Loaded(extensions),
+                        Err(error) => MihonCatalogStatus::Failed(error),
+                    };
                 }
                 Message::Chapters {
                     series_url,
@@ -4012,15 +4172,18 @@ fn dashboard_card_with_cover(
                 let (cover_rect, _) =
                     ui.allocate_exact_size(Vec2::new(54.0, 76.0), egui::Sense::hover());
                 if let Some(uri) = cover_uri {
-                    ui.painter()
-                        .rect_filled(cover_rect, 7.0, ui.visuals().extreme_bg_color);
-                    ui.put(
-                        cover_rect,
-                        egui::Image::new(uri.to_owned())
-                            .fit_to_exact_size(Vec2::new(54.0, 76.0))
-                            .rounding(7.0)
-                            .sense(egui::Sense::hover()),
-                    );
+                    // The image widget loads its texture before checking for clipping.
+                    if ui.is_rect_visible(cover_rect) {
+                        ui.painter()
+                            .rect_filled(cover_rect, 7.0, ui.visuals().extreme_bg_color);
+                        ui.put(
+                            cover_rect,
+                            egui::Image::new(uri.to_owned())
+                                .fit_to_exact_size(Vec2::new(54.0, 76.0))
+                                .rounding(7.0)
+                                .sense(egui::Sense::hover()),
+                        );
+                    }
                 } else {
                     ui.painter()
                         .rect_filled(cover_rect, 7.0, accent.gamma_multiply(0.22));
@@ -4179,6 +4342,8 @@ fn load_notifications(path: &Path) -> Vec<(Series, String)> {
     std::fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .and_then(|entries| decode_saved_series(entries, "/0/provider").ok())
+        .map(|(notifications, _)| notifications)
         .unwrap_or_default()
 }
 
@@ -5483,6 +5648,11 @@ impl eframe::App for App {
                                     );
                                     ui.add_space(12.0);
                                     ui.separator();
+                                    if ui.button(text("Extensions Mihon…", "Mihon extensions…")).clicked() {
+                                        self.mihon_catalog.open = true;
+                                    }
+                                    ui.add_space(12.0);
+                                    ui.separator();
                                     ui.label(
                                         RichText::new(text("Covers locales", "Local covers"))
                                             .strong()
@@ -6636,7 +6806,11 @@ impl eframe::App for App {
             }
         }
         if previous_section == 4 && self.section != 4 {
+            self.mihon_catalog.open = false;
             self.sync_pending_settings();
+        }
+        if self.section == 4 && self.mihon_catalog.open {
+            self.mihon_catalog.show(ctx, &self.local_tx);
         }
         let download_active = self.queue.iter().any(|entry| entry.state.active());
         let now = Instant::now();
@@ -7257,6 +7431,8 @@ fn load_bookmarks(path: &Path) -> Vec<Series> {
     std::fs::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
+        .and_then(|entries| decode_saved_series(entries, "/provider").ok())
+        .map(|(bookmarks, _)| bookmarks)
         .unwrap_or_default()
 }
 fn save_bookmarks(path: &Path, items: &[Series]) {
@@ -7318,12 +7494,15 @@ fn save_bookmarks_to_new_path(current: &[Series], path: &Path) -> Result<Vec<Ser
                 "Could not read the selected file: {error}"
             )
         })?;
-        serde_json::from_slice::<Vec<Series>>(&bytes).map_err(|error| {
-            localized_format!(
-                "Le fichier choisi n’est pas un JSON de favoris valide : {error}",
-                "The selected file is not valid bookmarks JSON: {error}"
-            )
-        })?
+        serde_json::from_slice(&bytes)
+            .and_then(|entries| decode_saved_series::<Series>(entries, "/provider"))
+            .map(|(bookmarks, _)| bookmarks)
+            .map_err(|error| {
+                localized_format!(
+                    "Le fichier choisi n’est pas un JSON de favoris valide : {error}",
+                    "The selected file is not valid bookmarks JSON: {error}"
+                )
+            })?
     } else {
         Vec::new()
     };
@@ -7352,7 +7531,6 @@ struct ImagePageDownload<'a> {
     export_cbz: bool,
     request_delay_ms: u64,
     referer: &'a str,
-    kagane_origin: Option<&'a str>,
 }
 
 async fn download_image_pages(
@@ -7371,7 +7549,6 @@ async fn download_image_pages(
         export_cbz,
         request_delay_ms,
         referer,
-        kagane_origin,
     } = request;
     if pages.is_empty() {
         return Err(text("Aucune page d’image trouvée", "No image pages found").into());
@@ -7399,7 +7576,6 @@ async fn download_image_pages(
     let options = crate::downloader::DownloadOptions {
         provider_label: provider_id,
         referer,
-        origin: kagane_origin,
         user_agent: None,
         delay: Duration::from_millis(request_delay_ms),
         delay_first_page: true,
@@ -8040,24 +8216,6 @@ async fn run_job(
                             latest_id: String::new(),
                         })
                         .collect(),
-                    Provider::Kagane => kagane::search_with_delay(
-                        client,
-                        &query,
-                        32,
-                        Duration::from_millis(request_delay_ms),
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .into_iter()
-                    .map(|manga| Series {
-                        title: manga.title,
-                        url: manga.url.to_string(),
-                        latest: String::new(),
-                        provider,
-                        cover_url: manga.cover_url.map(|url| url.to_string()),
-                        latest_id: String::new(),
-                    })
-                    .collect(),
                 };
                 Ok(Message::Search(id, Ok(out)))
             }
@@ -8124,36 +8282,32 @@ async fn run_job(
                         };
                         mangadex::list_chapters(client, &series_id, lang_opt)
                     }
-                        .await
-                        .map_err(|error| error.to_string())?
-                        .into_iter()
-                        .map(|chapter| {
-                            let chapter_url =
-                                format!("https://mangadex.org/chapter/{}", chapter.id);
-                            let chapter_title = chapter.display_title();
-                            (
-                                Chapter {
-                                    publication_date: chapter
-                                        .published_at
-                                        .as_deref()
-                                        .and_then(parse_chapter_date)
-                                        .or_else(|| {
-                                            chapter
-                                                .readable_at
-                                                .as_deref()
-                                                .and_then(parse_chapter_date)
-                                        }),
-                                    title: chapter_title,
-                                    url: chapter_url,
-                                    downloaded: false,
-                                    provider,
-                                    scanlation_group_id: chapter.scanlation_group_id,
-                                    scanlation_group_name: chapter.scanlation_group_name,
-                                },
-                                chapter.id,
-                            )
-                        })
-                        .collect(),
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .into_iter()
+                    .map(|chapter| {
+                        let chapter_url = format!("https://mangadex.org/chapter/{}", chapter.id);
+                        let chapter_title = chapter.display_title();
+                        (
+                            Chapter {
+                                publication_date: chapter
+                                    .published_at
+                                    .as_deref()
+                                    .and_then(parse_chapter_date)
+                                    .or_else(|| {
+                                        chapter.readable_at.as_deref().and_then(parse_chapter_date)
+                                    }),
+                                title: chapter_title,
+                                url: chapter_url,
+                                downloaded: false,
+                                provider,
+                                scanlation_group_id: chapter.scanlation_group_id,
+                                scanlation_group_name: chapter.scanlation_group_name,
+                            },
+                            chapter.id,
+                        )
+                    })
+                    .collect(),
                     Provider::MangaPill => mangapill::list_chapters(client, &series_url)
                         .await
                         .map_err(|error| error.to_string())?
@@ -8195,29 +8349,6 @@ async fn run_job(
                             )
                         })
                         .collect(),
-                    Provider::Kagane => kagane::list_chapters_with_delay(
-                        client,
-                        &series_url,
-                        Duration::from_millis(request_delay_ms),
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .into_iter()
-                    .map(|chapter| {
-                        (
-                            Chapter {
-                                publication_date: None,
-                                title: chapter.title,
-                                url: chapter.url.to_string(),
-                                downloaded: false,
-                                provider,
-                                scanlation_group_id: None,
-                                scanlation_group_name: None,
-                            },
-                            chapter.id,
-                        )
-                    })
-                    .collect(),
                 };
                 let mut download_index = crate::archive::SeriesDownloadIndex::new(
                     &output_directory,
@@ -8402,14 +8533,23 @@ async fn run_job(
                         let options = crate::downloader::DownloadOptions {
                             provider_label: "WeebCentral",
                             referer: u.as_str(),
-                            origin: None,
                             user_agent: None,
                             delay: Duration::ZERO,
                             delay_first_page: false,
                         };
-                        crate::downloader::download_pages(client, &urls, &dir, &options, |done, total, _| {
-                            let _ = tx.send(Message::DownloadProgress(chapter.clone(), done, total));
-                        })
+                        crate::downloader::download_pages(
+                            client,
+                            &urls,
+                            &dir,
+                            &options,
+                            |done, total, _| {
+                                let _ = tx.send(Message::DownloadProgress(
+                                    chapter.clone(),
+                                    done,
+                                    total,
+                                ));
+                            },
+                        )
                         .await
                         .map_err(|e| e.to_string())?;
                         let saved_path = if export_cbz {
@@ -8462,14 +8602,23 @@ async fn run_job(
                         let options = crate::downloader::DownloadOptions {
                             provider_label: "MangaDex",
                             referer: "",
-                            origin: None,
                             user_agent: Some("RustyNeko/0.1 (native manga client)"),
                             delay: Duration::from_millis(mangadex_page_ms),
                             delay_first_page: true,
                         };
-                        crate::downloader::download_pages(client, &pages, &dir, &options, |done, total, _| {
-                            let _ = tx.send(Message::DownloadProgress(chapter.clone(), done, total));
-                        })
+                        crate::downloader::download_pages(
+                            client,
+                            &pages,
+                            &dir,
+                            &options,
+                            |done, total, _| {
+                                let _ = tx.send(Message::DownloadProgress(
+                                    chapter.clone(),
+                                    done,
+                                    total,
+                                ));
+                            },
+                        )
                         .await
                         .map_err(|error| error.to_string())?;
                         let metadata = serde_json::json!({
@@ -8537,7 +8686,6 @@ async fn run_job(
                                 export_cbz,
                                 request_delay_ms: request_delay_ms.max(900),
                                 referer: u.as_str(),
-                                kagane_origin: None,
                             },
                         )
                         .await?
@@ -8567,43 +8715,6 @@ async fn run_job(
                                 export_cbz,
                                 request_delay_ms: request_delay_ms.max(900),
                                 referer: u.as_str(),
-                                kagane_origin: None,
-                            },
-                        )
-                        .await?
-                    }
-                    Provider::Kagane => {
-                        let chapter_id = provider.chapter_id_from_url(&u).ok_or_else(|| {
-                            text(
-                                "URL de chapitre Kagane invalide",
-                                "Invalid Kagane chapter URL",
-                            )
-                            .to_owned()
-                        })?;
-                        let pages = kagane::page_urls_with_delay(
-                            client,
-                            u.as_str(),
-                            Duration::from_millis(request_delay_ms),
-                        )
-                        .await
-                        .map_err(|error| error.to_string())?;
-                        let origin =
-                            format!("{}://{}", u.scheme(), u.host_str().unwrap_or_default());
-                        download_image_pages(
-                            client,
-                            tx,
-                            ImagePageDownload {
-                                chapter_url: &chapter,
-                                pages: &pages,
-                                output_directory: &output_directory,
-                                series_title: &series_title,
-                                chapter_title: &chapter_title,
-                                chapter_id: &chapter_id,
-                                provider_id: provider.id(),
-                                export_cbz,
-                                request_delay_ms: request_delay_ms.max(20_000),
-                                referer: u.as_str(),
-                                kagane_origin: Some(&origin),
                             },
                         )
                         .await?
@@ -8946,7 +9057,6 @@ mod download_detection_tests {
         assert_eq!(delays.for_provider(Provider::WeebCentral), 2200);
         assert_eq!(delays.for_provider(Provider::MangaDex), 1600);
         assert_eq!(delays.for_provider(Provider::MangaPill), 3500);
-        assert_eq!(delays.for_provider(Provider::Kagane), 20_000);
         assert_eq!(delays.for_provider(Provider::MangaDot), 1200);
         assert_eq!(
             ConnectorDelays::default().for_provider(Provider::WeebCentral),
@@ -8974,7 +9084,6 @@ mod download_detection_tests {
         assert_eq!(delays.for_provider(Provider::WeebCentral), 2400);
         assert_eq!(delays.for_provider(Provider::MangaDex), 2400);
         assert_eq!(delays.for_provider(Provider::MangaPill), 2400);
-        assert_eq!(delays.for_provider(Provider::Kagane), 20_000);
         assert_eq!(delays.for_provider(Provider::MangaDot), 2400);
     }
 
@@ -10195,11 +10304,11 @@ mod download_detection_tests {
         assert!(saved.export_cbz);
         assert_eq!(saved.connector_delays.unwrap().mangadex_ms, 3200);
 
-        app.request_delays.kagane_ms = 24_000;
+        app.request_delays.mangadot_ms = 2_400;
         eframe::App::on_exit(&mut app, None);
-        assert_eq!(app.delay.lock().unwrap().kagane_ms, 24_000);
+        assert_eq!(app.delay.lock().unwrap().mangadot_ms, 2_400);
         let saved = load_preferences_from(&app.preferences_path);
-        assert_eq!(saved.connector_delays.unwrap().kagane_ms, 24_000);
+        assert_eq!(saved.connector_delays.unwrap().mangadot_ms, 2_400);
 
         // 4. Write errors report visibly and leave cbz/delay unsynced so retries still trigger.
         let blocking_file = config_dir.path().join("blocked");

@@ -1,11 +1,9 @@
 //! Image decoding shared by the downloader, desktop reader, PDF exporter and
 //! headless web API.
 //!
-//! The `image` crate covers the common web formats. JPEG XL is different: it is
-//! not supported by `image` at all, yet the Kagane connector requests it by
-//! default. `jxl-oxide` registers a decoder hook with `image`, and pages stored
-//! as `.jxl` are transcoded to WebP so that every consumer (this application,
-//! other CBZ readers, and the browser) can display them.
+//! The `image` crate covers common web formats. For JPEG XL, `jxl-oxide`
+//! registers a decoder hook. JPEG XL pages are transcoded to WebP for
+//! compatibility with CBZ readers and browsers.
 
 use image::{DynamicImage, ExtendedColorType, ImageReader};
 use std::io::Cursor;

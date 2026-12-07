@@ -21,7 +21,6 @@ mod downloader;
 #[cfg(feature = "gui")]
 mod gui;
 mod headless;
-mod kagane;
 #[cfg(feature = "gui")]
 mod locale;
 mod logger;
@@ -152,17 +151,6 @@ async fn search(client: &Client, provider: Provider, query: &str, limit: usize) 
         }
         return Ok(());
     }
-    if provider == Provider::Kagane {
-        let results =
-            kagane::search_with_delay(client, query, limit, Duration::from_secs(20)).await?;
-        for manga in &results {
-            println!("{}\t{}", manga.title, manga.url);
-        }
-        if results.is_empty() {
-            println!("No Kagane results.");
-        }
-        return Ok(());
-    }
     let url = Url::parse_with_params(
         &format!("{BASE}/search/data"),
         &[
@@ -223,15 +211,6 @@ async fn chapters(client: &Client, provider: Provider, series: &str, limit: usiz
         }
         return Ok(());
     }
-    if provider == Provider::Kagane {
-        let chapters =
-            kagane::list_chapters_with_delay(client, series.as_str(), Duration::from_secs(20))
-                .await?;
-        for chapter in chapters.iter().take(limit) {
-            println!("{}\t{}", chapter.title, chapter.url);
-        }
-        return Ok(());
-    }
     let url = series.join(&format!("/series/{series_id}/full-chapter-list"))?;
     let response = client
         .get(url.clone())
@@ -269,9 +248,6 @@ async fn download(
     if provider == Provider::MangaDot {
         return download_mangadot(client, &url, &chapter_id, output, cbz).await;
     }
-    if provider == Provider::Kagane {
-        return download_kagane(client, &url, &chapter_id, output, cbz).await;
-    }
     let mut image_url = url.clone();
     image_url
         .path_segments_mut()
@@ -298,7 +274,6 @@ async fn download(
         &downloader::DownloadOptions {
             provider_label: "WeebCentral",
             referer: url.as_str(),
-            origin: None,
             user_agent: None,
             delay: Duration::from_millis(1_200),
             delay_first_page: false,
@@ -324,41 +299,8 @@ async fn download_mangadot(
         &downloader::DownloadOptions {
             provider_label: "MangaDot",
             referer: chapter_url.as_str(),
-            origin: None,
             user_agent: None,
             delay: Duration::from_millis(1200),
-            delay_first_page: true,
-        },
-    )
-    .await
-}
-
-async fn download_kagane(
-    client: &Client,
-    chapter_url: &Url,
-    chapter_id: &str,
-    output: &Path,
-    cbz: bool,
-) -> Result<()> {
-    let pages =
-        kagane::page_urls_with_delay(client, chapter_url.as_str(), Duration::from_secs(20)).await?;
-    let origin = format!(
-        "{}://{}",
-        chapter_url.scheme(),
-        chapter_url.host_str().unwrap_or_default()
-    );
-    download_connector_pages(
-        client,
-        &pages,
-        output,
-        cbz,
-        chapter_id,
-        &downloader::DownloadOptions {
-            provider_label: "Kagane",
-            referer: chapter_url.as_str(),
-            origin: Some(&origin),
-            user_agent: None,
-            delay: Duration::from_secs(20),
             delay_first_page: true,
         },
     )
@@ -402,7 +344,6 @@ fn provider_delay(provider: Provider) -> Duration {
         Provider::WeebCentral => 2500,
         Provider::MangaDex => 1600,
         Provider::MangaPill | Provider::MangaDot => 1200,
-        Provider::Kagane => 0,
     })
 }
 
@@ -423,7 +364,6 @@ async fn download_mangapill(
         &downloader::DownloadOptions {
             provider_label: "MangaPill",
             referer: chapter_url.as_str(),
-            origin: None,
             user_agent: None,
             delay: Duration::from_millis(1_200),
             delay_first_page: false,
@@ -646,10 +586,8 @@ async fn download_mangadex(
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let args = Args::parse();
-    let client = client()?;
     let command = args.command.unwrap_or({
         #[cfg(feature = "gui")]
         {
@@ -685,7 +623,7 @@ async fn main() -> Result<()> {
                 // window behind while preserving console output for CLI modes.
                 windows_sys::Win32::System::Console::FreeConsole();
             }
-            gui::launch().map_err(|error| anyhow::anyhow!(error.to_string()))?
+            gui::launch().map_err(|error| anyhow::anyhow!(error.to_string()))
         }
         #[cfg(feature = "gui")]
         Command::Read { path } => {
@@ -693,10 +631,22 @@ async fn main() -> Result<()> {
             unsafe {
                 windows_sys::Win32::System::Console::FreeConsole();
             }
-            gui::launch_reader(path).map_err(|error| anyhow::anyhow!(error.to_string()))?
+            gui::launch_reader(path).map_err(|error| anyhow::anyhow!(error.to_string()))
+        }
+        command => run_cli(command),
+    }
+}
+
+#[tokio::main]
+async fn run_cli(command: Command) -> Result<()> {
+    let client = client()?;
+    match command {
+        #[cfg(feature = "gui")]
+        Command::Ui | Command::Read { .. } => {
+            unreachable!("desktop commands run on the main thread")
         }
         Command::Headless { bind } => {
-            headless::serve_with_config(Some(bind), headless::HeadlessConfig::from_env()).await?
+            headless::serve_with_config(Some(bind), headless::HeadlessConfig::from_env()?).await?
         }
         Command::Search {
             query,
@@ -724,19 +674,11 @@ async fn main() -> Result<()> {
             download(&client, provider, &chapter_url, &output, cbz).await?
         }
         Command::MihonRepo { url, query, limit } => {
-            let extensions = mihon::fetch_extension_repo(&client, url.as_deref()).await?;
+            let extensions = mihon::fetch_extension_repo(url.as_deref()).await?;
             let needle = query.as_deref().unwrap_or("").trim().to_ascii_lowercase();
             let filtered = extensions
                 .into_iter()
-                .filter(|ext| {
-                    needle.is_empty()
-                        || ext.name.to_ascii_lowercase().contains(&needle)
-                        || ext.pkg.to_ascii_lowercase().contains(&needle)
-                        || ext
-                            .sources
-                            .iter()
-                            .any(|src| src.name.to_ascii_lowercase().contains(&needle))
-                })
+                .filter(|ext| ext.matches_query(&needle))
                 .take(limit)
                 .collect::<Vec<_>>();
             for ext in &filtered {

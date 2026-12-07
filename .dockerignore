@@ -4,8 +4,15 @@ target
 build
 dist
 cache
+.env
+.env.*
+config/
+downloads/
+native/target/
 *.pem
 *.key
+*.token
+*.secret
 *.log
 src/
 res/

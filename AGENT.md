@@ -20,8 +20,7 @@ downloader.
   1. **WeebCentral** (primary source, HTML + HTMX scraping)
   2. **MangaDex** (official v5 API + `@Home`)
   3. **MangaPill** (HTML scraping based on HaruNeko selectors)
-  4. **Kagane** (`kagane.rs`)
-  5. **MangaDot** (`mangadot.rs`)
+  4. **MangaDot** (`mangadot.rs`)
 - **Mihon / Tachiyomi compatibility** (`mihon.rs`): Pure-Rust reader for
   `index.pb` (Keiyoushi) / `index.min.json` extension repositories and
   `.tachibk` / `.proto.gz` backup import mapped to native RustyNeko providers
@@ -39,7 +38,7 @@ The single `rustyneko` binary exposes multiple modes via `clap`
 | **Desktop GUI** | `cargo run -p rustyneko -- ui` | `gui` (default) | Native `eframe` / `egui` 0.29 UI (library, search, discovery, CBZ downloads, built-in reader, themes). |
 | **Direct CBZ Reader** | `cargo run -p rustyneko -- read <path.cbz>` | `gui` (default) | Opens a `.cbz` archive or chapter directory directly in the lightweight `egui` reader. |
 | **Headless Server** | `cargo run --no-default-features -p rustyneko -- headless --bind 127.0.0.1:8765` | none (`--no-default-features`) | `axum` HTTP server + periodic scheduler + embedded web dashboard and JSON API. |
-| **CLI** | `search`, `chapters`, `download [--cbz]`, `mihon-repo`, `import-tachibk` | none | Terminal commands supporting `--provider weebcentral\|mangadex\|mangapill\|kagane\|mangadot`. |
+| **CLI** | `search`, `chapters`, `download [--cbz]`, `mihon-repo`, `import-tachibk` | none | Terminal commands supporting `--provider weebcentral\|mangadex\|mangapill\|mangadot`. |
 
 ---
 
@@ -62,17 +61,25 @@ with Docker. Use the JSON responses for agent workflows.
 | `GET /api/mihon/extensions` | List Mihon extension repositories |
 | `GET /api/covers/:provider/:id` | Fetch a cached cover image |
 | `DELETE /api/bookmarks/:provider/:id` | Remove a followed series by provider and series ID |
-| `POST /api/check`, `GET /api/check/progress` | Check followed titles / poll the running check |
+| `POST /api/check`, `GET /api/check/progress` | Check followed titles (JSON body `{}` or `{"download":true}`) / poll the running check |
 | `GET /api/downloads` | List chapter downloads in progress with page progress |
 | `GET /api/activity` | Read recent check and download activity |
 | `GET /api/library` | List downloaded CBZ archives |
 | `GET /api/library/pages`, `GET /api/library/page` | Inspect an archive's pages using the series and chapter filenames |
 
-Set `RUSTYNEKO_AUTH_TOKEN` to require authentication on the dashboard and every
-route above. Accepted forms: `Authorization: Bearer <token>`, `X-Auth-Token`,
-the `rustyneko_token` cookie, or a one-time `?token=<token>` link that redirects
-to the same URL with an `HttpOnly` cookie. Without a token the API is open, so
-only bind it to loopback; the server prints a warning when bound elsewhere.
+Set `RUSTYNEKO_AUTH_TOKEN` (or `RUSTYNEKO_AUTH_TOKEN_FILE` for Docker secrets)
+to require authentication on the dashboard and every route above. Accepted
+forms: `Authorization: Bearer <token>`, `X-Auth-Token`, the `rustyneko_token`
+cookie, or a one-time `?token=<token>` link that redirects to the same URL with
+an `HttpOnly; SameSite=Strict` cookie. Without a token the API is open, so only
+bind it to loopback; the server prints a warning when bound elsewhere.
+
+The server accepts only loopback `Host` values by default; add a reverse-proxy
+hostname with `RUSTYNEKO_ALLOWED_HOSTS` (comma-separated). Mutating routes
+require `Content-Type: application/json` (or a binary type for `.tachibk`
+imports) so a cross-site form cannot drive them. Set
+`RUSTYNEKO_COOKIE_SECURE=true` when the dashboard is served over HTTPS.
+`GET /healthz` is public and intended for container health checks.
 
 See the [Docker guide](docs/DOCKER.md) for deployment and API access.
 
@@ -83,11 +90,10 @@ See the [Docker guide](docs/DOCKER.md) for deployment and API access.
 | File | Responsibility |
 | :--- | :--- |
 | `main.rs` | CLI entrypoint (`clap`), `reqwest` client setup, dispatches `ui`, `read`, `headless`, `search`, `chapters`, `download`, `mihon-repo`, `import-tachibk`. |
-| `provider.rs` | `Provider` enum (`WeebCentral`, `MangaDex`, `MangaPill`, `Kagane`, `MangaDot`), strict HTTPS series/chapter URL validation, chapter markers. |
+| `provider.rs` | `Provider` enum (`WeebCentral`, `MangaDex`, `MangaPill`, `MangaDot`), strict HTTPS series/chapter URL validation, chapter markers. |
 | `connector.rs` | Side-effect-free HTML parsers (`scraper`) for **WeebCentral** (`parse_search_results`, `parse_homepage_results`, `parse_chapters`, `parse_image_urls`), anti-bot interstitial detection (`validate_site_response`), magic-byte image extension detection (`image_extension_from_content`). |
 | `mangadex.rs` | MangaDex v5 API client (`search`, `list_chapters`, `chapter_pages` via `@Home`), `429 Retry-After` handling, strict `@Home` host validation (`uploads.mangadex.org`, `*.mangadex.network`), scanlation group preservation. |
 | `mangapill.rs` | **MangaPill** HTML connector (`search`, `list_chapters`, `page_urls`), off-site redirect blocking, anti-bot detection. |
-| `kagane.rs` | **Kagane** connector (`search`, `list_chapters`, `page_urls`), series/chapter UUID validation, verification response detection. |
 | `mangadot.rs` | **MangaDot** connector (`search`, `list_chapters`, `page_urls`), URL validation and chapter parsing. |
 | `archive.rs` | Atomic `.cbz` creation (`publish_cbz` via temporary file + `validate_generated_pages`, `ComicInfo.xml` generation), Windows/POSIX path sanitization (`safe_path_component`), existing download detection (RustyNeko + legacy HakuNeko `Series/Chapter X.cbz` layout). |
 | `downloader.rs` | Shared sequential page downloader (`download_pages`, `DownloadOptions`) with per-page pacing and HTML/empty-page validation, used by CLI, headless server, and desktop UI. JPEG XL pages are transcoded to WebP before being written. |
@@ -117,30 +123,33 @@ See the [Docker guide](docs/DOCKER.md) for deployment and API access.
   - `RUSTYNEKO_*` environment variables:
     - `RUSTYNEKO_DATA_DIR` (container default `/config`)
     - `RUSTYNEKO_DOWNLOAD_DIR` (container default `/downloads` on Linux; the platform download folder under `RustyNeko/` elsewhere)
-    - `RUSTYNEKO_POLL_SECONDS` (`900` in `Dockerfile`/`docker-compose.yml`, `21600` in `HeadlessConfig::from_env`, `0` disables the scheduler)
+    - `RUSTYNEKO_POLL_SECONDS` (`21600` in `Dockerfile`, `docker-compose.yml` and `HeadlessConfig::from_env`, `0` disables the scheduler)
     - `RUSTYNEKO_AUTO_DOWNLOAD` (defaults to `false`)
     - `RUSTYNEKO_EXPORT_CBZ` (`true`/`false`)
     - `RUSTYNEKO_REQUEST_DELAY_MS` (legacy base delay for every connector, default `1200`; MangaDex keeps its 1,600 ms floor)
-    - `RUSTYNEKO_WEEBCENTRAL_DELAY_MS`, `RUSTYNEKO_MANGADEX_DELAY_MS`, `RUSTYNEKO_MANGAPILL_DELAY_MS`, `RUSTYNEKO_KAGANE_DELAY_MS`, `RUSTYNEKO_MANGADOT_DELAY_MS` (per-connector overrides; defaults match the desktop preferences: 2,500 / 1,600 / 1,200 / 20,000 / 1,200 ms)
+    - `RUSTYNEKO_WEEBCENTRAL_DELAY_MS`, `RUSTYNEKO_MANGADEX_DELAY_MS`, `RUSTYNEKO_MANGAPILL_DELAY_MS`, `RUSTYNEKO_MANGADOT_DELAY_MS` (per-connector overrides; defaults match the desktop preferences: 2,500 / 1,600 / 1,200 / 1,200 ms)
     - `RUSTYNEKO_AUTH_TOKEN` (optional shared secret; when unset the API is open and should stay on loopback)
+    - `RUSTYNEKO_AUTH_TOKEN_FILE` (read the token from a Docker secret; takes precedence over `RUSTYNEKO_AUTH_TOKEN`)
+    - `RUSTYNEKO_ALLOWED_HOSTS` (extra comma-separated `Host` values for a reverse proxy)
+    - `RUSTYNEKO_COOKIE_SECURE` (`true` adds the `Secure` flag when served over TLS)
     - `RUSTYNEKO_MANGADEX_LANG` (MangaDex chapter language, default `en`)
     - `RUSTYNEKO_LOG_ENABLED` (`true`/`false`, file logging)
     - `RUSTYNEKO_NAMING_TEMPLATE` (optional download path, e.g. `{series}/Chapitre {number}`; `{number}` extracts the chapter number from its title)
-  - Containerization: `Dockerfile` (multi-stage `rust:1-bookworm` → `debian:bookworm-slim`, non-root user `10001:10001`), `docker-compose.yml`, guide in `docs/DOCKER.md`.
+  - Containerization: `Dockerfile` (multi-stage pinned `rust:1-bookworm` → `debian:bookworm-slim`, non-root user `10001:10001`, `/healthz` healthcheck), hardened `docker-compose.yml` (`read_only`, `cap_drop: ALL`, `no-new-privileges`, tmpfs `/tmp`), guide in `docs/DOCKER.md`.
 
 ---
 
 ## 6. Mandatory Rules & Invariants
 
 1. **No anti-bot / CAPTCHA bypassing**: If a site returns an interstitial (Cloudflare, "Verify you are human", etc.), the request **must stop cleanly** with a clear error (`validate_site_response` / `validate_response`).
-2. **Respectful request pacing**: Requests remain sequential with delays matching the desktop defaults (≥ 2,500 ms for WeebCentral, ≥ 1,600 ms for MangaDex, ≥ 1,200 ms for MangaPill/MangaDot, 20 s for Kagane, honoring `Retry-After` on HTTP 429). `RUSTYNEKO_REQUEST_DELAY_MS` can only raise these floors.
+2. **Respectful request pacing**: Requests remain sequential with delays matching the desktop defaults (≥ 2,500 ms for WeebCentral, ≥ 1,600 ms for MangaDex, ≥ 1,200 ms for MangaPill/MangaDot, honoring `Retry-After` on HTTP 429). `RUSTYNEKO_REQUEST_DELAY_MS` can only raise these floors.
 3. **URL and path safety**:
    - Accept `https://` only and strictly validate allowed hosts per connector (`Provider::from_series_url`, `ensure_at_home_host`).
    - Always sanitize series/chapter names via `archive::safe_path_component` before touching disk.
    - In the headless CBZ API (`headless.rs`), `resolve_cbz_path` rejects `.`, `..`, `/`, `\`, and non-`.cbz` filenames to prevent path traversal outside `download_dir`.
 4. **MangaDex web policy**: Never expose or hotlink MangaDex cover URLs to the web dashboard (`cover_url = None`).
 5. **Atomic writes**: CBZ files are built outside the library (`tempfile`) and validated (`validate_generated_pages`) before `persist`; `bookmarks.json` writes via `.json.tmp` + `sync_all` + `rename`; JSON config/cache files go through `theme::write_config_file` (atomic rename, with a direct-write fallback when the folder denies temp files — e.g. sandboxed launches).
-6. **Decodable pages**: every page written by the downloader must be readable by the reader, the PDF exporter and a browser. JPEG XL (Kagane's default) is transcoded to lossless WebP in `media.rs`; extension whitelists must stay in sync with `media::DECODABLE_EXTENSIONS`.
+6. **Decodable pages**: every page written by the downloader must be readable by the reader, the PDF exporter and a browser. JPEG XL is transcoded to lossless WebP in `media.rs`; extension whitelists must stay in sync with `media::DECODABLE_EXTENSIONS`.
 
 ---
 

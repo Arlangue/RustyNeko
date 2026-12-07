@@ -12,7 +12,6 @@ const MAX_PAGE_RETRIES: u8 = 3;
 pub struct DownloadOptions<'a> {
     pub provider_label: &'a str,
     pub referer: &'a str,
-    pub origin: Option<&'a str>,
     pub user_agent: Option<&'a str>,
     pub delay: Duration,
     pub delay_first_page: bool,
@@ -31,9 +30,6 @@ async fn fetch_page_with_retry(
         let mut request = client.get(page.clone());
         if !options.referer.is_empty() {
             request = request.header(header::REFERER, options.referer);
-        }
-        if let Some(origin) = options.origin {
-            request = request.header(header::ORIGIN, origin);
         }
         if let Some(user_agent) = options.user_agent {
             request = request.header(header::USER_AGENT, user_agent);
@@ -137,9 +133,8 @@ pub async fn download_pages(
                     options.provider_label
                 )
             })?;
-        // Kagane serves JPEG XL by default, a format almost no CBZ consumer can
-        // display. Convert those pages so the archive works everywhere; a
-        // conversion failure keeps the original bytes instead of losing a page.
+        // Convert JPEG XL pages for compatibility with CBZ readers. Keep
+        // the original page if conversion fails.
         let mut transcoded = None;
         if crate::media::needs_transcode(extension) {
             match crate::media::transcode_page(&bytes) {
@@ -178,10 +173,10 @@ mod tests {
     #[test]
     fn redacted_url_strips_query_and_fragment() {
         let url =
-            Url::parse("https://cdn.kagane.moe/original/series/page.jxl?token=secret-token#frag")
+            Url::parse("https://cdn.example.org/original/series/page.jxl?token=secret-token#frag")
                 .unwrap();
         let redacted = redacted_url(&url);
-        assert_eq!(redacted, "https://cdn.kagane.moe/original/series/page.jxl");
+        assert_eq!(redacted, "https://cdn.example.org/original/series/page.jxl");
         assert!(!redacted.contains("secret-token"));
         assert!(!redacted.contains("token="));
     }
@@ -230,7 +225,6 @@ mod tests {
         let options = DownloadOptions {
             provider_label: "MangaDex",
             referer: "",
-            origin: None,
             user_agent: None,
             delay: Duration::ZERO,
             delay_first_page: false,

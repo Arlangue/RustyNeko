@@ -6,7 +6,7 @@
 
 RustyNeko is a native Rust rewrite of the manga library manager and downloader
 inspired by **[HakuNeko](https://github.com/manga-download/hakuneko)**.
-WeebCentral is the default connector. MangaDex, MangaPill, Kagane, and MangaDot
+WeebCentral is the default connector. MangaDex, MangaPill, and MangaDot
 are also available in the desktop app, headless server, and CLI. The project
 focuses on manga. **Agents can control RustyNeko** through the CLI or the
 headless HTTP API.
@@ -56,6 +56,9 @@ source update. Run these commands to build and launch the new version.
 cargo build --locked --release -p rustyneko
 .\target\release\rustyneko.exe ui
 ```
+
+On Windows, the desktop app starts with OpenGL (Glow) to reduce idle memory.
+Set `RUSTYNEKO_RENDERER=wgpu` to try WGPU first when troubleshooting graphics.
 
 Windows downloads from GitHub can trigger a SmartScreen prompt while the file
 or publisher builds reputation. For maintainers with a Windows-trusted
@@ -111,9 +114,11 @@ configuration, switch from English to French, import `hakuneko.bookmarks` and Mi
 `.tachibk` backups, or check source compatibility against the Keiyoushi extension
 catalog (`index.pb`).
 
-Docker checks favorites every 15 minutes by default and shows updates in the
+Docker checks favorites every 6 hours by default and shows updates in the
 dashboard and API. Automatic downloads are off by default in both desktop and
 headless mode. Set `RUSTYNEKO_AUTO_DOWNLOAD=true` to enable them in Docker.
+The published port stays on loopback unless `HOST_BIND_ADDRESS` is changed; set
+`RUSTYNEKO_AUTH_TOKEN` before exposing the dashboard to another machine.
 
 The service binds to `127.0.0.1` by default. Inside a container, use
 `--bind 0.0.0.0:8765` behind an appropriate network and reverse proxy.

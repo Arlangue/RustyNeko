@@ -41,16 +41,18 @@ cached data, and downloads.
 | Compose setting | Default | Effect |
 | --- | --- | --- |
 | `HOST_BIND_ADDRESS` | `127.0.0.1` | Host address that publishes the web port |
-| `RUSTYNEKO_POLL_SECONDS` | `900` | Seconds between update checks. Use `0` for manual checks only |
+| `RUSTYNEKO_POLL_SECONDS` | `21600` | Initial interval, in seconds. Use `0` for manual checks only. The interval saved under Admin takes precedence. |
 | `RUSTYNEKO_AUTO_DOWNLOAD` | `false` | Set to `true` to download new chapters found during checks |
 | `RUSTYNEKO_EXPORT_CBZ` | `true` | Package downloaded chapters as CBZ archives |
 | `RUSTYNEKO_REQUEST_DELAY_MS` | `1200` | Legacy base delay; per-connector variables take precedence |
 | `RUSTYNEKO_WEEBCENTRAL_DELAY_MS` | `2500` | WeebCentral pacing (same default as the desktop app) |
 | `RUSTYNEKO_MANGADEX_DELAY_MS` | `1600` | MangaDex pacing, 1,600 ms floor |
 | `RUSTYNEKO_MANGAPILL_DELAY_MS` | `1200` | MangaPill pacing, 900 ms floor |
-| `RUSTYNEKO_KAGANE_DELAY_MS` | `20000` | Kagane pacing, 20 s floor |
 | `RUSTYNEKO_MANGADOT_DELAY_MS` | `1200` | MangaDot pacing, 900 ms floor |
 | `RUSTYNEKO_AUTH_TOKEN` | unset | Shared secret required by the dashboard and API |
+| `RUSTYNEKO_AUTH_TOKEN_FILE` | unset | Read the token from a file (Docker secret); takes precedence over the variable |
+| `RUSTYNEKO_ALLOWED_HOSTS` | unset | Extra comma-separated `Host` values for a reverse proxy |
+| `RUSTYNEKO_COOKIE_SECURE` | `false` | Add `Secure` to the auth cookie when served over TLS |
 
 The headless server uses the same `RUSTYNEKO_*` environment settings when run
 directly. Set `RUSTYNEKO_DATA_DIR` and `RUSTYNEKO_DOWNLOAD_DIR` to the desired
@@ -60,8 +62,31 @@ directories in that mode. Checks report updates in the web dashboard and
 Without `RUSTYNEKO_AUTH_TOKEN` the HTTP API has no authentication. Keep the
 published port on loopback or use an authenticated reverse proxy with TLS for
 remote access. With a token, open `http://127.0.0.1:8765/?token=<token>` once:
-the server stores an `HttpOnly` cookie and strips the token from the URL.
-Scripts can send `Authorization: Bearer <token>` or `X-Auth-Token: <token>`.
+the server stores an `HttpOnly; SameSite=Strict` cookie and strips the token
+from the URL. Scripts can send `Authorization: Bearer <token>` or
+`X-Auth-Token: <token>`.
+
+The server rejects `Host` values other than `127.0.0.1`, `localhost` and
+`[::1]`. When a reverse proxy forwards a public hostname, add it with
+`RUSTYNEKO_ALLOWED_HOSTS=rustyneko.example.com`. Set
+`RUSTYNEKO_COOKIE_SECURE=true` behind HTTPS. Mutating API routes require a JSON
+or binary `Content-Type`; cross-site HTML forms are rejected.
+
+For Docker secrets, put the token in `./secrets/rustyneko_auth_token`, follow the
+commented `secrets:` block in `docker-compose.yml`, and set
+`RUSTYNEKO_AUTH_TOKEN_FILE=/run/secrets/rustyneko_auth_token` in `.env` instead of
+`RUSTYNEKO_AUTH_TOKEN`. This keeps the secret out of `docker inspect`.
+
+## Container hardening
+
+`docker-compose.yml` runs the service as UID/GID `10001:10001` with a read-only
+root filesystem, a writable 512 MiB `/tmp` tmpfs, all Linux capabilities dropped
+and `no-new-privileges` enabled. Keep `/config` and `/downloads` writable through
+their volume mounts. The image exposes a public `GET /healthz` endpoint and a
+`HEALTHCHECK`; it does not require the API token.
+
+Base images are pinned by digest. Refresh them with Dependabot or
+`docker buildx imagetools inspect` instead of editing tags by hand.
 
 ## Download destinations
 

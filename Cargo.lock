@@ -3275,6 +3275,7 @@ dependencies = [
  "scraper",
  "serde",
  "serde_json",
+ "subtle",
  "tempfile",
  "tokio",
  "tower",
