@@ -26,6 +26,8 @@ use std::{
 const BASE: &str = "https://weebcentral.com";
 const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const DISCOVERY_CARD_LIMIT: usize = 20;
+const SETTINGS_SCROLL_MULTIPLIER: f32 = 3.0;
+const CAROUSEL_CLIP_MARGIN: f32 = 0.5;
 const SEARCH_PROVIDERS: [Provider; 4] = [
     Provider::WeebCentral,
     Provider::MangaDex,
@@ -2985,27 +2987,23 @@ impl App {
                             );
                         } else {
                             let updates = self.chapter_history.clone();
-                            egui::ScrollArea::horizontal()
-                                .id_salt("updates_row")
-                                .show(ui, |ui| {
-                                    dashboard_card_row(ui, |ui| {
-                                        for (series, chapter) in updates.iter().rev().take(20) {
-                                            if dashboard_card_with_cover(
-                                                ui,
-                                                series_cover_uri(series).as_deref(),
-                                                &series.title,
-                                                chapter,
-                                                text("Voir les chapitres", "View chapters"),
-                                            )
-                                            .clicked()
-                                            {
-                                                self.section = 1;
-                                                self.select_series(series.clone());
-                                                self.dismiss_notification(&series.url);
-                                            }
-                                        }
-                                    });
-                                });
+                            dashboard_carousel_scroll(ui, "updates_row", |ui| {
+                                for (series, chapter) in updates.iter().rev().take(20) {
+                                    if dashboard_card_with_cover(
+                                        ui,
+                                        series_cover_uri(series).as_deref(),
+                                        &series.title,
+                                        chapter,
+                                        text("Voir les chapitres", "View chapters"),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.section = 1;
+                                        self.select_series(series.clone());
+                                        self.dismiss_notification(&series.url);
+                                    }
+                                }
+                            });
                         }
 
                         self.discovery_carousel(ui, DiscoverySource::WeebCentral);
@@ -3034,25 +3032,21 @@ impl App {
 
         let mut selected = None;
         if let Some(cache) = &row.cache {
-            egui::ScrollArea::horizontal()
-                .id_salt(("discover_row", provider.id()))
-                .show(ui, |ui| {
-                    dashboard_card_row(ui, |ui| {
-                        for series in cache.series.iter().take(DISCOVERY_CARD_LIMIT) {
-                            if dashboard_card_with_cover(
-                                ui,
-                                series_cover_uri(series).as_deref(),
-                                &series.title,
-                                provider.label(),
-                                text("Ouvrir", "Open"),
-                            )
-                            .clicked()
-                            {
-                                selected = Some(series.clone());
-                            }
-                        }
-                    });
-                });
+            dashboard_carousel_scroll(ui, ("discover_row", provider.id()), |ui| {
+                for series in cache.series.iter().take(DISCOVERY_CARD_LIMIT) {
+                    if dashboard_card_with_cover(
+                        ui,
+                        series_cover_uri(series).as_deref(),
+                        &series.title,
+                        provider.label(),
+                        text("Ouvrir", "Open"),
+                    )
+                    .clicked()
+                    {
+                        selected = Some(series.clone());
+                    }
+                }
+            });
         } else if row.error.is_none() {
             ui.label(if row.pending {
                 text(
@@ -3911,6 +3905,31 @@ fn dashboard_card_row<R>(
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
     ui.horizontal_top(add_contents)
+}
+
+fn dashboard_carousel_scroll(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    ui.scope(|ui| {
+        ui.style_mut().always_scroll_the_only_direction = true;
+        ui.visuals_mut().clip_rect_margin = CAROUSEL_CLIP_MARGIN;
+        egui::ScrollArea::horizontal()
+            .id_salt(id_salt)
+            .show(ui, |ui| dashboard_card_row(ui, add_contents));
+    });
+}
+
+fn apply_settings_scroll_boost(ui: &mut egui::Ui) {
+    if !ui.rect_contains_pointer(ui.clip_rect()) {
+        return;
+    }
+    ui.ctx().input_mut(|input| {
+        if !input.modifiers.ctrl && !input.modifiers.command {
+            input.smooth_scroll_delta.y *= SETTINGS_SCROLL_MULTIPLIER;
+        }
+    });
 }
 
 fn discovery_refresh_button(ui: &mut egui::Ui, pending: bool) -> egui::Response {
@@ -5338,6 +5357,7 @@ impl eframe::App for App {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
+                            apply_settings_scroll_boost(ui);
                             ui.label(RichText::new(text("Préférences", "Settings")).size(24.0).strong());
                             ui.label(
                                 RichText::new(app_version_label())
@@ -9254,6 +9274,198 @@ mod download_detection_tests {
         assert!(card_rects
             .iter()
             .all(|rect| rect.min.y == card_rects[0].min.y));
+    }
+
+    #[test]
+    fn dashboard_carousel_aligns_with_cards_above() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let mut app = App::new();
+        app.section = 0;
+        app.discoveries[DiscoverySource::WeebCentral as usize].cache = Some(DiscoveryCache {
+            fetched_at: SystemTime::now(),
+            series: (0..8)
+                .map(|i| Series {
+                    title: format!("Series {i}"),
+                    url: format!("https://weebcentral.com/series/{i}/S{i}"),
+                    latest: String::new(),
+                    provider: Provider::WeebCentral,
+                    cover_url: None,
+                    latest_id: String::new(),
+                })
+                .collect(),
+        });
+        let mut output = Default::default();
+        for _ in 0..3 {
+            output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(1024.0, 655.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.dashboard(ctx);
+                },
+            );
+        }
+        let header_box = output
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Rect(r)
+                    if r.rect.min.x > 0.0 && r.rect.width() > 900.0 && r.rect.height() > 80.0 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("missing dashboard header box");
+        let carousel_clips: Vec<egui::Rect> = output
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Rect(r)
+                    if (r.rect.width() - 252.0).abs() < 2.0 && r.rect.height() > 80.0 =>
+                {
+                    Some(cs.clip_rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(!carousel_clips.is_empty());
+        for clip in carousel_clips {
+            assert!(
+                (clip.max.x - (header_box.max.x + CAROUSEL_CLIP_MARGIN)).abs() < 0.01,
+                "carousel clip right {} should align with header box right {}",
+                clip.max.x,
+                header_box.max.x
+            );
+        }
+    }
+
+    #[test]
+    fn dashboard_carousel_scrolls_horizontally_with_mouse_wheel() {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let mut app = App::new();
+        app.section = 0;
+        app.discoveries[DiscoverySource::WeebCentral as usize].cache = Some(DiscoveryCache {
+            fetched_at: SystemTime::now(),
+            series: (0..8)
+                .map(|i| Series {
+                    title: format!("Series {i}"),
+                    url: format!("https://weebcentral.com/series/{i}/S{i}"),
+                    latest: String::new(),
+                    provider: Provider::WeebCentral,
+                    cover_url: None,
+                    latest_id: String::new(),
+                })
+                .collect(),
+        });
+
+        let mut render = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(1024.0, 655.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.dashboard(ctx),
+            )
+        };
+
+        let first_card_min_x = |output: &egui::FullOutput| {
+            output
+                .shapes
+                .iter()
+                .find_map(|cs| match &cs.shape {
+                    egui::epaint::Shape::Rect(r)
+                        if (r.rect.width() - 252.0).abs() < 2.0 && r.rect.height() > 80.0 =>
+                    {
+                        Some(r.rect.min.x)
+                    }
+                    _ => None,
+                })
+                .expect("missing carousel card")
+        };
+
+        let initial = render(Vec::new());
+        let initial_x = first_card_min_x(&initial);
+
+        let _ = render(vec![
+            egui::Event::PointerMoved(egui::Pos2::new(120.0, 330.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, -120.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let after = render(Vec::new());
+        let after_x = first_card_min_x(&after);
+        assert!(
+            after_x < initial_x - 20.0,
+            "expected carousel to scroll horizontally (initial_x={initial_x}, after_x={after_x})"
+        );
+    }
+
+    #[test]
+    fn settings_scroll_is_faster_than_default() {
+        let run_scroll = |boost: bool| {
+            let ctx = egui::Context::default();
+            style(&ctx);
+            let mut offset_y = 0.0_f32;
+            for step in 0..3 {
+                let events = if step == 1 {
+                    vec![
+                        egui::Event::PointerMoved(egui::Pos2::new(200.0, 200.0)),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: Vec2::new(0.0, -60.0),
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]
+                } else {
+                    Vec::new()
+                };
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::new(800.0, 400.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let out = egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    if boost {
+                                        apply_settings_scroll_boost(ui);
+                                    }
+                                    ui.allocate_space(Vec2::new(200.0, 2000.0));
+                                });
+                            offset_y = out.state.offset.y;
+                        });
+                    },
+                );
+            }
+            offset_y
+        };
+
+        let normal = run_scroll(false);
+        let boosted = run_scroll(true);
+        assert!(normal > 0.0, "expected normal scroll to move");
+        assert!(
+            boosted >= normal * 2.5,
+            "expected boosted settings scroll ({boosted}) to be much faster than normal ({normal})"
+        );
     }
 
     #[test]
