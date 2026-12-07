@@ -697,6 +697,7 @@ struct App {
     local_scan_in_flight: Arc<AtomicBool>,
     cover_refresh_in_flight: bool,
     missing_covers_cache: Option<(usize, Instant)>,
+    missing_covers_scan: Option<Receiver<usize>>,
     has_event_wakeup: bool,
     reader_progress: ProgressStore,
     progress_path: PathBuf,
@@ -1056,6 +1057,7 @@ impl App {
             local_scan_in_flight: Arc::new(AtomicBool::new(false)),
             cover_refresh_in_flight: false,
             missing_covers_cache: None,
+            missing_covers_scan: None,
             has_event_wakeup: egui_ctx.is_some(),
             progress_path: progress_path(),
             reader_progress: ProgressStore::load(&progress_path()),
@@ -1774,23 +1776,54 @@ impl App {
         }
     }
 
-    fn cached_missing_covers_count(&mut self) -> usize {
+    fn cached_missing_covers_count(&mut self, ctx: &egui::Context) -> Option<usize> {
         const TTL: Duration = Duration::from_secs(3);
-        if let Some((count, updated_at)) = self.missing_covers_cache {
-            if updated_at.elapsed() < TTL {
-                return count;
+        if self.bookmarks.is_empty() {
+            self.missing_covers_cache = None;
+            self.missing_covers_scan = None;
+            return Some(0);
+        }
+        if let Some(scan) = &self.missing_covers_scan {
+            match scan.try_recv() {
+                Ok(count) => {
+                    self.missing_covers_scan = None;
+                    self.missing_covers_cache = Some((count, Instant::now()));
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    return self.missing_covers_cache.map(|(count, _)| count);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.missing_covers_scan = None,
             }
         }
-        let count = self
-            .bookmarks
-            .iter()
-            .filter(|series| {
-                let output_root = self.effective_output_directory(&series.url);
-                !has_series_cover(&series_cover_directory(&output_root, series))
-            })
-            .count();
-        self.missing_covers_cache = Some((count, Instant::now()));
-        count
+        if let Some((count, updated_at)) = self.missing_covers_cache {
+            if updated_at.elapsed() < TTL {
+                return Some(count);
+            }
+        }
+
+        let bookmarks = self.bookmarks.clone();
+        let base = self.output_dir.lock().unwrap().clone();
+        let series_directories = self.series_directories.lock().unwrap().clone();
+        let ctx = ctx.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.missing_covers_scan = Some(receiver);
+        thread::spawn(move || {
+            let count = bookmarks
+                .iter()
+                .filter(|series| {
+                    let output_root = resolve_series_output_directory(
+                        &base,
+                        &series_directories,
+                        Some(&series.url),
+                    );
+                    !has_series_cover(&series_cover_directory(&output_root, series))
+                })
+                .count();
+            if sender.send(count).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+        self.missing_covers_cache.map(|(count, _)| count)
     }
 
     fn refresh_missing_covers(&mut self) {
@@ -2574,6 +2607,7 @@ impl App {
                 } => {
                     self.cover_refresh_in_flight = false;
                     self.missing_covers_cache = None;
+                    self.missing_covers_scan = None;
                     if !paths.is_empty() {
                         for (series_url, cover_path) in paths {
                             if let Some(bookmark) =
@@ -5454,13 +5488,21 @@ impl eframe::App for App {
                                             .strong()
                                             .size(17.0),
                                     );
-                                    let missing_covers = self.cached_missing_covers_count();
+                                    let cover_directory = local_cover_directory();
+                                    let cover_summary = match self.cached_missing_covers_count(ctx) {
+                                        Some(count) => localized_format!(
+                                            "{count} manga(s) sans cover locale · dossier : {}",
+                                            "{count} series missing a local cover · folder: {}",
+                                            cover_directory.display()
+                                        ),
+                                        None => localized_format!(
+                                            "Vérification des covers locales… · dossier : {}",
+                                            "Checking local covers… · folder: {}",
+                                            cover_directory.display()
+                                        ),
+                                    };
                                     ui.label(
-                                        RichText::new(localized_format!(
-                                            "{missing_covers} manga(s) sans cover locale · dossier : {}",
-                                            "{missing_covers} series missing a local cover · folder: {}",
-                                            local_cover_directory().display()
-                                        ))
+                                        RichText::new(cover_summary)
                                         .small()
                                         .color(crate::theme::weak_text(ui.visuals())),
                                     );
@@ -10407,12 +10449,21 @@ mod download_detection_tests {
         app.bookmarks = vec![series];
         *app.output_dir.lock().unwrap() = root.path().to_path_buf();
         app.series_directories.lock().unwrap().clear();
+        let ctx = egui::Context::default();
+        let count_missing_covers = |app: &mut App| {
+            app.missing_covers_cache = None;
+            assert_eq!(app.cached_missing_covers_count(&ctx), None);
+            app.missing_covers_scan
+                .take()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+        };
         let webp = directory.join("cover.webp");
         for name in ["cover", "cover.jpg", "COVER.PNG", "cover.webp"] {
             let existing = directory.join(name);
             std::fs::write(&existing, b"original image").unwrap();
-            app.missing_covers_cache = None;
-            assert_eq!(app.cached_missing_covers_count(), 0, "{name}");
+            assert_eq!(count_missing_covers(&mut app), 0, "{name}");
             app.refresh_missing_covers();
             assert!(requests.try_recv().is_err(), "{name}");
             copy_cover_to_series_folder(&cached_cover, &directory).unwrap();
@@ -10422,8 +10473,7 @@ mod download_detection_tests {
         }
 
         std::fs::write(directory.join("cover.json"), b"{}").unwrap();
-        app.missing_covers_cache = None;
-        assert_eq!(app.cached_missing_covers_count(), 1);
+        assert_eq!(count_missing_covers(&mut app), 1);
         app.refresh_missing_covers();
         assert!(matches!(requests.try_recv(), Ok(Job::RefreshCovers { .. })));
         copy_cover_to_series_folder(&cached_cover, &directory).unwrap();
