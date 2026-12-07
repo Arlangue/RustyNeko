@@ -150,6 +150,9 @@ fn parse_chapter_date(value: &str) -> Option<chrono::NaiveDate> {
 }
 const CHAPTER_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const CHAPTER_CACHE_CAPACITY: usize = 64;
+/// Number of releases kept in `new-chapters.json` after they have been read or
+/// downloaded. Pending notifications live in `pending-chapters.json`.
+const NOTIFICATION_HISTORY_LIMIT: usize = 20;
 const CHAPTER_ACTION_BUTTON_SIZE: [f32; 2] = [108.0, 30.0];
 
 struct CachedChapters {
@@ -668,8 +671,13 @@ struct App {
     setup_completed: bool,
     needs_setup: bool,
     setup_error: Option<String>,
+    /// Pending (undownloaded) releases. Backed by `pending-chapters.json`.
     new_chapters: Vec<(Series, String)>,
-    dashboard_new_chapters: Vec<(Series, String)>,
+    /// Last released chapters, retained after download and read. Backed by
+    /// `new-chapters.json`.
+    chapter_history: Vec<(Series, String)>,
+    notifications_path: PathBuf,
+    pending_notifications_path: PathBuf,
     reader: Option<ReaderState>,
     reader_image_uris: Vec<String>,
     reader_fit_mode: FitMode,
@@ -923,9 +931,13 @@ impl App {
         {
             save_bookmarks(&bookmarks_path, &bookmarks);
         }
-        let mut new_chapters = load_notifications();
+        let mut chapter_history = load_notifications(&notifications_path());
+        retain_followed_notifications(&mut chapter_history, &bookmarks);
+        let pending_notifications_path = pending_notifications_path();
+        let mut new_chapters =
+            load_pending_notifications(&pending_notifications_path, &chapter_history);
         retain_followed_notifications(&mut new_chapters, &bookmarks);
-        let dashboard_new_chapters = new_chapters.clone();
+        let notifications_path = notifications_path();
         let notifications_state_path = notifications_state_path();
         let notifications_unread =
             load_notifications_unread(&notifications_state_path, !new_chapters.is_empty())
@@ -1022,7 +1034,9 @@ impl App {
             needs_setup,
             setup_error: None,
             new_chapters,
-            dashboard_new_chapters,
+            chapter_history,
+            notifications_path,
+            pending_notifications_path,
             reader: None,
             reader_image_uris: Vec::new(),
             reader_fit_mode: preferences.reader_fit_mode,
@@ -1503,6 +1517,7 @@ impl App {
             return;
         };
         let mut notification_changed;
+        let mut history_changed = false;
         let notification_added;
         let mut bookmark_changed = false;
         let mut download = None;
@@ -1516,24 +1531,47 @@ impl App {
             let has_missing_chapters = detail.is_some();
             notification_changed =
                 update_series_notification(&mut self.new_chapters, bookmark, detail.clone());
-            if self.new_chapters.len() > 20 {
-                let excess = self.new_chapters.len() - 20;
-                self.new_chapters.drain(..excess);
+            if cap_notifications(&mut self.new_chapters) {
                 notification_changed = true;
             }
-            if has_missing_chapters {
-                update_series_notification(&mut self.dashboard_new_chapters, bookmark, detail);
-                if self.dashboard_new_chapters.len() > 20 {
-                    let excess = self.dashboard_new_chapters.len() - 20;
-                    self.dashboard_new_chapters.drain(..excess);
+            // History keeps the individual releases even after they are
+            // downloaded or read, so `new-chapters.json` still lists the latest
+            // chapters. `missing` is newest-first; store oldest-first so the
+            // 20-entry cap drops the oldest releases.
+            for chapter in missing.iter().rev() {
+                let already_recorded = self
+                    .chapter_history
+                    .iter()
+                    .any(|(series, title)| series.url == bookmark.url && *title == chapter.title);
+                if !already_recorded {
+                    self.chapter_history
+                        .push((bookmark.clone(), chapter.title.clone()));
+                    history_changed = true;
                 }
+            }
+            if cap_notifications(&mut self.chapter_history) {
+                history_changed = true;
             }
             notification_added = notification_changed && has_missing_chapters;
             if notification_changed {
-                if let Err(error) = save_notifications(&self.new_chapters) {
+                if let Err(error) =
+                    save_pending_notifications(&self.pending_notifications_path, &self.new_chapters)
+                {
                     let msg = localized_format!(
                         "Impossible d’enregistrer les nouveautés : {error}",
                         "Could not save new chapters: {error}"
+                    );
+                    eprintln!("{msg}");
+                    crate::logger::error(&msg);
+                }
+            }
+            if history_changed {
+                if let Err(error) =
+                    save_notifications(&self.notifications_path, &self.chapter_history)
+                {
+                    let msg = localized_format!(
+                        "Impossible d’enregistrer l’historique des chapitres : {error}",
+                        "Could not save chapter history: {error}"
                     );
                     eprintln!("{msg}");
                     crate::logger::error(&msg);
@@ -1571,7 +1609,9 @@ impl App {
 
     fn dismiss_notification(&mut self, url: &str) {
         self.new_chapters.retain(|(series, _)| series.url != url);
-        if let Err(error) = save_notifications(&self.new_chapters) {
+        if let Err(error) =
+            save_pending_notifications(&self.pending_notifications_path, &self.new_chapters)
+        {
             let msg = localized_format!(
                 "Impossible d’enregistrer les nouveautés : {error}",
                 "Could not save new chapters: {error}"
@@ -1581,6 +1621,21 @@ impl App {
         }
         if self.new_chapters.is_empty() {
             self.set_notifications_unread(false);
+        }
+    }
+
+    /// Removes a series from both the pending list and the retained history,
+    /// for example when the user stops following it.
+    fn forget_series_notifications(&mut self, url: &str) {
+        self.dismiss_notification(url);
+        self.chapter_history.retain(|(series, _)| series.url != url);
+        if let Err(error) = save_notifications(&self.notifications_path, &self.chapter_history) {
+            let msg = localized_format!(
+                "Impossible d’enregistrer l’historique des chapitres : {error}",
+                "Could not save chapter history: {error}"
+            );
+            eprintln!("{msg}");
+            crate::logger::error(&msg);
         }
     }
 
@@ -2885,8 +2940,8 @@ impl App {
                             });
 
                         ui.add_space(12.0);
-                        ui.heading(text("Nouveaux chapitres", "New chapters"));
-                        if self.dashboard_new_chapters.is_empty() {
+                        ui.heading(text("Derniers chapitres", "Latest chapters"));
+                        if self.chapter_history.is_empty() {
                             dashboard_placeholder(
                                 ui,
                                 text("Aucune nouveauté affichée", "No updates to display"),
@@ -2896,7 +2951,7 @@ impl App {
                                 ),
                             );
                         } else {
-                            let updates = self.dashboard_new_chapters.clone();
+                            let updates = self.chapter_history.clone();
                             egui::ScrollArea::horizontal()
                                 .id_salt("updates_row")
                                 .show(ui, |ui| {
@@ -4079,12 +4134,30 @@ fn write_pretty_json(path: &Path, value: &(impl Serialize + ?Sized)) -> anyhow::
     Ok(())
 }
 
-fn load_notifications() -> Vec<(Series, String)> {
-    let path = data_path().with_file_name("new-chapters.json");
+fn notifications_path() -> PathBuf {
+    data_path().with_file_name("new-chapters.json")
+}
+
+fn pending_notifications_path() -> PathBuf {
+    data_path().with_file_name("pending-chapters.json")
+}
+
+fn load_notifications(path: &Path) -> Vec<(Series, String)> {
     std::fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
+}
+
+/// Loads the pending notification list. On the first run after the history
+/// split, `pending-chapters.json` does not exist yet: seed it from the existing
+/// history so no undownloaded release is forgotten.
+fn load_pending_notifications(path: &Path, history: &[(Series, String)]) -> Vec<(Series, String)> {
+    if path.exists() {
+        load_notifications(path)
+    } else {
+        history.to_vec()
+    }
 }
 
 fn retain_followed_notifications(notices: &mut Vec<(Series, String)>, bookmarks: &[Series]) {
@@ -4093,12 +4166,28 @@ fn retain_followed_notifications(notices: &mut Vec<(Series, String)>, bookmarks:
     notices.retain(|(series, _)| followed.contains(series.url.as_str()));
 }
 
-fn save_notifications(notifications: &[(Series, String)]) -> anyhow::Result<()> {
-    let start = notifications.len().saturating_sub(20);
-    write_pretty_json(
-        &data_path().with_file_name("new-chapters.json"),
-        &notifications[start..],
-    )
+fn cap_notifications(notifications: &mut Vec<(Series, String)>) -> bool {
+    if notifications.len() > NOTIFICATION_HISTORY_LIMIT {
+        let excess = notifications.len() - NOTIFICATION_HISTORY_LIMIT;
+        notifications.drain(..excess);
+        true
+    } else {
+        false
+    }
+}
+
+fn save_notifications(path: &Path, notifications: &[(Series, String)]) -> anyhow::Result<()> {
+    let start = notifications
+        .len()
+        .saturating_sub(NOTIFICATION_HISTORY_LIMIT);
+    write_pretty_json(path, &notifications[start..])
+}
+
+fn save_pending_notifications(
+    path: &Path,
+    notifications: &[(Series, String)],
+) -> anyhow::Result<()> {
+    save_notifications(path, notifications)
 }
 
 fn notifications_state_path() -> PathBuf {
@@ -6190,7 +6279,7 @@ impl eframe::App for App {
                                 if action.remove {
                                     self.bookmarks.retain(|entry| entry.url != item.url);
                                     save_bookmarks(&self.bookmarks_path, &self.bookmarks);
-                                    self.dismiss_notification(&item.url);
+                                    self.forget_series_notifications(&item.url);
                                 }
                                 if action.change_folder {
                                     let initial_dir = self.effective_output_directory(&item.url);
@@ -9353,6 +9442,11 @@ mod download_detection_tests {
                 .auto_download
         );
         let mut app = App::new();
+        let directory = tempfile::tempdir().unwrap();
+        app.notifications_path = directory.path().join("new-chapters.json");
+        app.pending_notifications_path = directory.path().join("pending-chapters.json");
+        app.chapter_history.clear();
+        app.new_chapters.clear();
         let (jobs, queued) = mpsc::channel();
         app.download_jobs = jobs;
         app.queue.clear();
@@ -9394,6 +9488,70 @@ mod download_detection_tests {
                 })
                 .collect::<Vec<_>>(),
             ["Chapter 3", "Chapter 5"]
+        );
+    }
+
+    #[test]
+    fn downloaded_chapters_stay_in_history_but_leave_pending_notifications() {
+        let mut app = App::new();
+        let directory = tempfile::tempdir().unwrap();
+        app.notifications_path = directory.path().join("new-chapters.json");
+        app.pending_notifications_path = directory.path().join("pending-chapters.json");
+        app.chapter_history.clear();
+        app.new_chapters.clear();
+        let series = Series {
+            title: "Test series".into(),
+            url: "https://weebcentral.com/series/01ABC".into(),
+            latest: "Chapter 1".into(),
+            provider: Provider::WeebCentral,
+            cover_url: None,
+            latest_id: "1".into(),
+        };
+        let chapter = |id: &str, downloaded| Chapter {
+            publication_date: None,
+            title: format!("Chapter {id}"),
+            url: format!("https://weebcentral.com/chapters/{id}"),
+            downloaded,
+            provider: Provider::WeebCentral,
+            scanlation_group_id: None,
+            scanlation_group_name: None,
+        };
+        let chapters = [chapter("3", false), chapter("2", false), chapter("1", true)];
+        app.bookmarks = vec![series.clone()];
+
+        app.record_new_chapters(&series.url, &chapters);
+        assert_eq!(app.new_chapters.len(), 1);
+        assert_eq!(
+            app.chapter_history
+                .iter()
+                .map(|(_, chapter)| chapter.as_str())
+                .collect::<Vec<_>>(),
+            ["Chapter 2", "Chapter 3"]
+        );
+        let saved: Vec<(Series, String)> =
+            serde_json::from_slice(&std::fs::read(&app.notifications_path).unwrap()).unwrap();
+        assert_eq!(
+            saved
+                .iter()
+                .map(|(_, chapter)| chapter.as_str())
+                .collect::<Vec<_>>(),
+            ["Chapter 2", "Chapter 3"]
+        );
+
+        // Simulate the end of the download: the chapter is now local and the
+        // pending entry is cleared, but the history file keeps the releases.
+        let downloaded = [chapter("3", true), chapter("2", true), chapter("1", true)];
+        app.record_new_chapters(&series.url, &downloaded);
+        assert!(app.new_chapters.is_empty());
+        assert_eq!(app.chapter_history.len(), 2);
+        let saved: Vec<(Series, String)> =
+            serde_json::from_slice(&std::fs::read(&app.notifications_path).unwrap()).unwrap();
+        assert_eq!(
+            saved
+                .iter()
+                .map(|(_, chapter)| chapter.as_str())
+                .collect::<Vec<_>>(),
+            ["Chapter 2", "Chapter 3"]
         );
     }
 

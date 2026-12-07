@@ -43,26 +43,45 @@ jobs:
       - name: Build Windows desktop executable
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         shell: pwsh
+        run: |
+          cargo build --locked --release -p rustyneko
+          if ($LASTEXITCODE -ne 0) {
+            throw "Windows release build failed"
+          }
+          Copy-Item target/release/rustyneko.exe RustyNeko-windows-x86_64.exe
+      - name: Sign and verify Windows desktop executable
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        shell: pwsh
         env:
           WINDOWS_CODESIGN_PFX: ${{ secrets.WINDOWS_CODESIGN_PFX }}
           WINDOWS_CODESIGN_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PASSWORD }}
         run: |
-          cargo build --locked --release -p rustyneko
-          Copy-Item target/release/rustyneko.exe RustyNeko-windows-x86_64.exe
+          if (-not $env:WINDOWS_CODESIGN_PFX) {
+            Write-Output "::warning::WINDOWS_CODESIGN_PFX is not set. The Windows executable will be published unsigned and may trigger SmartScreen."
+            return
+          }
           $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
             Sort-Object FullName -Descending |
             Select-Object -First 1 -ExpandProperty FullName
           if (-not $signtool) {
             throw "signtool.exe not found on runner"
           }
-          if ($env:WINDOWS_CODESIGN_PFX) {
-            $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+          $executable = "RustyNeko-windows-x86_64.exe"
+          $pfxPath = Join-Path $env:RUNNER_TEMP "rustyneko-codesign.pfx"
+          try {
             [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CODESIGN_PFX))
-            & $signtool sign /f $pfxPath /p $env:WINDOWS_CODESIGN_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 RustyNeko-windows-x86_64.exe
-            Remove-Item $pfxPath -Force
-          } else {
-            $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Arlangue" -CertStoreLocation "Cert:\CurrentUser\My" -NotAfter (Get-Date).AddYears(3)
-            & $signtool sign /sha1 $cert.Thumbprint /s My /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 RustyNeko-windows-x86_64.exe
+            & $signtool sign /f $pfxPath /p $env:WINDOWS_CODESIGN_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $executable
+            if ($LASTEXITCODE -ne 0) {
+              throw "Windows code signing failed (SignTool exit code $LASTEXITCODE)"
+            }
+          } finally {
+            if (Test-Path -LiteralPath $pfxPath) {
+              Remove-Item -LiteralPath $pfxPath -Force
+            }
+          }
+          & $signtool verify /pa /tw $executable
+          if ($LASTEXITCODE -ne 0) {
+            throw "Windows signature or timestamp verification failed (SignTool exit code $LASTEXITCODE)"
           }
       - name: Upload Windows desktop executable
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'

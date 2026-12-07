@@ -57,6 +57,15 @@ cargo build --locked --release -p rustyneko
 .\target\release\rustyneko.exe ui
 ```
 
+Windows downloads from GitHub can trigger a SmartScreen prompt while the file
+or publisher builds reputation. For maintainers with a Windows-trusted
+code-signing PFX, set the GitHub Actions secrets `WINDOWS_CODESIGN_PFX` (the
+base64-encoded PFX) and `WINDOWS_CODESIGN_PASSWORD`. The workflow signs and
+verifies the timestamped executable before uploading it. If the PFX secret is
+absent, the workflow reports that the executable is published unsigned.
+[Microsoft's SmartScreen reputation guide](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)
+explains when signed releases can still show a prompt.
+
 Both desktop and headless downloads organize files per series:
 `mangas/Made in Abyss/Chapter 35.cbz`. When CBZ export is enabled, pages are staged
 outside the library before publishing the archive. When CBZ export is disabled,
