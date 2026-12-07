@@ -157,7 +157,6 @@ jobs:
         with:
           name: rustyneko-linux-x86_64
           path: rustyneko-linux-x86_64.tar.gz
-          compression-level: 0
           if-no-files-found: error
       - name: Upload Linux headless executable
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
@@ -165,7 +164,6 @@ jobs:
         with:
           name: rustyneko-headless-linux-x86_64
           path: rustyneko-headless-linux-x86_64.tar.gz
-          compression-level: 0
           if-no-files-found: error
       - name: Upload Docker image
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
@@ -173,7 +171,6 @@ jobs:
         with:
           name: rustyneko-docker-linux-amd64
           path: rustyneko-docker-linux-amd64.tar.gz
-          compression-level: 0
           if-no-files-found: error
 
   publish-latest-release:
@@ -185,9 +182,26 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - name: Download Windows desktop artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          path: artifacts
+          name: rustyneko-windows-x86_64
+          path: artifacts/rustyneko-windows-x86_64
+      - name: Download Linux desktop artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: rustyneko-linux-x86_64
+          path: artifacts/rustyneko-linux-x86_64
+      - name: Download Linux headless artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: rustyneko-headless-linux-x86_64
+          path: artifacts/rustyneko-headless-linux-x86_64
+      - name: Download Docker image artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: rustyneko-docker-linux-amd64
+          path: artifacts/rustyneko-docker-linux-amd64
       - name: Update rolling latest release
         env:
           GH_TOKEN: ${{ github.token }}
