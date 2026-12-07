@@ -696,8 +696,10 @@ struct App {
     anilist: crate::anilist::AniListConfig,
     anilist_auth: Option<crate::anilist::AuthSession>,
     anilist_pending: bool,
+    anilist_waiting_for_browser: bool,
     anilist_viewer: Option<crate::anilist::Viewer>,
     anilist_manual: String,
+    anilist_show_token: bool,
     anilist_message: Option<(bool, String)>,
 }
 
@@ -1044,8 +1046,10 @@ impl App {
             anilist: crate::anilist::AniListConfig::load(),
             anilist_auth: None,
             anilist_pending: false,
+            anilist_waiting_for_browser: false,
             anilist_viewer: None,
             anilist_manual: String::new(),
+            anilist_show_token: false,
             anilist_message: None,
         };
         if !app.needs_setup && app.has_event_wakeup && app.auto_download {
@@ -2676,6 +2680,7 @@ impl App {
                 self.anilist = auth.config;
                 self.anilist_viewer = Some(auth.viewer.clone());
                 self.anilist_pending = false;
+                self.anilist_waiting_for_browser = false;
                 self.anilist_auth = None;
                 self.anilist_manual.clear();
                 self.anilist_message = Some((
@@ -2689,11 +2694,13 @@ impl App {
             }
             Some(Ok(Err(error))) => {
                 self.anilist_pending = false;
+                self.anilist_waiting_for_browser = false;
                 self.anilist_auth = None;
                 self.anilist_message = Some((false, error));
             }
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
                 self.anilist_pending = false;
+                self.anilist_waiting_for_browser = false;
                 self.anilist_auth = None;
                 self.anilist_message = Some((
                     false,
@@ -2720,7 +2727,10 @@ impl App {
                 self.anilist_message = None;
                 ctx.request_repaint();
             }
-            Err(error) => self.anilist_message = Some((false, error)),
+            Err(error) => {
+                self.anilist_waiting_for_browser = false;
+                self.anilist_message = Some((false, error));
+            }
         }
     }
 
@@ -2731,6 +2741,9 @@ impl App {
             return;
         }
         let receiver = crate::anilist::spawn_oauth(config);
+        if receiver.is_ok() {
+            self.anilist_waiting_for_browser = true;
+        }
         self.start_anilist_auth(ctx, receiver);
     }
 
@@ -2738,6 +2751,7 @@ impl App {
         let config = self.anilist.normalized();
         let value = self.anilist_manual.clone();
         let receiver = crate::anilist::spawn_manual(config, value);
+        self.anilist_waiting_for_browser = false;
         self.start_anilist_auth(ctx, receiver);
     }
 
@@ -2745,6 +2759,7 @@ impl App {
         let config = self.anilist.normalized();
         let token = config.access_token.clone();
         let receiver = crate::anilist::spawn_manual(config, token);
+        self.anilist_waiting_for_browser = false;
         self.start_anilist_auth(ctx, receiver);
     }
 
@@ -2753,6 +2768,7 @@ impl App {
             session.cancel();
         }
         self.anilist_pending = false;
+        self.anilist_waiting_for_browser = false;
         self.anilist_message = Some((
             true,
             text("Connexion AniList annulée", "AniList sign-in cancelled").to_owned(),
@@ -2762,6 +2778,7 @@ impl App {
     fn disconnect_anilist(&mut self) {
         self.anilist.access_token.clear();
         self.anilist_viewer = None;
+        self.anilist_waiting_for_browser = false;
         match self.anilist.save() {
             Ok(()) => {
                 self.anilist_message = Some((
@@ -5598,32 +5615,45 @@ impl eframe::App for App {
                                     );
                                     ui.add_space(8.0);
                                     if self.anilist_pending {
-                                        ui.label(
-                                            RichText::new(text(
-                                                "Autorise RustyNeko dans la page AniList ouverte dans ton navigateur, puis reviens ici.",
-                                                "Authorize RustyNeko on the AniList page opened in your browser, then come back here.",
-                                            ))
-                                            .small()
-                                            .color(crate::theme::weak_text(ui.visuals())),
-                                        );
-                                        ui.horizontal_wrapped(|ui| {
-                                            if ui
-                                                .button(text(
-                                                    "Rouvrir la page AniList",
-                                                    "Reopen the AniList page",
+                                        if self.anilist_waiting_for_browser {
+                                            ui.label(
+                                                RichText::new(text(
+                                                    "Autorise RustyNeko dans la page AniList ouverte dans ton navigateur, puis reviens ici.",
+                                                    "Authorize RustyNeko on the AniList page opened in your browser, then come back here.",
                                                 ))
-                                                .clicked()
-                                            {
-                                                if let Ok(url) = crate::anilist::authorize_url(
-                                                    &self.anilist.normalized(),
-                                                ) {
-                                                    let _ = crate::anilist::open_url(&url);
+                                                .small()
+                                                .color(crate::theme::weak_text(ui.visuals())),
+                                            );
+                                            ui.horizontal_wrapped(|ui| {
+                                                if ui
+                                                    .button(text(
+                                                        "Rouvrir la page AniList",
+                                                        "Reopen the AniList page",
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    if let Ok(url) = crate::anilist::authorize_url(
+                                                        &self.anilist.normalized(),
+                                                    ) {
+                                                        let _ = crate::anilist::open_url(&url);
+                                                    }
                                                 }
-                                            }
-                                            if ui.button(text("Annuler", "Cancel")).clicked() {
-                                                self.cancel_anilist();
-                                            }
-                                        });
+                                                if ui
+                                                    .button(text("Annuler", "Cancel"))
+                                                    .clicked()
+                                                {
+                                                    self.cancel_anilist();
+                                                }
+                                            });
+                                        } else {
+                                            ui.horizontal(|ui| {
+                                                ui.spinner();
+                                                ui.label(text(
+                                                    "Vérification du jeton auprès d’AniList…",
+                                                    "Validating the token with AniList…",
+                                                ));
+                                            });
+                                        }
                                     } else if self.anilist.is_connected() {
                                         if let Some(viewer) = &self.anilist_viewer {
                                             ui.label(
@@ -5656,50 +5686,93 @@ impl eframe::App for App {
                                                 self.disconnect_anilist();
                                             }
                                         });
-                                    } else if configured {
-                                        ui.label(
-                                            RichText::new(text(
-                                                "Un clic ouvre AniList dans ton navigateur : autorise RustyNeko, puis reviens ici.",
-                                                "One click opens AniList in your browser: authorize RustyNeko, then come back here.",
-                                            ))
-                                            .small()
-                                            .color(crate::theme::weak_text(ui.visuals())),
-                                        );
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(text(
-                                                        "Se connecter avec AniList",
-                                                        "Sign in with AniList",
-                                                    ))
-                                                    .strong(),
-                                                )
-                                                .min_size(Vec2::new(220.0, 32.0)),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.connect_anilist(ctx);
-                                        }
+                                        egui::CollapsingHeader::new(text(
+                                            "Changer de jeton",
+                                            "Change token",
+                                        ))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.anilist_manual,
+                                                    )
+                                                    .password(!self.anilist_show_token)
+                                                    .desired_width(360.0)
+                                                    .hint_text("eyJ…"),
+                                                );
+                                                ui.checkbox(
+                                                    &mut self.anilist_show_token,
+                                                    text("Afficher", "Show"),
+                                                );
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.anilist_manual.trim().is_empty(),
+                                                        egui::Button::new(text(
+                                                            "Utiliser ce jeton",
+                                                            "Use this token",
+                                                        )),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.submit_anilist_manual(ctx);
+                                                }
+                                            });
+                                        });
                                     } else {
                                         ui.label(
                                             RichText::new(text(
-                                                "Crée une application AniList gratuite, puis colle son identifiant et son secret ci-dessous.",
-                                                "Create a free AniList application, then paste its ID and secret below.",
+                                                "Jeton d’accès AniList",
+                                                "AniList access token",
+                                            ))
+                                            .strong(),
+                                        );
+                                        ui.label(
+                                            RichText::new(text(
+                                                "Colle ton jeton (il commence généralement par « eyJ… »). RustyNeko le vérifie puis l’enregistre localement.",
+                                                "Paste your token (usually starts with “eyJ…”). RustyNeko validates it and stores it locally.",
                                             ))
                                             .small()
                                             .color(crate::theme::weak_text(ui.visuals())),
                                         );
-                                        if ui
-                                            .button(text(
-                                                "Créer une application AniList",
-                                                "Create an AniList application",
-                                            ))
-                                            .clicked()
-                                        {
-                                            let _ = crate::anilist::open_url(
-                                                crate::anilist::DEVELOPER_URL,
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.anilist_manual,
+                                                )
+                                                .password(!self.anilist_show_token)
+                                                .desired_width(360.0)
+                                                .hint_text("eyJ…"),
                                             );
-                                        }
+                                            ui.checkbox(
+                                                &mut self.anilist_show_token,
+                                                text("Afficher", "Show"),
+                                            );
+                                            if ui
+                                                .add_enabled(
+                                                    !self.anilist_manual.trim().is_empty(),
+                                                    egui::Button::new(
+                                                        RichText::new(text(
+                                                            "Se connecter avec ce jeton",
+                                                            "Sign in with this token",
+                                                        ))
+                                                        .strong(),
+                                                    ),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.submit_anilist_manual(ctx);
+                                            }
+                                        });
+                                        ui.label(
+                                            RichText::new(localized_format!(
+                                                "Astuce : avec l’URL de redirection « {} », AniList affiche un jeton à copier ici.",
+                                                "Tip: with the “{}” redirect URL, AniList displays a token you can paste here.",
+                                                crate::anilist::PIN_REDIRECT_URI
+                                            ))
+                                            .small()
+                                            .color(crate::theme::weak_text(ui.visuals())),
+                                        );
                                     }
                                     if let Some((success, message)) = &self.anilist_message {
                                         let color = if *success {
@@ -5710,6 +5783,66 @@ impl eframe::App for App {
                                         ui.label(RichText::new(message).small().color(color));
                                     }
                                     ui.add_space(6.0);
+                                    egui::CollapsingHeader::new(text(
+                                        "Connexion par navigateur (OAuth)",
+                                        "Browser sign-in (OAuth)",
+                                    ))
+                                    .show(ui, |ui| {
+                                        if configured {
+                                            ui.label(
+                                                RichText::new(text(
+                                                    "Ouvre AniList dans ton navigateur pour autoriser RustyNeko.",
+                                                    "Open AniList in your browser to authorize RustyNeko.",
+                                                ))
+                                                .small()
+                                                .color(crate::theme::weak_text(ui.visuals())),
+                                            );
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(text(
+                                                            "Se connecter avec AniList",
+                                                            "Sign in with AniList",
+                                                        ))
+                                                        .strong(),
+                                                    )
+                                                    .min_size(Vec2::new(220.0, 32.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.connect_anilist(ctx);
+                                            }
+                                        } else {
+                                            ui.label(
+                                                RichText::new(text(
+                                                    "Crée une application AniList gratuite, puis renseigne son identifiant et son secret dans la configuration ci-dessous.",
+                                                    "Create a free AniList application, then fill in its ID and secret in the configuration below.",
+                                                ))
+                                                .small()
+                                                .color(crate::theme::weak_text(ui.visuals())),
+                                            );
+                                            if ui
+                                                .button(text(
+                                                    "Créer une application AniList",
+                                                    "Create an AniList application",
+                                                ))
+                                                .clicked()
+                                            {
+                                                let _ = crate::anilist::open_url(
+                                                    crate::anilist::DEVELOPER_URL,
+                                                );
+                                            }
+                                        }
+                                        ui.label(
+                                            RichText::new(localized_format!(
+                                                "Le champ jeton accepte aussi un code d’autorisation si tu utilises l’URL « {} ».",
+                                                "The token field also accepts an authorization code if you use the “{}” URL.",
+                                                crate::anilist::PIN_REDIRECT_URI
+                                            ))
+                                            .small()
+                                            .color(crate::theme::weak_text(ui.visuals())),
+                                        );
+                                    });
                                     egui::CollapsingHeader::new(text(
                                         "Configuration de l’application AniList",
                                         "AniList application configuration",
@@ -5793,46 +5926,6 @@ impl eframe::App for App {
                                             .small()
                                             .color(crate::theme::weak_text(ui.visuals())),
                                         );
-                                    });
-                                    egui::CollapsingHeader::new(text(
-                                        "Connexion manuelle (code / jeton)",
-                                        "Manual sign-in (code / token)",
-                                    ))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(localized_format!(
-                                                "Si tu utilises l’URL « {} », colle ici le code ou le jeton affiché.",
-                                                "If you use the “{}” URL, paste the displayed code or token here.",
-                                                crate::anilist::PIN_REDIRECT_URI
-                                            ))
-                                            .small()
-                                            .color(crate::theme::weak_text(ui.visuals())),
-                                        );
-                                        ui.horizontal(|ui| {
-                                            ui.add(
-                                                egui::TextEdit::singleline(
-                                                    &mut self.anilist_manual,
-                                                )
-                                                .password(true)
-                                                .desired_width(340.0)
-                                                .hint_text(text(
-                                                    "code ou jeton",
-                                                    "code or token",
-                                                )),
-                                            );
-                                            if ui
-                                                .add_enabled(
-                                                    !self.anilist_pending,
-                                                    egui::Button::new(text(
-                                                        "Valider",
-                                                        "Validate",
-                                                    )),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.submit_anilist_manual(ctx);
-                                            }
-                                        });
                                     });
                                 });
                         });
