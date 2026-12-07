@@ -1786,7 +1786,7 @@ impl App {
             .iter()
             .filter(|series| {
                 let output_root = self.effective_output_directory(&series.url);
-                !has_local_cover(series) || !series_cover_file_path(&output_root, series).is_file()
+                !has_series_cover(&series_cover_directory(&output_root, series))
             })
             .count();
         self.missing_covers_cache = Some((count, Instant::now()));
@@ -1802,9 +1802,8 @@ impl App {
             .iter()
             .filter_map(|series| {
                 let output_root = self.effective_output_directory(&series.url);
-                let needs_cache = !has_local_cover(series);
-                let needs_series_copy = !series_cover_file_path(&output_root, series).is_file();
-                (needs_cache || needs_series_copy).then(|| (series.clone(), output_root))
+                (!has_series_cover(&series_cover_directory(&output_root, series)))
+                    .then(|| (series.clone(), output_root))
             })
             .collect();
         if targets.is_empty() {
@@ -4220,10 +4219,7 @@ fn save_last_scan(path: &Path, checked_at: Option<SystemTime>) -> anyhow::Result
 }
 
 fn progress_path() -> PathBuf {
-    dirs_next::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("RustyNeko")
-        .join("reading-progress.json")
+    app_data_root().join("reading-progress.json")
 }
 fn pack_color(value: Color32) -> u32 {
     ((value.r() as u32) << 16) | ((value.g() as u32) << 8) | (value.b() as u32)
@@ -7144,14 +7140,28 @@ fn default_download_directory() -> PathBuf {
         .join("mangas")
 }
 
-fn data_path() -> PathBuf {
-    if let Some(userdata) = crate::theme::portable_userdata_dir() {
-        return userdata.join("bookmarks.json");
+/// Root folder for mutable app data. Unit tests must never touch the real
+/// per-user folder: `App::new()` persists bookmarks and notification state as
+/// it is constructed, so a test that runs without redirecting every path could
+/// wipe a user's favorites.
+fn app_data_root() -> PathBuf {
+    #[cfg(test)]
+    {
+        crate::test_support::data_root()
     }
-    dirs_next::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("RustyNeko")
-        .join("bookmarks.json")
+    #[cfg(not(test))]
+    {
+        if let Some(userdata) = crate::theme::portable_userdata_dir() {
+            return userdata;
+        }
+        dirs_next::data_local_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("RustyNeko")
+    }
+}
+
+fn data_path() -> PathBuf {
+    app_data_root().join("bookmarks.json")
 }
 
 fn begin_chapter_download(directory: &Path) -> Result<(), String> {
@@ -7409,13 +7419,20 @@ fn resolve_download_directory(preferences: &Preferences) -> PathBuf {
 }
 
 fn preferences_path() -> PathBuf {
-    if let Some(userdata) = crate::theme::portable_userdata_dir() {
-        return userdata.join("preferences.json");
+    #[cfg(test)]
+    {
+        crate::test_support::data_root().join("preferences.json")
     }
-    dirs_next::config_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("RustyNeko")
-        .join("preferences.json")
+    #[cfg(not(test))]
+    {
+        if let Some(userdata) = crate::theme::portable_userdata_dir() {
+            return userdata.join("preferences.json");
+        }
+        dirs_next::config_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("RustyNeko")
+            .join("preferences.json")
+    }
 }
 
 fn needs_first_run_setup(prefs_path: &Path, prefs: &Preferences) -> bool {
@@ -7591,33 +7608,50 @@ fn local_cover_path(series: &Series) -> PathBuf {
     local_cover_directory().join(filename)
 }
 
-fn series_cover_file_path(output_root: &Path, series: &Series) -> PathBuf {
-    output_root
-        .join(crate::archive::safe_path_component(&series.title, "Manga"))
-        .join("cover.webp")
+fn series_cover_directory(output_root: &Path, series: &Series) -> PathBuf {
+    let default = output_root.join(crate::archive::safe_path_component(&series.title, "Manga"));
+    if default.is_dir() {
+        return default;
+    }
+    crate::archive::find_child_by_title(output_root, &series.title, true).unwrap_or(default)
 }
 
-fn copy_cover_file(src: &Path, dest: &Path) -> Result<(), String> {
-    if dest.is_file() {
+fn has_series_cover(directory: &Path) -> bool {
+    std::fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .any(|entry| {
+            let path = entry.path();
+            let is_cover = path
+                .file_stem()
+                .is_some_and(|stem| stem.eq_ignore_ascii_case("cover"));
+            let is_image_or_extensionless = path.extension().is_none_or(|extension| {
+                extension
+                    .to_str()
+                    .is_some_and(crate::media::is_image_extension)
+            });
+            is_cover && is_image_or_extensionless && path.is_file()
+        })
+}
+
+fn copy_cover_to_series_folder(src: &Path, directory: &Path) -> Result<(), String> {
+    if has_series_cover(directory) {
         return Ok(());
     }
-    let parent = dest.parent().expect("cover destination path has parent");
-    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
     let bytes = std::fs::read(src).map_err(|error| error.to_string())?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    let mut tmp = tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
     use std::io::Write as _;
     tmp.write_all(&bytes).map_err(|error| error.to_string())?;
-    tmp.persist(dest).map_err(|error| error.error.to_string())?;
-    Ok(())
-}
-
-fn copy_cover_to_series_folder(
-    src: &Path,
-    output_root: &Path,
-    series: &Series,
-) -> Result<(), String> {
-    let dest = series_cover_file_path(output_root, series);
-    copy_cover_file(src, &dest)
+    if has_series_cover(directory) {
+        return Ok(());
+    }
+    match tmp.persist_noclobber(directory.join("cover.webp")) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.error.to_string()),
+    }
 }
 
 fn series_cover_uri(series: &Series) -> Option<String> {
@@ -8178,19 +8212,20 @@ async fn run_job(
                 let mut paths = Vec::new();
                 let mut fetched_any = false;
                 for (index, (series, series_output_root)) in targets.into_iter().enumerate() {
+                    let series_directory = series_cover_directory(&series_output_root, &series);
+                    if has_series_cover(&series_directory) {
+                        let _ = tx.send(Message::CoverProgress(index + 1, total));
+                        continue;
+                    }
                     let cached_dest = local_cover_path(&series);
                     if cached_dest.is_file() {
-                        match copy_cover_to_series_folder(
-                            &cached_dest,
-                            &series_output_root,
-                            &series,
-                        ) {
+                        match copy_cover_to_series_folder(&cached_dest, &series_directory) {
                             Ok(()) => {
                                 updated += 1;
                                 crate::logger::info(format!(
                                     "Cover copiée depuis le cache pour '{}' -> {}",
                                     series.title,
-                                    series_output_root.display()
+                                    series_directory.display()
                                 ));
                                 paths.push((series.url, cached_dest.display().to_string()));
                             }
@@ -8216,11 +8251,9 @@ async fn run_job(
                             .await
                             {
                                 Ok(dest) => {
-                                    if let Err(error) = copy_cover_to_series_folder(
-                                        &dest,
-                                        &series_output_root,
-                                        &series,
-                                    ) {
+                                    if let Err(error) =
+                                        copy_cover_to_series_folder(&dest, &series_directory)
+                                    {
                                         let msg = format!("Copie cover {} : {error}", series.title);
                                         eprintln!("{msg}");
                                         crate::logger::error(&msg);
@@ -10352,6 +10385,52 @@ mod download_detection_tests {
     }
 
     #[test]
+    fn existing_series_cover_prevents_refresh_and_webp_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("After God!");
+        std::fs::create_dir(&directory).unwrap();
+        let cached_cover = root.path().join("cached.webp");
+        std::fs::write(&cached_cover, b"cached image").unwrap();
+        let series = Series {
+            title: "After God".into(),
+            url: "https://weebcentral.com/series/01TEST/After-God".into(),
+            latest: String::new(),
+            provider: Provider::WeebCentral,
+            cover_url: None,
+            latest_id: String::new(),
+        };
+        assert_eq!(series_cover_directory(root.path(), &series), directory);
+
+        let mut app = App::new();
+        let (jobs, requests) = mpsc::channel();
+        app.scan_jobs = jobs;
+        app.bookmarks = vec![series];
+        *app.output_dir.lock().unwrap() = root.path().to_path_buf();
+        app.series_directories.lock().unwrap().clear();
+        let webp = directory.join("cover.webp");
+        for name in ["cover", "cover.jpg", "COVER.PNG", "cover.webp"] {
+            let existing = directory.join(name);
+            std::fs::write(&existing, b"original image").unwrap();
+            app.missing_covers_cache = None;
+            assert_eq!(app.cached_missing_covers_count(), 0, "{name}");
+            app.refresh_missing_covers();
+            assert!(requests.try_recv().is_err(), "{name}");
+            copy_cover_to_series_folder(&cached_cover, &directory).unwrap();
+            assert_eq!(std::fs::read(&existing).unwrap(), b"original image");
+            std::fs::remove_file(existing).unwrap();
+            assert!(!webp.exists(), "{name}");
+        }
+
+        std::fs::write(directory.join("cover.json"), b"{}").unwrap();
+        app.missing_covers_cache = None;
+        assert_eq!(app.cached_missing_covers_count(), 1);
+        app.refresh_missing_covers();
+        assert!(matches!(requests.try_recv(), Ok(Job::RefreshCovers { .. })));
+        copy_cover_to_series_folder(&cached_cover, &directory).unwrap();
+        assert_eq!(std::fs::read(webp).unwrap(), b"cached image");
+    }
+
+    #[test]
     fn encode_cover_webp_converts_png_and_local_cover_path_uses_cover_dir() {
         let mut png_bytes = Vec::new();
         let img = image::RgbaImage::from_pixel(600, 900, image::Rgba([20, 40, 80, 255]));
@@ -10460,5 +10539,33 @@ mod download_detection_tests {
         let reloaded = load_preferences_from(&prefs_path);
         assert!(reloaded.setup_completed);
         assert!(!needs_first_run_setup(&prefs_path, &reloaded));
+    }
+}
+
+#[cfg(test)]
+mod test_isolation {
+    use super::*;
+
+    /// Regression: `App::new()` persists bookmarks and notification state, so a
+    /// test using the default paths must write inside the isolated test root
+    /// instead of the user's real favorites file.
+    #[test]
+    fn default_app_paths_stay_out_of_the_real_user_data_folder() {
+        let app = App::new();
+        let root = crate::test_support::data_root();
+        for path in [
+            &app.bookmarks_path,
+            &app.preferences_path,
+            &app.notifications_path,
+            &app.pending_notifications_path,
+            &app.notifications_state_path,
+        ] {
+            assert!(
+                path.starts_with(&root),
+                "{} escapes the test data root {}",
+                path.display(),
+                root.display()
+            );
+        }
     }
 }

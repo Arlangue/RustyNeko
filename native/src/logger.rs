@@ -26,10 +26,14 @@ fn log_lock() -> &'static Mutex<()> {
 pub fn log_file_path() -> PathBuf {
     LOG_PATH
         .get_or_init(|| {
-            dirs_next::data_local_dir()
+            #[cfg(test)]
+            let path = crate::test_support::data_root().join("rustyneko.log");
+            #[cfg(not(test))]
+            let path = dirs_next::data_local_dir()
                 .unwrap_or_else(std::env::temp_dir)
                 .join("RustyNeko")
-                .join("rustyneko.log")
+                .join("rustyneko.log");
+            path
         })
         .clone()
 }
@@ -189,18 +193,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn log_file_path_uses_rustyneko_local_data_dir() {
+    fn log_file_path_stays_inside_the_isolated_test_data_dir() {
         let path = log_file_path();
         assert_eq!(
             path.file_name().and_then(|s| s.to_str()),
             Some("rustyneko.log")
         );
-        assert_eq!(
-            path.parent()
-                .and_then(|p| p.file_name())
-                .and_then(|s| s.to_str()),
-            Some("RustyNeko")
-        );
+        assert!(path.starts_with(crate::test_support::data_root()));
     }
 
     #[test]

@@ -531,6 +531,7 @@ pub fn write_config_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
+#[cfg_attr(test, allow(dead_code))]
 pub fn portable_userdata_dir() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
@@ -538,14 +539,24 @@ pub fn portable_userdata_dir() -> Option<PathBuf> {
         .filter(|dir| dir.is_dir())
 }
 
-pub fn config_path() -> PathBuf {
-    if let Some(userdata) = portable_userdata_dir() {
-        return userdata.join(CONFIG_FILE);
+fn config_root() -> PathBuf {
+    #[cfg(test)]
+    {
+        crate::test_support::data_root()
     }
-    dirs_next::config_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("RustyNeko")
-        .join(CONFIG_FILE)
+    #[cfg(not(test))]
+    {
+        if let Some(userdata) = portable_userdata_dir() {
+            return userdata;
+        }
+        dirs_next::config_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("RustyNeko")
+    }
+}
+
+pub fn config_path() -> PathBuf {
+    config_root().join(CONFIG_FILE)
 }
 
 fn parse_color_value(raw: &serde_json::Value, key: &str) -> Result<u32, String> {

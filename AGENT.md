@@ -93,6 +93,7 @@ See the [Docker guide](docs/DOCKER.md) for deployment and API access.
 | `media.rs` | Image format policy shared by downloader, reader, PDF export and headless page serving: decodable/transcodable extension lists, `jxl-oxide` decoder registration, `transcode_page` (lossless WebP, 40 MP limit). |
 | `anilist.rs` | AniList connection: token-first credentials in `anilist.json`, implicit-grant token capture, authorization-code flow, `state` check on callbacks, loopback listener, `ShellExecuteW` URL opening. *(Gated by `#[cfg(feature = "gui")]`)* |
 | `logger.rs` | Optional file logging (`RUSTYNEKO_LOG_ENABLED`), size-capped log rotation. |
+| `test_support.rs` | Unit-test only: isolated data/config root under `%TEMP%\rustyneko-tests-<pid>` so tests never touch the real bookmarks, preferences or theme. |
 | `locale.rs` | French/English UI strings and localized formatting helpers. |
 | `bookmark_import.rs` | Legacy `hakuneko.bookmarks` JSON import (10 MiB / 10,000-entry limits, deduplication, unsupported connector reporting). |
 | `mihon.rs` | Pure-Rust Protobuf wire decoder for Mihon repositories (`index.pb` Keiyoushi / `index.min.json`) and `.tachibk` (`.proto.gz`) backup import. |
@@ -162,6 +163,11 @@ cargo check --locked --no-default-features -p rustyneko
 ```
 
 `#[ignore]` tests exist for live WeebCentral verification (run manually only when needed).
+
+Unit tests redirect every default data and configuration path to
+`%TEMP%\rustyneko-tests-<pid>` (`test_support.rs`). Do not point test-created
+`App` instances back at the real profile: `App::new()` persists bookmarks while
+it initialises, and doing so once wiped a developer's favorites.
 
 ### Disk usage
 

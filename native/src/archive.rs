@@ -651,7 +651,11 @@ fn directory_has_pages_or_completion(directory: &Path) -> bool {
         .any(|entry| entry.path().is_file() && is_image(&entry.path()))
 }
 
-fn find_child_by_title(parent: &Path, title: &str, directories_only: bool) -> Option<PathBuf> {
+pub(crate) fn find_child_by_title(
+    parent: &Path,
+    title: &str,
+    directories_only: bool,
+) -> Option<PathBuf> {
     let wanted = normalized_title(title);
     if wanted.is_empty() {
         return None;

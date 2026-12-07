@@ -34,6 +34,8 @@ mod provider;
 use provider::Provider;
 #[cfg(feature = "gui")]
 mod reader;
+#[cfg(test)]
+mod test_support;
 #[cfg(feature = "gui")]
 mod theme;
 
