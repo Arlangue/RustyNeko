@@ -3293,23 +3293,24 @@ async fn download_chapter(
     result.map(|_| ())
 }
 
-async fn finalize_chapter_download(
+struct FinalizeDownload<'a> {
     export_cbz: bool,
-    chapter_dir: &Path,
+    chapter_dir: &'a Path,
     final_directory: PathBuf,
-    series_title: &str,
-    chapter_title: &str,
+    series_title: &'a str,
+    chapter: &'a RemoteChapter,
     pages: usize,
     total_bytes: u64,
-    mangadex: Option<&mangadex::Chapter>,
-) -> Result<CompletedDownloadInfo> {
-    if export_cbz {
-        let archive_path = crate::archive::chapter_archive_path(&final_directory);
-        let cbz_dir = chapter_dir.to_path_buf();
+}
+
+async fn finalize_chapter_download(params: FinalizeDownload<'_>) -> Result<CompletedDownloadInfo> {
+    if params.export_cbz {
+        let archive_path = crate::archive::chapter_archive_path(&params.final_directory);
+        let cbz_dir = params.chapter_dir.to_path_buf();
         let cbz_target = archive_path.clone();
-        let series_title = series_title.to_owned();
-        let chapter_title = chapter_title.to_owned();
-        let metadata_owned = mangadex.map(|chapter| {
+        let series_title = params.series_title.to_owned();
+        let chapter_title = params.chapter.title.clone();
+        let metadata_owned = params.chapter.mangadex.as_ref().map(|chapter| {
             (
                 chapter.volume.clone(),
                 chapter.chapter_number.clone(),
@@ -3350,16 +3351,16 @@ async fn finalize_chapter_download(
         .context("join CBZ publication task")??;
         return Ok(CompletedDownloadInfo {
             output_path: archive_path,
-            pages,
+            pages: params.pages,
             size_bytes,
         });
     }
-    tokio::fs::write(chapter_dir.join(".complete"), b"ok").await?;
-    let _ = tokio::fs::remove_file(chapter_dir.join(".in-progress")).await;
+    tokio::fs::write(params.chapter_dir.join(".complete"), b"ok").await?;
+    let _ = tokio::fs::remove_file(params.chapter_dir.join(".in-progress")).await;
     Ok(CompletedDownloadInfo {
-        output_path: final_directory,
-        pages,
-        size_bytes: total_bytes,
+        output_path: params.final_directory,
+        pages: params.pages,
+        size_bytes: params.total_bytes,
     })
 }
 
@@ -3445,16 +3446,15 @@ async fn download_chapter_inner(
         )
         .await;
     }
-    finalize_chapter_download(
+    finalize_chapter_download(FinalizeDownload {
         export_cbz,
-        &chapter_dir,
+        chapter_dir: &chapter_dir,
         final_directory,
         series_title,
-        &chapter.title,
-        image_urls.len(),
+        chapter,
+        pages: image_urls.len(),
         total_bytes,
-        None,
-    )
+    })
     .await
 }
 
@@ -3563,16 +3563,15 @@ async fn download_resolved_pages(
         .await;
     }
 
-    finalize_chapter_download(
+    finalize_chapter_download(FinalizeDownload {
         export_cbz,
-        &chapter_dir,
+        chapter_dir: &chapter_dir,
         final_directory,
         series_title,
-        &remote.title,
-        page_urls.len(),
+        chapter: remote,
+        pages: page_urls.len(),
         total_bytes,
-        None,
-    )
+    })
     .await
 }
 
@@ -3635,16 +3634,15 @@ async fn download_mangadex_chapter(
         .with_context(|| format!("write MangaDex page {}", index + 1))?;
         update_download_progress(state, series_title, &remote.title, index + 1, pages.len()).await;
     }
-    finalize_chapter_download(
+    finalize_chapter_download(FinalizeDownload {
         export_cbz,
-        &chapter_dir,
+        chapter_dir: &chapter_dir,
         final_directory,
         series_title,
-        &remote.title,
-        pages.len(),
+        chapter: remote,
+        pages: pages.len(),
         total_bytes,
-        Some(chapter),
-    )
+    })
     .await
 }
 
