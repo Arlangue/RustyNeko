@@ -14,10 +14,17 @@ feature. The same crate builds the CLI and the headless HTTP service with
 | CLI | Agent and script access to searches, chapter listings, and downloads |
 | Headless HTTP service | Web dashboard, JSON API, update scheduling, and optional automatic downloads |
 
-The desktop, CLI, and server share five manga connectors: WeebCentral,
-MangaDex, MangaPill, and MangaDot. The port retains compatibility with
-supported HakuNeko bookmarks, Mihon backups, and existing chapter archives.
+The desktop, CLI, and server share four manga connectors. WeebCentral is the
+default, alongside MangaDex, MangaPill, and MangaDot. The MangaDex chapter
+filter defaults to English in all three interfaces. Desktop and headless
+users can change that filter in their settings. The port retains compatibility
+with supported HakuNeko bookmarks, Mihon backups, and existing chapter archives.
+
+The desktop and headless server organize chapter downloads under the chosen
+library root. In the CLI, `download --cbz` publishes an archive beside the
+explicit output folder and leaves any existing folder contents intact.
 
 - [Desktop and CLI commands](README.md)
 - [Agent controls and source map](AGENT.md)
 - [Docker deployment](docs/DOCKER.md)
+- [Published builds](https://github.com/Arlangue/RustyNeko/releases/latest)

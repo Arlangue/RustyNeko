@@ -24,6 +24,14 @@ pub enum Provider {
 }
 
 impl Provider {
+    pub fn default_request_delay_ms(self) -> u64 {
+        match self {
+            Self::WeebCentral => 2_500,
+            Self::MangaDex => 1_600,
+            Self::MangaPill | Self::MangaDot => 1_200,
+        }
+    }
+
     pub fn id(self) -> &'static str {
         match self {
             Self::WeebCentral => "weebcentral",

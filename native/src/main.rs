@@ -270,6 +270,7 @@ async fn download(
             delay: Duration::from_millis(1_200),
             delay_first_page: false,
         },
+        None,
     )
     .await
 }
@@ -292,9 +293,10 @@ async fn download_mangadot(
             provider_label: "MangaDot",
             referer: chapter_url.as_str(),
             user_agent: None,
-            delay: Duration::from_millis(1200),
+            delay: provider_delay(Provider::MangaDot),
             delay_first_page: true,
         },
+        None,
     )
     .await
 }
@@ -306,37 +308,78 @@ async fn download_connector_pages(
     cbz: bool,
     chapter_id: &str,
     options: &downloader::DownloadOptions<'_>,
+    mangadex_metadata: Option<&MangadexCliMetadata>,
 ) -> Result<()> {
     anyhow::ensure!(
         !pages.is_empty(),
         "{} returned no chapter pages",
         options.provider_label
     );
-    let clean_output = !output.exists() || std::fs::read_dir(output)?.next().is_none();
-    tokio::fs::create_dir_all(output).await?;
-    downloader::download_pages(client, pages, output, options, |done, total, path| {
+    let staging = if cbz {
+        anyhow::ensure!(
+            output.file_name().is_some(),
+            "CBZ output needs a chapter name"
+        );
+        let parent = output
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        tokio::fs::create_dir_all(parent).await?;
+        Some(
+            tempfile::Builder::new()
+                .prefix(".rustyneko-pages-")
+                .tempdir_in(parent)?,
+        )
+    } else {
+        tokio::fs::create_dir_all(output).await?;
+        None
+    };
+    let work_dir = staging.as_ref().map_or(output, tempfile::TempDir::path);
+    downloader::download_pages(client, pages, work_dir, options, |done, total, path| {
         println!("{done}/{total} {}", path.display());
     })
     .await?;
     if cbz {
         let archive = archive::chapter_archive_path(output);
-        archive::publish_cbz(output, &archive, |target| {
-            archive::create_cbz_from_dir(output, target, options.provider_label, chapter_id)
+        archive::publish_cbz(work_dir, &archive, |target| {
+            if let Some(meta) = mangadex_metadata {
+                let comic_meta = archive::ComicMetadata {
+                    volume: meta.volume.as_deref(),
+                    number: meta.number.as_deref(),
+                    translator: meta.translator.as_deref(),
+                    language: meta.language.as_deref(),
+                };
+                archive::create_cbz_from_dir_with_metadata(
+                    work_dir,
+                    target,
+                    &meta.series_title,
+                    &meta.chapter_title,
+                    Some(&comic_meta),
+                )
+            } else {
+                archive::create_cbz_from_dir(work_dir, target, options.provider_label, chapter_id)
+            }
         })?;
-        if clean_output {
-            archive::retain_cbz_only(output)?;
-        }
         println!("CBZ: {}", archive.display());
+    } else if let Some(meta) = mangadex_metadata {
+        let sidecar = serde_json::json!({
+            "provider": "mangadex",
+            "chapter_id": chapter_id,
+            "scanlation_group_id": &meta.scanlation_group_id,
+            "scanlation_group_name": &meta.translator,
+            "credit": &meta.chapter_title,
+        });
+        tokio::fs::write(
+            work_dir.join(".mangadex.json"),
+            serde_json::to_vec_pretty(&sidecar)?,
+        )
+        .await?;
     }
     Ok(())
 }
 
 fn provider_delay(provider: Provider) -> Duration {
-    Duration::from_millis(match provider {
-        Provider::WeebCentral => 2500,
-        Provider::MangaDex => 1600,
-        Provider::MangaPill | Provider::MangaDot => 1200,
-    })
+    Duration::from_millis(provider.default_request_delay_ms())
 }
 
 async fn download_mangapill(
@@ -357,9 +400,10 @@ async fn download_mangapill(
             provider_label: "MangaPill",
             referer: chapter_url.as_str(),
             user_agent: None,
-            delay: Duration::from_millis(1_200),
+            delay: provider_delay(Provider::MangaPill),
             delay_first_page: false,
         },
+        None,
     )
     .await
 }
@@ -509,73 +553,22 @@ async fn download_mangadex(
             language: None,
             scanlation_group_id: None,
         });
-    let clean_output = !output.exists() || std::fs::read_dir(output)?.next().is_none();
-    let staging = (cbz && clean_output).then(tempfile::tempdir).transpose()?;
-    let work_dir = staging
-        .as_ref()
-        .map(|temp| temp.path().to_path_buf())
-        .unwrap_or_else(|| output.to_path_buf());
-    tokio::fs::create_dir_all(&work_dir).await?;
-    for (index, page) in pages.iter().enumerate() {
-        tokio::time::sleep(Duration::from_millis(1_600)).await;
-        let response = client
-            .get(page.clone())
-            .header(header::REFERER, "https://mangadex.org/")
-            .header(header::USER_AGENT, "RustyNeko/0.1 (native manga client)")
-            .send()
-            .await?
-            .error_for_status()?;
-        let content_type = response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        anyhow::ensure!(
-            !content_type.starts_with("text/html"),
-            "MangaDex returned HTML at page {}",
-            index + 1
-        );
-        let bytes = response.bytes().await?;
-        anyhow::ensure!(!bytes.is_empty(), "empty MangaDex page {}", index + 1);
-        let extension = connector::image_extension_from_content(page, &content_type, &bytes)
-            .context("could not determine MangaDex image format")?;
-        let path = work_dir.join(format!("{:03}.{extension}", index + 1));
-        tokio::fs::write(&path, &bytes).await?;
-        println!("{}/{} {}", index + 1, pages.len(), path.display());
-    }
-    let sidecar = serde_json::json!({
-        "provider": "mangadex",
-        "chapter_id": chapter_id,
-        "scanlation_group_id": &meta.scanlation_group_id,
-        "scanlation_group_name": &meta.translator,
-        "credit": &meta.chapter_title,
-    });
-    tokio::fs::write(
-        work_dir.join(".mangadex.json"),
-        serde_json::to_vec_pretty(&sidecar)?,
+    download_connector_pages(
+        client,
+        &pages,
+        output,
+        cbz,
+        chapter_id,
+        &downloader::DownloadOptions {
+            provider_label: Provider::MangaDex.label(),
+            referer: "https://mangadex.org/",
+            user_agent: Some("RustyNeko/0.1 (native manga client)"),
+            delay: provider_delay(Provider::MangaDex),
+            delay_first_page: true,
+        },
+        Some(&meta),
     )
-    .await?;
-    if cbz {
-        let archive = archive::chapter_archive_path(output);
-        let comic_meta = archive::ComicMetadata {
-            volume: meta.volume.as_deref(),
-            number: meta.number.as_deref(),
-            translator: meta.translator.as_deref(),
-            language: meta.language.as_deref(),
-        };
-        archive::publish_cbz(&work_dir, &archive, |target| {
-            archive::create_cbz_from_dir_with_metadata(
-                &work_dir,
-                target,
-                &meta.series_title,
-                &meta.chapter_title,
-                Some(&comic_meta),
-            )
-        })?;
-        println!("CBZ: {}", archive.display());
-    }
-    Ok(())
+    .await
 }
 
 fn main() -> Result<()> {
@@ -686,6 +679,148 @@ async fn run_cli(command: Command) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, io::Read};
+
+    const PAGE: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+    async fn page_server() -> (Url, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let app = axum::Router::new().route(
+            "/page.png",
+            axum::routing::get(|| async { ([("content-type", "image/png")], PAGE) }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, server)
+    }
+
+    fn test_download_options(provider: Provider) -> downloader::DownloadOptions<'static> {
+        downloader::DownloadOptions {
+            provider_label: provider.label(),
+            referer: "",
+            user_agent: None,
+            delay: Duration::ZERO,
+            delay_first_page: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_cbz_isolates_pages_and_preserves_a_previous_archive_on_failure() {
+        let (base, server) = page_server().await;
+        let library = tempfile::tempdir().unwrap();
+        let output = library.path().join("Chapter 1.5");
+        fs::create_dir(&output).unwrap();
+        fs::write(output.join("001.png"), b"old first page").unwrap();
+        fs::write(output.join("002.jpg"), b"unrelated page").unwrap();
+        let target = archive::chapter_archive_path(&output);
+        let client = Client::builder().no_proxy().build().unwrap();
+        let page = base.join("page.png").unwrap();
+        let meta = MangadexCliMetadata {
+            series_title: "Manga".to_owned(),
+            chapter_title: "Chapter 1.5 [Neko Scans]".to_owned(),
+            volume: Some("2".to_owned()),
+            number: Some("1.5".to_owned()),
+            translator: Some("Neko Scans".to_owned()),
+            language: Some("en".to_owned()),
+            scanlation_group_id: Some("group-id".to_owned()),
+        };
+        let options = test_download_options(Provider::MangaDex);
+        download_connector_pages(
+            &client,
+            std::slice::from_ref(&page),
+            &output,
+            true,
+            "chapter-id",
+            &options,
+            Some(&meta),
+        )
+        .await
+        .unwrap();
+        let previous = fs::read(&target).unwrap();
+        let mut cbz = zip::ZipArchive::new(std::io::Cursor::new(&previous)).unwrap();
+        assert_eq!(cbz.len(), 2);
+        let mut archived = Vec::new();
+        cbz.by_name("001.png")
+            .unwrap()
+            .read_to_end(&mut archived)
+            .unwrap();
+        assert_eq!(archived, PAGE);
+        let mut xml = String::new();
+        cbz.by_name("ComicInfo.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        for field in [
+            "<Volume>2</Volume>",
+            "<Number>1.5</Number>",
+            "<Translator>Neko Scans</Translator>",
+            "<Notes>Translated language: en</Notes>",
+        ] {
+            assert!(xml.contains(field), "{xml}");
+        }
+        let result = download_connector_pages(
+            &client,
+            &[page.clone(), base.join("missing.png").unwrap()],
+            &output,
+            true,
+            "chapter-id",
+            &options,
+            Some(&meta),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(fs::read(&target).unwrap(), previous);
+        assert_eq!(fs::read(output.join("001.png")).unwrap(), b"old first page");
+        assert_eq!(fs::read(output.join("002.jpg")).unwrap(), b"unrelated page");
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(library.path()).unwrap().count(), 2);
+
+        let folder = library.path().join("Folder mode");
+        download_connector_pages(
+            &client,
+            &[page],
+            &folder,
+            false,
+            "chapter-id",
+            &options,
+            Some(&meta),
+        )
+        .await
+        .unwrap();
+        let sidecar: serde_json::Value =
+            serde_json::from_slice(&fs::read(folder.join(".mangadex.json")).unwrap()).unwrap();
+        assert_eq!(sidecar["scanlation_group_id"], "group-id");
+        assert_eq!(sidecar["scanlation_group_name"], "Neko Scans");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cli_cbz_accepts_a_single_component_relative_path() {
+        let (base, server) = page_server().await;
+        let target = tempfile::Builder::new()
+            .prefix("rustyneko-cli-test-")
+            .suffix(".cbz")
+            .tempfile_in(".")
+            .unwrap()
+            .into_temp_path();
+        let output = Path::new(target.file_stem().unwrap());
+        let client = Client::builder().no_proxy().build().unwrap();
+        download_connector_pages(
+            &client,
+            &[base.join("page.png").unwrap()],
+            output,
+            true,
+            "chapter-id",
+            &test_download_options(Provider::WeebCentral),
+            None,
+        )
+        .await
+        .unwrap();
+        let cbz = zip::ZipArchive::new(fs::File::open(&target).unwrap()).unwrap();
+        assert_eq!(cbz.len(), 2);
+        assert!(!output.exists());
+        server.abort();
+    }
 
     #[test]
     fn parses_mangadex_chapter_metadata_with_scanlation_credit() {

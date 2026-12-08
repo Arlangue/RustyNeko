@@ -206,6 +206,7 @@ struct AppState {
     check_progress: Arc<Mutex<CheckProgress>>,
     check_slot: CheckSlot,
     downloads: Arc<Mutex<Vec<ActiveDownload>>>,
+    download_history: Arc<Mutex<Vec<DownloadHistoryItem>>>,
     next_check_at: Arc<Mutex<Option<u64>>>,
     shutdown: Arc<AtomicBool>,
 }
@@ -240,6 +241,8 @@ impl Drop for CheckLease {
     }
 }
 
+const DOWNLOAD_HISTORY_LIMIT: usize = 20;
+
 /// A chapter download in progress, shown on the web dashboard.
 #[derive(Clone, Debug, Serialize)]
 struct ActiveDownload {
@@ -249,6 +252,25 @@ struct ActiveDownload {
     pages_done: usize,
     pages_total: usize,
     started_at: u64,
+}
+
+/// One completed chapter download kept in the dashboard's recent history.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct DownloadHistoryItem {
+    series: String,
+    chapter: String,
+    provider: String,
+    file: String,
+    pages: usize,
+    #[serde(default)]
+    size_bytes: u64,
+    downloaded_at: u64,
+}
+
+struct CompletedDownloadInfo {
+    output_path: PathBuf,
+    pages: usize,
+    size_bytes: u64,
 }
 
 /// Shared secret guarding the dashboard and JSON API.
@@ -361,6 +383,9 @@ impl ApiAuth {
 /// the check button can show how many chapters have been inspected.
 #[derive(Clone, Debug, Default, Serialize)]
 struct CheckProgress {
+    check_id: u64,
+    #[serde(skip)]
+    targeted: bool,
     active: bool,
     series_checked: usize,
     series_total: usize,
@@ -419,6 +444,53 @@ async fn finish_download(state: &AppState, series: &str, chapter: &str) {
         .retain(|job| job.series != series || job.chapter != chapter);
 }
 
+fn format_downloaded_file_label(default_root: &Path, output_path: &Path) -> String {
+    if !default_root.as_os_str().is_empty() {
+        if let Ok(relative) = output_path.strip_prefix(default_root) {
+            let text = relative.to_string_lossy();
+            if !text.is_empty() {
+                return text.replace('\\', "/");
+            }
+        }
+    }
+    output_path.display().to_string()
+}
+
+async fn push_download_history(
+    state: &AppState,
+    series: &str,
+    chapter: &str,
+    provider: Provider,
+    info: &CompletedDownloadInfo,
+) -> Vec<DownloadHistoryItem> {
+    let file = format_downloaded_file_label(&state.config.download_dir, &info.output_path);
+    let item = DownloadHistoryItem {
+        series: series.to_owned(),
+        chapter: chapter.to_owned(),
+        provider: provider.id().to_owned(),
+        file,
+        pages: info.pages,
+        size_bytes: info.size_bytes,
+        downloaded_at: unix_now(),
+    };
+    let mut history = state.download_history.lock().await;
+    history.retain(|existing| existing.file != item.file);
+    history.insert(0, item);
+    history.truncate(DOWNLOAD_HISTORY_LIMIT);
+    history.clone()
+}
+
+async fn persist_download_history(state: &AppState, snapshot: Vec<DownloadHistoryItem>) {
+    if state
+        .storage_path
+        .parent()
+        .is_some_and(|parent| !parent.as_os_str().is_empty())
+    {
+        let path = state.storage_path.with_file_name("download-history.json");
+        let _ = tokio::task::spawn_blocking(move || write_json(&path, &snapshot)).await;
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ConnectorDelays {
     pub weebcentral_ms: u64,
@@ -431,10 +503,10 @@ impl Default for ConnectorDelays {
     fn default() -> Self {
         // Same defaults as the desktop ConnectorDelays.
         Self {
-            weebcentral_ms: 2_500,
-            mangadex_ms: 1_600,
-            mangapill_ms: 1_200,
-            mangadot_ms: 1_200,
+            weebcentral_ms: Provider::WeebCentral.default_request_delay_ms(),
+            mangadex_ms: Provider::MangaDex.default_request_delay_ms(),
+            mangapill_ms: Provider::MangaPill.default_request_delay_ms(),
+            mangadot_ms: Provider::MangaDot.default_request_delay_ms(),
         }
     }
 }
@@ -523,6 +595,7 @@ impl HeadlessConfig {
             auto_download: env_bool("RUSTYNEKO_AUTO_DOWNLOAD", false),
             download_dir: download_dir.clone(),
             staging_dir: std::env::var_os("RUSTYNEKO_STAGING_DIR")
+                .filter(|path| !path.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| default_staging_dir(&download_dir)),
             export_cbz: env_bool("RUSTYNEKO_EXPORT_CBZ", true),
@@ -705,8 +778,7 @@ fn default_download_dir() -> PathBuf {
     }
 }
 
-/// Chapter staging defaults to the downloads volume so publishing a CBZ is a
-/// same-filesystem rename instead of a cross-device copy.
+/// Keep staged pages on the downloads volume by default to avoid filling /tmp.
 fn default_staging_dir(download_dir: &Path) -> PathBuf {
     download_dir.join(".staging")
 }
@@ -908,6 +980,12 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
             .flatten()
             .unwrap_or_default();
     initial_activity.truncate(80);
+    let mut initial_download_history: Vec<DownloadHistoryItem> =
+        read_json(&storage_path.with_file_name("download-history.json"))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+    initial_download_history.truncate(DOWNLOAD_HISTORY_LIMIT);
     if runtime_settings.export_cbz && fs::create_dir_all(&config.staging_dir).is_ok() {
         cleanup_stale_staging(&config.staging_dir);
     }
@@ -927,6 +1005,7 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
         check_progress: Arc::new(Mutex::new(CheckProgress::default())),
         check_slot: CheckSlot::default(),
         downloads: Arc::new(Mutex::new(Vec::new())),
+        download_history: Arc::new(Mutex::new(initial_download_history)),
         next_check_at: Arc::new(Mutex::new(None)),
         shutdown: Arc::new(AtomicBool::new(false)),
     };
@@ -1123,6 +1202,7 @@ fn build_router(state: AppState, auth: ApiAuth) -> Router {
         .route("/api/check", post(check_bookmarks))
         .route("/api/check/progress", get(check_progress))
         .route("/api/downloads", get(downloads))
+        .route("/api/downloads/history", get(download_history))
         .route("/api/library", get(list_library))
         .route("/api/library/pages", get(library_cbz_pages))
         .route("/api/library/page", get(library_cbz_page))
@@ -2423,6 +2503,13 @@ fn normalize_uuid(value: &str) -> Result<String> {
 struct CheckRequest {
     #[serde(default)]
     download: Option<bool>,
+    bookmark: Option<CheckBookmark>,
+}
+
+#[derive(Deserialize)]
+struct CheckBookmark {
+    provider: Provider,
+    id: String,
 }
 
 async fn check_bookmarks(
@@ -2437,50 +2524,91 @@ async fn check_bookmarks(
             "Content-Type application/json requis.",
         );
     }
-    let opt_in = if body.is_empty() {
-        None
+    let request = if body.is_empty() {
+        CheckRequest::default()
     } else {
         match serde_json::from_slice::<CheckRequest>(&body) {
-            Ok(request) => request.download,
+            Ok(request) => request,
             Err(_) => {
                 return json_error(StatusCode::BAD_REQUEST, "Corps JSON invalide.");
             }
         }
     };
-    // Claim the single-flight slot before publishing progress so a second
-    // request (or the scheduler) sees an active check and does not start one.
-    let Some(lease) = state.check_slot.try_acquire() else {
-        let progress = state.check_progress.lock().await.clone();
-        return (StatusCode::ACCEPTED, Json(progress)).into_response();
+    let targeted = request.bookmark.is_some();
+    let current = state.bookmarks.lock().await;
+    let bookmarks = if let Some(target) = request.bookmark {
+        let id = if target.provider == Provider::MangaDex {
+            match normalize_uuid(&target.id) {
+                Ok(id) => id,
+                Err(_) => {
+                    return json_error(StatusCode::BAD_REQUEST, "Identifiant MangaDex invalide.")
+                }
+            }
+        } else {
+            target.id
+        };
+        let bookmark = current
+            .iter()
+            .find(|bookmark| {
+                bookmark.provider == target.provider
+                    && provider_series_id(bookmark.provider, &bookmark.url)
+                        .is_ok_and(|value| value == id)
+            })
+            .cloned();
+        let Some(bookmark) = bookmark else {
+            return json_error(StatusCode::NOT_FOUND, "Manga suivi introuvable.");
+        };
+        vec![bookmark]
+    } else {
+        current.clone()
     };
-    let snapshot = begin_check_progress(&state).await;
-    let bg_state = state.clone();
+    let (lease, snapshot) = begin_check_progress(&state, bookmarks.len(), targeted).await;
+    drop(current);
+    let Some(lease) = lease else {
+        if targeted || snapshot.targeted {
+            return json_error(StatusCode::CONFLICT, "Un contrôle est déjà en cours.");
+        }
+        return (StatusCode::ACCEPTED, Json(snapshot)).into_response();
+    };
     tokio::spawn(async move {
-        execute_check(&bg_state, opt_in, lease).await;
+        execute_check(&state, request.download, bookmarks, lease).await;
     });
     (StatusCode::ACCEPTED, Json(snapshot)).into_response()
 }
 
-/// Publish a fresh progress snapshot for a check that just claimed the slot.
-async fn begin_check_progress(state: &AppState) -> CheckProgress {
-    let series_total = state.bookmarks.lock().await.len();
+/// Claim the slot and publish progress together so callers can tell which
+/// kind of check is already running.
+async fn begin_check_progress(
+    state: &AppState,
+    series_total: usize,
+    targeted: bool,
+) -> (Option<CheckLease>, CheckProgress) {
     let mut progress = state.check_progress.lock().await;
+    let lease = state.check_slot.try_acquire();
+    if lease.is_none() {
+        return (None, progress.clone());
+    }
     *progress = CheckProgress {
+        check_id: progress.check_id.wrapping_add(1),
+        targeted,
         active: true,
         series_checked: 0,
         series_total,
         chapters_checked: 0,
         last_report: None,
     };
-    progress.clone()
+    (lease, progress.clone())
 }
 
 /// Run one check if the slot is free. Returns `None` when another check (for
 /// example the dashboard button) already owns it.
 async fn run_check_once(state: &AppState, auto_download: Option<bool>) -> Option<CheckReport> {
-    let lease = state.check_slot.try_acquire()?;
-    begin_check_progress(state).await;
-    Some(execute_check(state, auto_download, lease).await)
+    let current = state.bookmarks.lock().await;
+    let (lease, _) = begin_check_progress(state, current.len(), false).await;
+    let lease = lease?;
+    let bookmarks = current.clone();
+    drop(current);
+    Some(execute_check(state, auto_download, bookmarks, lease).await)
 }
 
 /// Run a check that already owns the slot and always publish its final state,
@@ -2488,11 +2616,12 @@ async fn run_check_once(state: &AppState, auto_download: Option<bool>) -> Option
 async fn execute_check(
     state: &AppState,
     auto_download: Option<bool>,
+    bookmarks: Vec<Bookmark>,
     lease: CheckLease,
 ) -> CheckReport {
     let worker_state = state.clone();
     execute_check_with(state, lease, move || async move {
-        perform_check(&worker_state, auto_download).await
+        perform_check(&worker_state, auto_download, bookmarks).await
     })
     .await
 }
@@ -2521,8 +2650,8 @@ where
         let mut progress = state.check_progress.lock().await;
         progress.active = false;
         progress.last_report = Some(report.clone());
+        drop(lease);
     }
-    drop(lease);
     report
 }
 
@@ -2534,12 +2663,19 @@ async fn downloads(State(state): State<AppState>) -> Json<Vec<ActiveDownload>> {
     Json(state.downloads.lock().await.clone())
 }
 
-/// Inspect every bookmark once. This runs inside the single-flight worker; the
+async fn download_history(State(state): State<AppState>) -> Json<Vec<DownloadHistoryItem>> {
+    Json(state.download_history.lock().await.clone())
+}
+
+/// Inspect the selected bookmarks once. This runs inside the single-flight worker; the
 /// caller owns the check lease and the progress bookkeeping.
-async fn perform_check(state: &AppState, auto_download: Option<bool>) -> CheckReport {
+async fn perform_check(
+    state: &AppState,
+    auto_download: Option<bool>,
+    mut list: Vec<Bookmark>,
+) -> CheckReport {
     let configured_auto = state.settings.lock().await.auto_download;
     let auto_download = auto_download.unwrap_or(configured_auto);
-    let mut list = state.bookmarks.lock().await.clone();
     let mut report = CheckReport::default();
     for (index, bookmark) in list.iter_mut().enumerate() {
         if state.shutdown.load(Ordering::Acquire) {
@@ -2652,8 +2788,7 @@ async fn perform_check(state: &AppState, auto_download: Option<bool>) -> CheckRe
         let downloaded_before = report.downloaded;
         let mut completed = true;
         if auto_download {
-            let mut download_state = state.clone();
-            if let Some(path) = &bookmark.destination {
+            let target_dir = if let Some(path) = &bookmark.destination {
                 let Some(root) = resolve_destination(state, path) else {
                     report.errors.push(format!(
                         "{} : destination indisponible ({})",
@@ -2673,11 +2808,13 @@ async fn perform_check(state: &AppState, auto_download: Option<bool>) -> CheckRe
                     .await;
                     continue;
                 };
-                download_state.config.download_dir = root;
-            }
+                root
+            } else {
+                state.config.download_dir.clone()
+            };
             for chapter in &new_chapters {
                 let already_downloaded = {
-                    let download_dir = download_state.config.download_dir.clone();
+                    let download_dir = target_dir.clone();
                     let provider_id = bookmark.provider.id();
                     let series_id = series_id.clone();
                     let series_title = bookmark.title.clone();
@@ -2715,8 +2852,14 @@ async fn perform_check(state: &AppState, auto_download: Option<bool>) -> CheckRe
                     "Téléchargement en cours",
                 )
                 .await;
-                match download_chapter(&download_state, chapter, bookmark.provider, &bookmark.title)
-                    .await
+                match download_chapter(
+                    state,
+                    &target_dir,
+                    chapter,
+                    bookmark.provider,
+                    &bookmark.title,
+                )
+                .await
                 {
                     Ok(()) => {
                         report.downloaded += 1;
@@ -2978,17 +3121,12 @@ async fn load_remote_chapters(
 }
 
 fn chapter_directory(
-    state: &AppState,
+    download_dir: &Path,
     series_title: &str,
     chapter_title: &str,
     chapter_id: &str,
 ) -> PathBuf {
-    crate::archive::chapter_output_directory(
-        &state.config.download_dir,
-        series_title,
-        chapter_title,
-        chapter_id,
-    )
+    crate::archive::chapter_output_directory(download_dir, series_title, chapter_title, chapter_id)
 }
 
 async fn set_activity(
@@ -3135,30 +3273,111 @@ async fn fetch_page_bytes(
 
 async fn download_chapter(
     state: &AppState,
+    target_dir: &Path,
     chapter: &RemoteChapter,
     provider: Provider,
     series_title: &str,
 ) -> Result<()> {
     begin_download(state, series_title, &chapter.title, provider).await;
-    let result = download_chapter_inner(state, chapter, provider, series_title).await;
+    let result = download_chapter_inner(state, target_dir, chapter, provider, series_title).await;
+    let history_snapshot = match &result {
+        Ok(info) => {
+            Some(push_download_history(state, series_title, &chapter.title, provider, info).await)
+        }
+        Err(_) => None,
+    };
     finish_download(state, series_title, &chapter.title).await;
-    result
+    if let Some(snapshot) = history_snapshot {
+        persist_download_history(state, snapshot).await;
+    }
+    result.map(|_| ())
+}
+
+async fn finalize_chapter_download(
+    export_cbz: bool,
+    chapter_dir: &Path,
+    final_directory: PathBuf,
+    series_title: &str,
+    chapter_title: &str,
+    pages: usize,
+    total_bytes: u64,
+    mangadex: Option<&mangadex::Chapter>,
+) -> Result<CompletedDownloadInfo> {
+    if export_cbz {
+        let archive_path = crate::archive::chapter_archive_path(&final_directory);
+        let cbz_dir = chapter_dir.to_path_buf();
+        let cbz_target = archive_path.clone();
+        let series_title = series_title.to_owned();
+        let chapter_title = chapter_title.to_owned();
+        let metadata_owned = mangadex.map(|chapter| {
+            (
+                chapter.volume.clone(),
+                chapter.chapter_number.clone(),
+                chapter.scanlation_group_name.clone(),
+                chapter.translated_language.clone(),
+            )
+        });
+        let size_bytes = tokio::task::spawn_blocking(move || -> Result<u64> {
+            crate::archive::publish_cbz(&cbz_dir, &cbz_target, |target| {
+                if let Some((volume, number, translator, language)) = &metadata_owned {
+                    let metadata = crate::archive::ComicMetadata {
+                        volume: volume.as_deref(),
+                        number: number.as_deref(),
+                        translator: translator.as_deref(),
+                        language: Some(language),
+                    };
+                    crate::archive::create_cbz_from_dir_with_metadata(
+                        &cbz_dir,
+                        target,
+                        &series_title,
+                        &chapter_title,
+                        Some(&metadata),
+                    )
+                } else {
+                    crate::archive::create_cbz_from_dir(
+                        &cbz_dir,
+                        target,
+                        &series_title,
+                        &chapter_title,
+                    )
+                }
+            })?;
+            Ok(fs::metadata(&cbz_target)
+                .map(|meta| meta.len())
+                .unwrap_or(0))
+        })
+        .await
+        .context("join CBZ publication task")??;
+        return Ok(CompletedDownloadInfo {
+            output_path: archive_path,
+            pages,
+            size_bytes,
+        });
+    }
+    tokio::fs::write(chapter_dir.join(".complete"), b"ok").await?;
+    let _ = tokio::fs::remove_file(chapter_dir.join(".in-progress")).await;
+    Ok(CompletedDownloadInfo {
+        output_path: final_directory,
+        pages,
+        size_bytes: total_bytes,
+    })
 }
 
 async fn download_chapter_inner(
     state: &AppState,
+    target_dir: &Path,
     chapter: &RemoteChapter,
     provider: Provider,
     series_title: &str,
-) -> Result<()> {
+) -> Result<CompletedDownloadInfo> {
     if provider == Provider::MangaDex {
-        return download_mangadex_chapter(state, chapter, series_title).await;
+        return download_mangadex_chapter(state, target_dir, chapter, series_title).await;
     }
     if provider == Provider::MangaPill {
-        return download_mangapill_chapter(state, chapter, series_title).await;
+        return download_mangapill_chapter(state, target_dir, chapter, series_title).await;
     }
     if provider == Provider::MangaDot {
-        return download_mangadot_chapter(state, chapter, series_title).await;
+        return download_mangadot_chapter(state, target_dir, chapter, series_title).await;
     }
     let chapter_url = chapter
         .url
@@ -3192,7 +3411,7 @@ async fn download_chapter_inner(
     );
 
     let export_cbz = state.settings.lock().await.export_cbz;
-    let final_directory = chapter_directory(state, series_title, &chapter.title, &chapter.id);
+    let final_directory = chapter_directory(target_dir, series_title, &chapter.title, &chapter.id);
     let staging = staging_tempdir_for(export_cbz, &state.config.staging_dir)?;
     let chapter_dir = staging
         .as_ref()
@@ -3204,6 +3423,7 @@ async fn download_chapter_inner(
         let _ = tokio::fs::remove_file(chapter_dir.join(".complete")).await;
     }
     tokio::fs::write(chapter_dir.join(".in-progress"), b"downloading").await?;
+    let mut total_bytes: u64 = 0;
     for (index, image_url) in image_urls.iter().enumerate() {
         if state.shutdown.load(Ordering::Acquire) {
             bail!("shutting down");
@@ -3211,6 +3431,7 @@ async fn download_chapter_inner(
         tokio::time::sleep(provider_delay(state, provider).await).await;
         let (bytes, extension) =
             fetch_page_bytes(state, image_url, chapter_url.as_str(), provider, index).await?;
+        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
         let page_path = chapter_dir.join(format!("{:03}.{extension}", index + 1));
         tokio::fs::write(&page_path, &bytes)
             .await
@@ -3224,30 +3445,25 @@ async fn download_chapter_inner(
         )
         .await;
     }
-    if export_cbz {
-        let archive_path = crate::archive::chapter_archive_path(&final_directory);
-        let cbz_dir = chapter_dir.clone();
-        let series_title = series_title.to_owned();
-        let chapter_title = chapter.title.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::archive::publish_cbz(&cbz_dir, &archive_path, |target| {
-                crate::archive::create_cbz_from_dir(&cbz_dir, target, &series_title, &chapter_title)
-            })
-        })
-        .await
-        .context("join CBZ publication task")??;
-        return Ok(());
-    }
-    tokio::fs::write(chapter_dir.join(".complete"), b"ok").await?;
-    let _ = tokio::fs::remove_file(chapter_dir.join(".in-progress")).await;
-    Ok(())
+    finalize_chapter_download(
+        export_cbz,
+        &chapter_dir,
+        final_directory,
+        series_title,
+        &chapter.title,
+        image_urls.len(),
+        total_bytes,
+        None,
+    )
+    .await
 }
 
 async fn download_mangapill_chapter(
     state: &AppState,
+    target_dir: &Path,
     remote: &RemoteChapter,
     series_title: &str,
-) -> Result<()> {
+) -> Result<CompletedDownloadInfo> {
     let chapter_url = remote
         .url
         .as_ref()
@@ -3258,79 +3474,24 @@ async fn download_mangapill_chapter(
         !page_urls.is_empty(),
         "MangaPill chapter has no page images"
     );
-    anyhow::ensure!(
-        page_urls.len() <= MAX_PAGES_PER_CHAPTER,
-        "MangaPill chapter has too many pages ({})",
-        page_urls.len()
-    );
-
-    let export_cbz = state.settings.lock().await.export_cbz;
-    let final_directory = chapter_directory(state, series_title, &remote.title, &remote.id);
-    let staging = staging_tempdir_for(export_cbz, &state.config.staging_dir)?;
-    let chapter_dir = staging
-        .as_ref()
-        .map(|directory| directory.path().to_owned())
-        .unwrap_or_else(|| final_directory.clone());
-    fs::create_dir_all(&chapter_dir)
-        .with_context(|| format!("create {}", chapter_dir.display()))?;
-    let complete_marker = chapter_dir.join(".complete");
-    if !export_cbz {
-        let _ = tokio::fs::remove_file(&complete_marker).await;
-    }
-    let progress_marker = chapter_dir.join(".in-progress");
-    tokio::fs::write(&progress_marker, b"downloading").await?;
-
-    for (index, page_url) in page_urls.iter().enumerate() {
-        if state.shutdown.load(Ordering::Acquire) {
-            bail!("shutting down");
-        }
-        tokio::time::sleep(provider_delay(state, Provider::MangaPill).await).await;
-        let (bytes, extension) = fetch_page_bytes(
-            state,
-            page_url,
-            chapter_url.as_str(),
-            Provider::MangaPill,
-            index,
-        )
-        .await?;
-        let page_path = chapter_dir.join(format!("{:03}.{extension}", index + 1));
-        tokio::fs::write(&page_path, &bytes)
-            .await
-            .with_context(|| format!("write {}", page_path.display()))?;
-        update_download_progress(
-            state,
-            series_title,
-            &remote.title,
-            index + 1,
-            page_urls.len(),
-        )
-        .await;
-    }
-
-    if export_cbz {
-        let archive_path = crate::archive::chapter_archive_path(&final_directory);
-        let cbz_dir = chapter_dir.clone();
-        let series_title = series_title.to_owned();
-        let chapter_title = remote.title.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::archive::publish_cbz(&cbz_dir, &archive_path, |target| {
-                crate::archive::create_cbz_from_dir(&cbz_dir, target, &series_title, &chapter_title)
-            })
-        })
-        .await
-        .context("join CBZ publication task")??;
-        return Ok(());
-    }
-    tokio::fs::write(&complete_marker, b"ok").await?;
-    let _ = tokio::fs::remove_file(progress_marker).await;
-    Ok(())
+    download_resolved_pages(
+        state,
+        target_dir,
+        remote,
+        series_title,
+        &page_urls,
+        chapter_url,
+        Provider::MangaPill,
+    )
+    .await
 }
 
 async fn download_mangadot_chapter(
     state: &AppState,
+    target_dir: &Path,
     remote: &RemoteChapter,
     series_title: &str,
-) -> Result<()> {
+) -> Result<CompletedDownloadInfo> {
     let chapter_url = remote
         .url
         .as_ref()
@@ -3340,6 +3501,7 @@ async fn download_mangadot_chapter(
     anyhow::ensure!(!page_urls.is_empty(), "MangaDot chapter has no page images");
     download_resolved_pages(
         state,
+        target_dir,
         remote,
         series_title,
         &page_urls,
@@ -3351,12 +3513,13 @@ async fn download_mangadot_chapter(
 
 async fn download_resolved_pages(
     state: &AppState,
+    target_dir: &Path,
     remote: &RemoteChapter,
     series_title: &str,
     page_urls: &[Url],
     referer: &Url,
     provider: Provider,
-) -> Result<()> {
+) -> Result<CompletedDownloadInfo> {
     anyhow::ensure!(
         page_urls.len() <= MAX_PAGES_PER_CHAPTER,
         "{} chapter has too many pages ({})",
@@ -3364,7 +3527,7 @@ async fn download_resolved_pages(
         page_urls.len()
     );
     let export_cbz = state.settings.lock().await.export_cbz;
-    let final_directory = chapter_directory(state, series_title, &remote.title, &remote.id);
+    let final_directory = chapter_directory(target_dir, series_title, &remote.title, &remote.id);
     let staging = staging_tempdir_for(export_cbz, &state.config.staging_dir)?;
     let chapter_dir = staging
         .as_ref()
@@ -3377,6 +3540,7 @@ async fn download_resolved_pages(
     }
     tokio::fs::write(chapter_dir.join(".in-progress"), b"downloading").await?;
     let delay = provider_delay(state, provider).await;
+    let mut total_bytes: u64 = 0;
     for (index, page_url) in page_urls.iter().enumerate() {
         if state.shutdown.load(Ordering::Acquire) {
             bail!("shutting down");
@@ -3384,6 +3548,7 @@ async fn download_resolved_pages(
         tokio::time::sleep(delay).await;
         let (bytes, extension) =
             fetch_page_bytes(state, page_url, referer.as_str(), provider, index).await?;
+        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
         let page_path = chapter_dir.join(format!("{:03}.{extension}", index + 1));
         tokio::fs::write(&page_path, &bytes)
             .await
@@ -3398,23 +3563,17 @@ async fn download_resolved_pages(
         .await;
     }
 
-    if export_cbz {
-        let archive_path = crate::archive::chapter_archive_path(&final_directory);
-        let cbz_dir = chapter_dir.clone();
-        let series_title = series_title.to_owned();
-        let chapter_title = remote.title.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::archive::publish_cbz(&cbz_dir, &archive_path, |target| {
-                crate::archive::create_cbz_from_dir(&cbz_dir, target, &series_title, &chapter_title)
-            })
-        })
-        .await
-        .context("join CBZ publication task")??;
-        return Ok(());
-    }
-    tokio::fs::write(chapter_dir.join(".complete"), b"ok").await?;
-    let _ = tokio::fs::remove_file(chapter_dir.join(".in-progress")).await;
-    Ok(())
+    finalize_chapter_download(
+        export_cbz,
+        &chapter_dir,
+        final_directory,
+        series_title,
+        &remote.title,
+        page_urls.len(),
+        total_bytes,
+        None,
+    )
+    .await
 }
 
 /// Per-connector pacing, mirroring the desktop defaults and safety floors.
@@ -3424,9 +3583,10 @@ async fn provider_delay(state: &AppState, provider: Provider) -> Duration {
 
 async fn download_mangadex_chapter(
     state: &AppState,
+    target_dir: &Path,
     remote: &RemoteChapter,
     series_title: &str,
-) -> Result<()> {
+) -> Result<CompletedDownloadInfo> {
     let chapter = remote
         .mangadex
         .as_ref()
@@ -3440,7 +3600,7 @@ async fn download_mangadex_chapter(
         pages.len()
     );
     let export_cbz = state.settings.lock().await.export_cbz;
-    let final_directory = chapter_directory(state, series_title, &remote.title, &chapter.id);
+    let final_directory = chapter_directory(target_dir, series_title, &remote.title, &chapter.id);
     let staging = staging_tempdir_for(export_cbz, &state.config.staging_dir)?;
     let chapter_dir = staging
         .as_ref()
@@ -3452,6 +3612,7 @@ async fn download_mangadex_chapter(
         let _ = tokio::fs::remove_file(chapter_dir.join(".complete")).await;
     }
     tokio::fs::write(chapter_dir.join(".in-progress"), b"downloading").await?;
+    let mut total_bytes: u64 = 0;
     for (index, page_url) in pages.iter().enumerate() {
         if state.shutdown.load(Ordering::Acquire) {
             bail!("shutting down");
@@ -3465,6 +3626,7 @@ async fn download_mangadex_chapter(
             index,
         )
         .await?;
+        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
         tokio::fs::write(
             chapter_dir.join(format!("{:03}.{extension}", index + 1)),
             &bytes,
@@ -3473,39 +3635,17 @@ async fn download_mangadex_chapter(
         .with_context(|| format!("write MangaDex page {}", index + 1))?;
         update_download_progress(state, series_title, &remote.title, index + 1, pages.len()).await;
     }
-    if export_cbz {
-        let archive_path = crate::archive::chapter_archive_path(&final_directory);
-        let cbz_dir = chapter_dir.clone();
-        let series_title = series_title.to_owned();
-        let chapter_title = remote.title.clone();
-        let volume = chapter.volume.clone();
-        let number = chapter.chapter_number.clone();
-        let translator = chapter.scanlation_group_name.clone();
-        let language = chapter.translated_language.clone();
-        tokio::task::spawn_blocking(move || {
-            let metadata = crate::archive::ComicMetadata {
-                volume: volume.as_deref(),
-                number: number.as_deref(),
-                translator: translator.as_deref(),
-                language: Some(&language),
-            };
-            crate::archive::publish_cbz(&cbz_dir, &archive_path, |target| {
-                crate::archive::create_cbz_from_dir_with_metadata(
-                    &cbz_dir,
-                    target,
-                    &series_title,
-                    &chapter_title,
-                    Some(&metadata),
-                )
-            })
-        })
-        .await
-        .context("join CBZ publication task")??;
-        return Ok(());
-    }
-    tokio::fs::write(chapter_dir.join(".complete"), b"ok").await?;
-    let _ = tokio::fs::remove_file(chapter_dir.join(".in-progress")).await;
-    Ok(())
+    finalize_chapter_download(
+        export_cbz,
+        &chapter_dir,
+        final_directory,
+        series_title,
+        &remote.title,
+        pages.len(),
+        total_bytes,
+        Some(chapter),
+    )
+    .await
 }
 
 fn env_u64(name: &str, default: u64) -> u64 {
@@ -4224,6 +4364,7 @@ mod auth_tests {
             check_progress: Arc::new(Mutex::new(CheckProgress::default())),
             check_slot: CheckSlot::default(),
             downloads: Arc::new(Mutex::new(Vec::new())),
+            download_history: Arc::new(Mutex::new(Vec::new())),
             next_check_at: Arc::new(Mutex::new(None)),
             shutdown: Arc::new(AtomicBool::new(false)),
         }
@@ -4503,6 +4644,93 @@ mod auth_tests {
         assert!(finished["last_report"].is_object());
         assert_eq!(finished["last_report"]["updated"], 0);
         assert_eq!(finished["last_report"]["unchanged"], 0);
+    }
+
+    #[tokio::test]
+    async fn manual_bookmark_check_only_visits_the_selected_provider_and_id() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = test_state(None);
+        state.storage_path = directory.path().join("bookmarks.json");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap();
+        // Close the local connection during the source request so the test
+        // can observe the selected entry without contacting a live connector.
+        tokio::spawn(async move { drop(listener.accept().await.unwrap()) });
+        state.client = Client::builder()
+            .no_proxy()
+            .resolve("weebcentral.com", local)
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        state.bookmarks.lock().await.extend([
+            Bookmark {
+                title: "Refresh this manga".to_owned(),
+                url: format!(
+                    "https://weebcentral.com:{}/series/123/Selected",
+                    local.port()
+                ),
+                ..Bookmark::default()
+            },
+            Bookmark {
+                title: "Leave this manga alone".to_owned(),
+                url: "https://mangadot.to/manga/123".to_owned(),
+                provider: Provider::MangaDot,
+                ..Bookmark::default()
+            },
+        ]);
+        let app = build_router(state.clone(), ApiAuth::new(None, false));
+        let request = |body: &'static str| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/check")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap()
+        };
+        let response = app
+            .clone()
+            .oneshot(request(
+                r#"{"bookmark":{"provider":"weebcentral","id":"456"}}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let target = r#"{"download":false,"bookmark":{"provider":"weebcentral","id":"123"}}"#;
+        let (lease, _) = begin_check_progress(&state, 2, false).await;
+        let response = app.clone().oneshot(request(target)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        drop(lease);
+
+        let response = app.oneshot(request(target)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let started: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(started["series_total"], 1);
+        assert_eq!(started["active"], true);
+        let finished = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let progress = state.check_progress.lock().await.clone();
+                if !progress.active {
+                    break progress;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(finished.series_checked, 1);
+        let report = finished.last_report.unwrap();
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors[0].starts_with("Refresh this manga:"));
+        assert!(state
+            .activity
+            .lock()
+            .await
+            .iter()
+            .all(|item| item.series == "Refresh this manga"));
     }
 
     #[test]
@@ -4907,8 +5135,8 @@ mod auth_tests {
         let directory = tempfile::tempdir().unwrap();
         let mut state = test_state(None);
         state.storage_path = directory.path().join("bookmarks.json");
-        let manual = state.check_slot.try_acquire().unwrap();
-        let snapshot = begin_check_progress(&state).await;
+        let (manual, snapshot) = begin_check_progress(&state, 0, false).await;
+        let manual = manual.unwrap();
         assert!(snapshot.active);
 
         assert!(
@@ -4930,8 +5158,8 @@ mod auth_tests {
         let directory = tempfile::tempdir().unwrap();
         let mut state = test_state(None);
         state.storage_path = directory.path().join("bookmarks.json");
-        let lease = state.check_slot.try_acquire().unwrap();
-        begin_check_progress(&state).await;
+        let (lease, _) = begin_check_progress(&state, 0, false).await;
+        let lease = lease.unwrap();
 
         let report = execute_check_with(&state, lease, || async { panic_on_purpose() }).await;
         assert!(
@@ -5487,6 +5715,95 @@ mod auth_tests {
         assert!(saved[0].updated_at > 0);
     }
 
+    #[tokio::test]
+    async fn download_history_keeps_last_20_files_persisted_and_exposed() {
+        let directory = tempfile::tempdir().unwrap();
+        let download_dir = directory.path().join("downloads");
+        let custom_dir = directory.path().join("custom");
+        let mut state = test_state(None);
+        state.storage_path = directory.path().join("bookmarks.json");
+        state.config.download_dir = download_dir.clone();
+
+        for idx in 1..=22 {
+            let output_path = if idx == 22 {
+                custom_dir.join("Berserk").join("Ch. 22.cbz")
+            } else {
+                download_dir
+                    .join("One Piece")
+                    .join(format!("Ch. {idx}.cbz"))
+            };
+            let snapshot = push_download_history(
+                &state,
+                if idx == 22 { "Berserk" } else { "One Piece" },
+                &format!("Ch. {idx}"),
+                Provider::WeebCentral,
+                &CompletedDownloadInfo {
+                    output_path,
+                    pages: 10 + idx,
+                    size_bytes: 1000 * idx as u64,
+                },
+            )
+            .await;
+            persist_download_history(&state, snapshot).await;
+        }
+
+        // Re-downloading an existing file moves it to the top without duplicating.
+        let snapshot = push_download_history(
+            &state,
+            "One Piece",
+            "Ch. 5",
+            Provider::WeebCentral,
+            &CompletedDownloadInfo {
+                output_path: download_dir.join("One Piece").join("Ch. 5.cbz"),
+                pages: 15,
+                size_bytes: 5555,
+            },
+        )
+        .await;
+        persist_download_history(&state, snapshot).await;
+
+        let saved: Vec<DownloadHistoryItem> =
+            read_json(&directory.path().join("download-history.json"))
+                .unwrap()
+                .unwrap();
+        assert_eq!(saved.len(), DOWNLOAD_HISTORY_LIMIT);
+        assert_eq!(saved[0].series, "One Piece");
+        assert_eq!(saved[0].chapter, "Ch. 5");
+        assert_eq!(saved[0].file, "One Piece/Ch. 5.cbz");
+        assert_eq!(saved[0].size_bytes, 5555);
+        assert_eq!(saved[1].series, "Berserk");
+        assert_eq!(
+            saved[1].file,
+            custom_dir
+                .join("Berserk")
+                .join("Ch. 22.cbz")
+                .display()
+                .to_string()
+        );
+        assert!(!saved.iter().any(|item| item.chapter == "Ch. 1"));
+        assert!(!saved.iter().any(|item| item.chapter == "Ch. 2"));
+        assert_eq!(
+            saved.iter().filter(|item| item.chapter == "Ch. 5").count(),
+            1
+        );
+
+        let app = build_router(state, ApiAuth::default());
+        let response = app
+            .oneshot(
+                Request::get("/api/downloads/history")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let returned: Vec<DownloadHistoryItem> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(returned, saved);
+    }
+
     #[test]
     fn dashboard_ui_reflects_updated_theme_and_layout() {
         assert!(HTML.contains("/assets/logo.png"));
@@ -5499,5 +5816,7 @@ mod auth_tests {
         assert!(HTML.contains("id=\"setting-export-cbz\""));
         assert!(HTML.contains("id=\"setting-mangadex-lang\""));
         assert!(HTML.contains("id=\"setting-naming-template\""));
+        assert!(HTML.contains("id=\"downloads-history\""));
+        assert!(HTML.contains("/api/downloads/history"));
     }
 }

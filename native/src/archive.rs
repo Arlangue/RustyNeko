@@ -732,16 +732,18 @@ fn normalized_titles_match(left: &str, right: &str) -> bool {
         && !suffix.starts_with("half")
 }
 
-/// Keep the pages outside the library and publish the archive only after verification.
+/// Build and verify a temporary sibling before replacing the destination archive.
 pub fn publish_cbz(
     pages: &Path,
     target: &Path,
     create: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
-    let parent = target
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .context("CBZ has no destination folder")?;
+    let parent = target.parent().context("CBZ has no destination folder")?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     fs::create_dir_all(parent)?;
     let temporary = tempfile::Builder::new()
         .prefix(".rustyneko-")
@@ -753,28 +755,9 @@ pub fn publish_cbz(
     Ok(())
 }
 
-/// Remove generated pages only after the completed archive can be opened.
-pub fn retain_cbz_only(directory: &Path) -> Result<()> {
-    let pages = validate_generated_pages(directory, &chapter_archive_path(directory))?;
-    for page in pages {
-        fs::remove_file(page)?;
-    }
-    for marker in [".complete", ".in-progress", ".mangadex.json"] {
-        match fs::remove_file(directory.join(marker)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    if fs::read_dir(directory)?.next().is_none() {
-        fs::remove_dir(directory)?;
-    }
-    Ok(())
-}
-
-fn validate_generated_pages(directory: &Path, archive: &Path) -> Result<Vec<PathBuf>> {
+fn validate_generated_pages(directory: &Path, archive: &Path) -> Result<()> {
     let mut cbz = ZipArchive::new(File::open(archive)?)?;
-    let mut pages = Vec::new();
+    let mut has_pages = false;
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -801,11 +784,11 @@ fn validate_generated_pages(directory: &Path, archive: &Path) -> Result<Vec<Path
             if archived.compression() != CompressionMethod::Stored {
                 std::io::copy(&mut archived, &mut std::io::sink())?;
             }
-            pages.push(path);
+            has_pages = true;
         }
     }
-    anyhow::ensure!(!pages.is_empty(), "No generated pages found in the CBZ");
-    Ok(pages)
+    anyhow::ensure!(has_pages, "No generated pages found in the CBZ");
+    Ok(())
 }
 
 #[cfg(any(feature = "gui", test))]
@@ -1220,38 +1203,6 @@ mod tests {
         .unwrap();
         assert!(cbz_has_pages(&archive));
         assert_eq!(fs::read_dir(archive.parent().unwrap()).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn keeps_generated_images_until_the_cbz_is_verified() {
-        let root = std::env::temp_dir().join(format!(
-            "rustyneko-cbz-cleanup-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let chapter = root.join("Chapter 1.5");
-        fs::create_dir_all(&chapter).unwrap();
-        let image = chapter.join("001.jpg");
-        fs::write(&image, b"example page").unwrap();
-        assert!(retain_cbz_only(&chapter).is_err());
-        assert!(image.is_file());
-        let target = chapter_archive_path(&chapter);
-        create_cbz_from_dir(&chapter, &target, "Example", "Chapter 1.5").unwrap();
-        retain_cbz_only(&chapter).unwrap();
-        assert!(!chapter.exists());
-        assert!(cbz_has_pages(&target));
-        #[cfg(feature = "gui")]
-        {
-            let mut reader = crate::reader::ReaderState::open("example", &target).unwrap();
-            assert_eq!(
-                reader.archive_page().unwrap().unwrap().1.as_ref(),
-                b"example page"
-            );
-        }
-        fs::remove_file(target).unwrap();
-        fs::remove_dir(root).unwrap();
     }
 
     #[test]

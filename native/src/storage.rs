@@ -17,16 +17,26 @@ use std::{
     sync::OnceLock,
 };
 
-static DATA_ROOT: OnceLock<PathBuf> = OnceLock::new();
-#[cfg(feature = "gui")]
-static CONFIG_ROOT: OnceLock<PathBuf> = OnceLock::new();
+struct ProfileRoots {
+    data: PathBuf,
+    config: PathBuf,
+}
 
-/// Existing portable data folder next to the executable, if any.
-pub fn portable_userdata_dir() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("userdata")))
-        .filter(|dir| dir.is_dir())
+static PROFILE_ROOTS: OnceLock<ProfileRoots> = OnceLock::new();
+
+fn profile_roots() -> &'static ProfileRoots {
+    PROFILE_ROOTS.get_or_init(|| {
+        let data = default_data_root();
+        let config = if cfg!(feature = "gui") {
+            default_config_root()
+        } else {
+            data.clone()
+        };
+        let portable = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("userdata")));
+        resolve_profile(ProfileRoots { data, config }, portable)
+    })
 }
 
 /// Root for mutable application data such as bookmarks, notifications and the
@@ -38,9 +48,7 @@ pub fn data_root() -> PathBuf {
     }
     #[cfg(not(test))]
     {
-        DATA_ROOT
-            .get_or_init(|| resolve_root(default_data_root()))
-            .clone()
+        profile_roots().data.clone()
     }
 }
 
@@ -54,9 +62,7 @@ pub fn config_root() -> PathBuf {
     }
     #[cfg(not(test))]
     {
-        CONFIG_ROOT
-            .get_or_init(|| resolve_root(default_config_root()))
-            .clone()
+        profile_roots().config.clone()
     }
 }
 
@@ -119,25 +125,32 @@ fn default_config_root() -> PathBuf {
         .join("RustyNeko")
 }
 
-fn resolve_root(preferred: PathBuf) -> PathBuf {
-    if let Some(userdata) = portable_userdata_dir() {
-        return userdata;
+fn resolve_profile(preferred: ProfileRoots, portable: Option<PathBuf>) -> ProfileRoots {
+    let Some(portable) = portable else {
+        return preferred;
+    };
+    if portable.is_dir() {
+        return ProfileRoots {
+            data: portable.clone(),
+            config: portable,
+        };
     }
-    if is_writable_dir(&preferred) {
+    if is_writable_dir(&preferred.data)
+        && (preferred.data == preferred.config || is_writable_dir(&preferred.config))
+    {
         return preferred;
     }
 
-    let fallback = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("userdata")));
-    if let Some(fallback) = fallback.filter(|dir| is_writable_dir(dir)) {
-        migrate_profile_files(&fallback);
+    if is_writable_dir(&portable) {
+        migrate_profile_files_from(&[preferred.data, preferred.config], &portable);
         crate::logger::write_stderr(format!(
-            "RustyNeko: {} is not writable, using {}",
-            preferred.display(),
-            fallback.display()
+            "RustyNeko: system profile is not fully writable, using {}",
+            portable.display()
         ));
-        return fallback;
+        return ProfileRoots {
+            data: portable.clone(),
+            config: portable,
+        };
     }
 
     preferred
@@ -149,18 +162,14 @@ fn is_writable_dir(dir: &Path) -> bool {
     if fs::create_dir_all(dir).is_err() {
         return false;
     }
-    let probe = dir.join(format!(".write-test-{}", std::process::id()));
-    let writable = match fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&probe)
-    {
-        Ok(mut file) => file.write_all(b"ok").is_ok() && file.sync_all().is_ok(),
-        Err(_) => false,
-    };
-    let _ = fs::remove_file(&probe);
-    writable
+    tempfile::Builder::new()
+        .prefix(".write-test-")
+        .tempfile_in(dir)
+        .and_then(|mut probe| {
+            probe.write_all(b"ok")?;
+            probe.as_file().sync_all()
+        })
+        .is_ok()
 }
 
 const PROFILE_FILES: &[&str] = &[
@@ -179,14 +188,8 @@ const PROFILE_FILES: &[&str] = &[
     "settings.json",
     "destinations.json",
     "activity.json",
+    "download-history.json",
 ];
-
-/// Copy the existing profile into the portable fallback. Existing files in the
-/// destination win so a failed migration can be retried without clobbering
-/// newer data.
-fn migrate_profile_files(destination: &Path) {
-    migrate_profile_files_from(&[default_data_root(), default_config_root()], destination);
-}
 
 fn migrate_profile_files_from(sources: &[PathBuf], destination: &Path) {
     for source in sources {
@@ -196,8 +199,22 @@ fn migrate_profile_files_from(sources: &[PathBuf], destination: &Path) {
             if to.exists() || !from.is_file() {
                 continue;
             }
-            if let Ok(bytes) = fs::read(&from) {
-                let _ = fs::write(&to, bytes);
+            let copied = (|| -> std::io::Result<()> {
+                let mut source = fs::File::open(&from)?;
+                let mut staged = tempfile::NamedTempFile::new_in(destination)?;
+                std::io::copy(&mut source, &mut staged)?;
+                staged.as_file().sync_all()?;
+                staged.persist_noclobber(&to).map_err(|error| error.error)?;
+                Ok(())
+            })();
+            if let Err(error) = copied {
+                if error.kind() != std::io::ErrorKind::AlreadyExists {
+                    crate::logger::write_stderr(format!(
+                        "RustyNeko: could not copy {} to {}: {error}",
+                        from.display(),
+                        to.display()
+                    ));
+                }
             }
         }
     }
@@ -206,6 +223,44 @@ fn migrate_profile_files_from(sources: &[PathBuf], destination: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_uses_both_system_roots_or_both_portable_roots() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().join("data");
+        let config = directory.path().join("config");
+        let portable = directory.path().join("userdata");
+        let preferred = || ProfileRoots {
+            data: data.clone(),
+            config: config.clone(),
+        };
+        let profile = resolve_profile(preferred(), Some(portable.clone()));
+        assert_eq!(profile.data, data);
+        assert_eq!(profile.config, config);
+        assert!(!portable.exists());
+
+        fs::write(data.join("bookmarks.json"), b"favorites").unwrap();
+        fs::remove_dir(&config).unwrap();
+        fs::write(&config, b"cannot create a config folder here").unwrap();
+        let profile = resolve_profile(preferred(), Some(portable.clone()));
+        assert_eq!(profile.data, portable);
+        assert_eq!(profile.config, portable);
+        assert_eq!(
+            fs::read(portable.join("bookmarks.json")).unwrap(),
+            b"favorites"
+        );
+
+        fs::write(portable.join("bookmarks.json"), b"portable favorites").unwrap();
+        fs::remove_file(&config).unwrap();
+        fs::create_dir(&config).unwrap();
+        let profile = resolve_profile(preferred(), Some(portable.clone()));
+        assert_eq!(profile.data, portable);
+        assert_eq!(profile.config, portable);
+        assert_eq!(
+            fs::read(portable.join("bookmarks.json")).unwrap(),
+            b"portable favorites"
+        );
+    }
 
     #[test]
     fn writable_probe_rejects_a_path_that_is_a_file() {

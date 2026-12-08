@@ -46,6 +46,8 @@ The single `rustyneko` binary exposes multiple modes via `clap`
 An agent with terminal access can use the native CLI to search sources, list
 chapters, or download a chapter to a chosen directory. Run `rustyneko --help` or
 `rustyneko <command> --help` for parameters and provider options.
+With `download --cbz`, the CLI stages only the requested chapter's pages
+and publishes the verified archive beside the output directory.
 
 An HTTP client can control the headless service started from the binary or
 with Docker. Use the JSON responses for agent workflows.
@@ -53,6 +55,7 @@ with Docker. Use the JSON responses for agent workflows.
 | Request | Purpose |
 | --- | --- |
 | `GET /api/health` | Read health and active settings. The `connector` field lists the supported connectors; it is not the active selection. |
+| `GET /api/settings`, `PUT /api/settings` | Read or update persisted runtime settings such as automatic downloads, CBZ export, MangaDex chapter language, and connector delays |
 | `GET /api/search?q=One%20Piece&provider=weebcentral` | Search a connector by title |
 | `GET /api/bookmarks` | List followed series |
 | `POST /api/bookmarks` | Follow a series with JSON fields `title`, `url`, and `provider` |
@@ -63,12 +66,18 @@ with Docker. Use the JSON responses for agent workflows.
 | `GET /api/covers/:provider/:id` | Fetch a cached cover image |
 | `DELETE /api/bookmarks/:provider/:id` | Remove a followed series by provider and series ID |
 | `PUT /api/settings/scheduler` | Persist the check interval (`{"poll_interval_seconds": N}`; `0` disables, otherwise 60 s to one year) |
-| `POST /api/check`, `GET /api/check/progress` | Check followed titles (JSON body `{}` or `{"download":true}`) / poll the running check |
+| `POST /api/check`, `GET /api/check/progress` | Check followed titles and poll the running check. The optional JSON field `download` overrides the server setting for this run. Add `"bookmark":{"provider":"weebcentral","id":"<series-id>"}` to check one followed series. |
 | `GET /api/downloads` | List chapter downloads in progress with page progress |
+| `GET /api/downloads/history` | List the last 20 completed chapter downloads |
 | `GET /api/activity` | Read recent check and download activity |
 | `GET /api/library` | List downloaded CBZ archives under the default download directory |
 | `GET /api/library/pages`, `GET /api/library/page` | Inspect an archive's pages using the series and chapter filenames |
 | `POST /api/auth/logout` | Clear the authentication cookie |
+
+A check starts asynchronously with HTTP 202. A targeted check returns 404
+if the series is absent. A conflicting request returns 409 when either check
+targets a single series. Match `check_id` when polling progress for a specific
+run. The dashboard's per-series refresh button uses this same API.
 
 Set `RUSTYNEKO_AUTH_TOKEN` (or `RUSTYNEKO_AUTH_TOKEN_FILE` for Docker secrets)
 to require authentication on the dashboard and every route above. Accepted
@@ -105,7 +114,7 @@ See the [Docker guide](docs/DOCKER.md) for deployment and API access.
 | `mangapill.rs` | **MangaPill** HTML connector (`search`, `list_chapters`, `page_urls`), off-site redirect blocking, anti-bot detection. |
 | `mangadot.rs` | **MangaDot** connector (`search`, `list_chapters`, `page_urls`), URL validation and chapter parsing. |
 | `archive.rs` | Atomic `.cbz` creation (`publish_cbz` via temporary file + `validate_generated_pages`, `ComicInfo.xml` generation), Windows/POSIX path sanitization (`safe_path_component`), existing download detection (RustyNeko + legacy HakuNeko `Series/Chapter X.cbz` layout). |
-| `downloader.rs` | Shared sequential page downloader (`download_pages`, `DownloadOptions`) with per-page pacing and HTML/empty-page validation, used by CLI, headless server, and desktop UI. JPEG XL pages are transcoded to WebP before being written. |
+| `downloader.rs` | Shared sequential page downloader for the CLI and desktop, with per-page pacing, transient HTTP retries, and HTML/empty-page validation. JPEG XL pages are converted to WebP when decoding succeeds. |
 | `media.rs` | Image format policy shared by downloader, reader, PDF export and headless page serving: decodable/transcodable extension lists, `jxl-oxide` decoder registration, `transcode_page` (lossless WebP, 40 MP limit). |
 | `anilist.rs` | AniList connection: token-first credentials in `anilist.json`, implicit-grant token capture, authorization-code flow, `state` check on callbacks, loopback listener, `ShellExecuteW` URL opening. *(Gated by `#[cfg(feature = "gui")]`)* |
 | `logger.rs` | Optional file logging (`RUSTYNEKO_LOG_ENABLED`), size-capped log rotation. |
@@ -114,9 +123,10 @@ See the [Docker guide](docs/DOCKER.md) for deployment and API access.
 | `bookmark_import.rs` | Legacy `hakuneko.bookmarks` JSON import (10 MiB / 10,000-entry limits, deduplication, unsupported connector reporting). |
 | `mihon.rs` | Pure-Rust Protobuf wire decoder for `.tachibk` (`.proto.gz`) backup import. |
 | `reader.rs` | Native reader state (`ReaderState` for folders and `.cbz` with current-page memory cache, `Contain`/`Width`/`Original` fit modes), on-demand JPEG XL transcoding, and reading progress persistence (`ProgressStore`). *(Gated by `#[cfg(feature = "gui")]`)* |
-| `theme.rs` | 6 dark presets + custom palette persisted in `theme.json`. *(Gated by `#[cfg(feature = "gui")]`)* |
+| `theme.rs` | 13 presets and a custom palette persisted in `theme.json`. RustyNeko is the default preset. *(Gated by `#[cfg(feature = "gui")]`)* |
+| `storage.rs` | Resolves the system data and configuration roots together, selects portable `userdata`, and copies profile files during fallback. |
 | `gui.rs` | Native `eframe`/`egui` desktop app: UI state, request workers, chapter/discovery caches, notifications, library/search/settings/reader views. *(Gated by `#[cfg(feature = "gui")]`)* |
-| `headless.rs` | Headless `axum` HTTP server: `/api/health`, `/api/bookmarks`, `/api/bookmarks/import`, `/api/bookmarks/import-rustyneko`, `/api/bookmarks/import-tachibk`, `/api/destinations`, `/api/bookmarks/:provider/:id/destination`, `/api/settings/scheduler`, `/api/search`, `/api/activity`, `/api/check`, `/api/downloads`, `/api/library`, `/api/library/pages`, `/api/library/page`, `/api/auth/logout`, optional `RUSTYNEKO_AUTH_TOKEN` middleware (Bearer/header/cookie/`?token=`), JPEG XL page transcoding, desktop-aligned per-connector pacing + `tokio` scheduler. |
+| `headless.rs` | Headless `axum` server and the HTTP routes above. Owns runtime settings, the scheduler, downloads, the CBZ library, and optional token authentication. |
 | `headless.html` | Embedded web dashboard for library, search, activity, and administration. |
 
 ---
@@ -126,16 +136,18 @@ See the [Docker guide](docs/DOCKER.md) for deployment and API access.
 - **Desktop GUI**:
   - Bookmarks, discovery caches, notifications, and reading progress live under `data_local_dir()/RustyNeko`. `new-chapters.json` keeps the 20 latest released chapters as a history (including downloaded ones), while `pending-chapters.json` tracks undownloaded notifications used by the bell and automatic downloads. Preferences and themes live under `config_dir()/RustyNeko`.
   - AniList credentials and access token live in `config_dir()/RustyNeko/anilist.json`. The default OAuth redirect URL is `http://localhost:53682/anilist/callback` (register it in the AniList developer application); the AniList `auth pin` URL can be used with the manual code/token field instead.
+  - An existing `userdata` folder next to the executable is the portable profile for both data and configuration. If either system root is unwritable, RustyNeko uses a writable `userdata` folder and copies known profile files into it without replacing existing copies. A custom bookmarks path remains in effect.
   - English is used until a language is selected. Automatic checks run every 60 minutes by default. Automatic downloads are opt-in. The Linux desktop uses `notify-send` to deliver notifications.
   - Downloads are organized per series: `<download_dir>/<Series>/<Chapter>.cbz` (or `<Chapter>/` folder when CBZ export is disabled).
 - **Headless service and Docker**:
   - `RUSTYNEKO_*` environment variables:
-    - `RUSTYNEKO_DATA_DIR` (container default `/config`)
+    - `RUSTYNEKO_DATA_DIR` (explicit server profile root, `/config` in the container, takes precedence over system and portable storage)
     - `RUSTYNEKO_DOWNLOAD_DIR` (container default `/downloads` on Linux; the platform download folder under `RustyNeko/` elsewhere)
     - `RUSTYNEKO_DESTINATION_ROOTS` (extra absolute download roots inside the container, separated by the platform path separator)
     - `RUSTYNEKO_POLL_SECONDS` (`21600` in `Dockerfile`, `docker-compose.yml` and `HeadlessConfig::from_env`; `0` disables the scheduler, otherwise `60` to `31536000` seconds)
     - `RUSTYNEKO_AUTO_DOWNLOAD` (defaults to `false`)
     - `RUSTYNEKO_EXPORT_CBZ` (`true`/`false`)
+    - `RUSTYNEKO_STAGING_DIR` (temporary chapter pages, defaults to `<download_dir>/.staging`)
     - `RUSTYNEKO_REQUEST_DELAY_MS` (optional legacy base delay for every connector without a dedicated value; unset keeps the per-connector defaults, and the generic request delay falls back to `1200`)
     - `RUSTYNEKO_WEEBCENTRAL_DELAY_MS`, `RUSTYNEKO_MANGADEX_DELAY_MS`, `RUSTYNEKO_MANGAPILL_DELAY_MS`, `RUSTYNEKO_MANGADOT_DELAY_MS` (per-connector overrides; defaults match the desktop preferences: 2,500 / 1,600 / 1,200 / 1,200 ms. Empty falls back to the base delay or these defaults.)
     - `RUSTYNEKO_AUTH_TOKEN` (optional shared secret; when unset the API is open and should stay on loopback)
@@ -145,6 +157,7 @@ See the [Docker guide](docs/DOCKER.md) for deployment and API access.
     - `RUSTYNEKO_MANGADEX_LANG` (MangaDex chapter language, default `en`; `all` or an empty value includes every language)
     - `RUSTYNEKO_LOG_ENABLED` (`true`/`false`, file logging)
     - `RUSTYNEKO_NAMING_TEMPLATE` (optional download path, e.g. `{series}/Chapitre {number}`; `{number}` extracts the chapter number from its title)
+  - Runtime preferences saved in `settings.json` and the interval in `scheduler.json` take precedence over their environment defaults.
   - Containerization: `Dockerfile` (multi-stage pinned `rust:1-bookworm` → `debian:bookworm-slim`, non-root user `10001:10001`, `/healthz` healthcheck), hardened `docker-compose.yml` (`read_only`, `cap_drop: ALL`, `no-new-privileges`, tmpfs `/tmp`), guide in `docs/DOCKER.md`.
 
 ---
@@ -152,23 +165,29 @@ See the [Docker guide](docs/DOCKER.md) for deployment and API access.
 ## 6. Mandatory Rules & Invariants
 
 1. **No anti-bot / CAPTCHA bypassing**: If a site returns an interstitial (Cloudflare, "Verify you are human", etc.), the request **must stop cleanly** with a clear error (`validate_site_response` / `validate_response`).
-2. **Respectful request pacing**: Each connector's own request sequence uses
-   the desktop defaults (2,500 ms for WeebCentral, 1,600 ms for MangaDex,
-   1,200 ms for MangaPill/MangaDot, honoring `Retry-After` on HTTP 429). The
-   code enforces floors of 900 ms for WeebCentral, 1,600 ms for MangaDex and
-   900 ms for MangaPill/MangaDot. `RUSTYNEKO_REQUEST_DELAY_MS` sets the base
-   delay for
-   connectors without a dedicated `RUSTYNEKO_*_DELAY_MS` value, so it can lower
-   the non-enforced defaults. Chapter page downloads do not hold the shared
-   request gate, so an independent search or cover fetch can overlap them.
+2. **Request pacing**. The shared request defaults are 2,500 ms for WeebCentral,
+   1,600 ms for MangaDex, and 1,200 ms for MangaPill and MangaDot. The headless
+   service floors its per-connector delays at 900 / 1,600 / 900 / 900 ms.
+   The desktop's WeebCentral chapter delay and MangaDex page delay can be zero.
+   Desktop WeebCentral page transfers have no added delay, while desktop
+   MangaDex `@Home` pages default to 500 ms. CLI WeebCentral pages use 1,200 ms,
+   and CLI MangaDex pages use 1,600 ms. CLI and desktop page transfers use the
+   shared retry logic for HTTP 429 and transient gateway failures. Headless
+   chapter page transfers pace independently of the request gate.
 3. **URL and path safety**:
    - Accept `https://` only and strictly validate allowed hosts per connector (`Provider::from_series_url`, `ensure_at_home_host`).
    - Always sanitize series/chapter names via `archive::safe_path_component` before touching disk.
    - In the headless CBZ API (`headless.rs`), `resolve_cbz_path` rejects `.`, `..`, `/`, `\`, and non-`.cbz` filenames to prevent path traversal outside `download_dir`.
    - The headless server accepts loopback `Host` values plus `RUSTYNEKO_ALLOWED_HOSTS`, requires JSON/binary content types on mutating routes, and caps chapter pages (`MAX_PAGE_DOWNLOAD_BYTES`, `MAX_PAGES_PER_CHAPTER`) while rejecting non-HTTPS/private image hosts.
 4. **MangaDex web policy**: Never expose or hotlink MangaDex cover URLs to the web dashboard (`cover_url = None`).
-5. **Atomic writes**: CBZ files are built outside the library (`tempfile`) and validated (`validate_generated_pages`) before `persist`; `bookmarks.json` writes via `.json.tmp` + `sync_all` + `rename`; JSON config/cache files go through `theme::write_config_file` (atomic rename, with a direct-write fallback when the folder denies temp files — e.g. sandboxed launches).
-6. **Decodable pages**: every page written by the downloader must be readable by the reader, the PDF exporter and a browser. JPEG XL is transcoded to lossless WebP in `media.rs`; extension whitelists must stay in sync with `media::DECODABLE_EXTENSIONS`.
+5. **File publication**. Build a CBZ as a temporary sibling of the final archive,
+   validate the generated pages, then publish it with `persist`. The headless
+   server writes JSON through a synced temporary sibling. Desktop bookmarks,
+   preferences, and caches use `theme::write_config_file`, which also provides a
+   direct-write fallback if temporary publication fails.
+6. **Decodable pages**. `media.rs` converts supported JPEG XL pages to lossless
+   WebP. The downloaders retain the original page if conversion fails. Keep
+   format lists aligned with the capabilities in `media.rs`.
 
 ---
 
@@ -232,5 +251,3 @@ cargo clean --profile dev
   dispatch. Keep behavior covered as those responsibilities are extracted.
 - **Download pipeline**: Page transfer and archive publication share common
   helpers. Some connector-specific paths still duplicate orchestration.
-- **MangaDex filtering**: Desktop and CLI request English chapters. The
-  headless server defaults to English and supports a configurable language.

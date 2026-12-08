@@ -320,7 +320,8 @@ impl DiscoverySource {
 #[serde(default)]
 struct Preferences {
     language: Language,
-    request_delay_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_delay_ms: Option<u64>,
     export_cbz: bool,
     download_directory: String,
     connector_delays: Option<ConnectorDelays>,
@@ -376,7 +377,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             language: Language::default(),
-            request_delay_ms: 1200,
+            request_delay_ms: None,
             export_cbz: true,
             download_directory: String::new(),
             connector_delays: None,
@@ -401,6 +402,14 @@ impl Default for Preferences {
             naming_template: default_naming_template(),
             post_download_command: String::new(),
         }
+    }
+}
+
+impl Preferences {
+    fn effective_connector_delays(&self) -> ConnectorDelays {
+        self.connector_delays
+            .or_else(|| self.request_delay_ms.map(ConnectorDelays::from_legacy))
+            .unwrap_or_default()
     }
 }
 
@@ -433,11 +442,11 @@ struct ConnectorDelays {
 impl Default for ConnectorDelays {
     fn default() -> Self {
         Self {
-            weebcentral_ms: 2500,
-            mangadex_ms: 1600,
+            weebcentral_ms: Provider::WeebCentral.default_request_delay_ms(),
+            mangadex_ms: Provider::MangaDex.default_request_delay_ms(),
             mangadex_page_ms: default_mangadex_page_ms(),
-            mangapill_ms: 1200,
-            mangadot_ms: 1200,
+            mangapill_ms: Provider::MangaPill.default_request_delay_ms(),
+            mangadot_ms: Provider::MangaDot.default_request_delay_ms(),
         }
     }
 }
@@ -746,9 +755,7 @@ impl App {
         crate::archive::set_naming_template(preferences.naming_template.clone());
         let language = Arc::new(Mutex::new(preferences.language));
         set_language(preferences.language);
-        let request_delays = preferences
-            .connector_delays
-            .unwrap_or_else(|| ConnectorDelays::from_legacy(preferences.request_delay_ms));
+        let request_delays = preferences.effective_connector_delays();
         let delay = Arc::new(Mutex::new(request_delays));
         let initial_format = preferences
             .output_format
@@ -2017,9 +2024,7 @@ impl App {
         let imported: Preferences = serde_json::from_slice(&bytes).map_err(|error| {
             localized_format!("JSON invalide : {error}", "Invalid JSON: {error}")
         })?;
-        let delays = imported
-            .connector_delays
-            .unwrap_or_else(|| ConnectorDelays::from_legacy(imported.request_delay_ms));
+        let delays = imported.effective_connector_delays();
         self.request_delays = delays;
         self.naming_template = imported.naming_template.clone();
         crate::archive::set_naming_template(self.naming_template.clone());
@@ -2067,7 +2072,7 @@ impl App {
     fn current_preferences_with_directory(&self, download_directory: String) -> Preferences {
         Preferences {
             language: *self.language.lock().unwrap(),
-            request_delay_ms: self.request_delays.weebcentral_ms,
+            request_delay_ms: Some(self.request_delays.weebcentral_ms),
             export_cbz: self.export_cbz,
             download_directory,
             connector_delays: Some(self.request_delays),
@@ -9081,13 +9086,36 @@ mod download_detection_tests {
             r#"{"request_delay_ms":2400,"export_cbz":true,"download_directory":""}"#,
         )
         .unwrap();
-        let delays = preferences
-            .connector_delays
-            .unwrap_or_else(|| ConnectorDelays::from_legacy(preferences.request_delay_ms));
+        let delays = preferences.effective_connector_delays();
         assert_eq!(delays.for_provider(Provider::WeebCentral), 2400);
         assert_eq!(delays.for_provider(Provider::MangaDex), 2400);
         assert_eq!(delays.for_provider(Provider::MangaPill), 2400);
         assert_eq!(delays.for_provider(Provider::MangaDot), 2400);
+    }
+
+    #[test]
+    fn desktop_preferences_use_defaults_then_legacy_then_connector_delays() {
+        assert_eq!(
+            Preferences::default().effective_connector_delays(),
+            ConnectorDelays::default()
+        );
+        let empty: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            empty.effective_connector_delays(),
+            ConnectorDelays::default()
+        );
+        let explicit: Preferences = serde_json::from_str(
+            r#"{"request_delay_ms":2400,"connector_delays":{"weebcentral_ms":0,"mangadex_page_ms":750}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            explicit.effective_connector_delays(),
+            ConnectorDelays {
+                weebcentral_ms: 0,
+                mangadex_page_ms: 750,
+                ..ConnectorDelays::default()
+            }
+        );
     }
 
     #[test]
@@ -10629,7 +10657,10 @@ mod download_detection_tests {
         assert_eq!(*app.delay.lock().unwrap(), app.request_delays);
         let saved = load_preferences_from(&app.preferences_path);
         assert_eq!(saved.connector_delays, Some(app.request_delays));
-        assert_eq!(saved.request_delay_ms, app.request_delays.weebcentral_ms);
+        assert_eq!(
+            saved.request_delay_ms,
+            Some(app.request_delays.weebcentral_ms)
+        );
 
         // 3. Leaving section 4 (sync_pending_settings) and on_exit also flush pending edits.
         app.export_cbz = true;
@@ -10854,7 +10885,7 @@ mod download_detection_tests {
         let import_path = home.path().join("rules.json");
         let extra_dir = home.path().join("ExtraLibrary");
         let rules = Preferences {
-            request_delay_ms: 450,
+            request_delay_ms: Some(450),
             export_cbz: false,
             download_directory: String::new(),
             connector_delays: None,

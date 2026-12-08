@@ -6,10 +6,10 @@ macOS. Build for the host CPU architecture or use a compatible Linux image.
 
 ## Quick start
 
-To use the prebuilt AMD64 image, download and unzip the
-`rustyneko-docker-linux-amd64` artifact from a successful
-[GitHub Actions run](https://github.com/Arlangue/RustyNeko/actions/workflows/rust-native.yml).
-Load the image and start Compose from the repository root.
+To use the prebuilt AMD64 image, download the
+`rustyneko-docker-linux-amd64.tar.gz` asset from the
+[Latest Release](https://github.com/Arlangue/RustyNeko/releases/latest).
+Load the archive directly and start Compose from the repository root.
 
 ```sh
 docker load -i rustyneko-docker-linux-amd64.tar.gz
@@ -44,7 +44,7 @@ cached data, and downloads.
 | `RUSTYNEKO_POLL_SECONDS` | `21600` | Initial interval, in seconds. Use `0` for manual checks only, or `60` to `31536000` (one year). An invalid value prevents startup. An interval saved under Admin (`scheduler.json`) takes precedence at startup. |
 | `RUSTYNEKO_AUTO_DOWNLOAD` | `false` | Set to `true` to download new chapters found during checks, including scheduled checks |
 | `RUSTYNEKO_EXPORT_CBZ` | `true` | Package downloaded chapters as CBZ archives |
-| `RUSTYNEKO_STAGING_DIR` | `<RUSTYNEKO_DOWNLOAD_DIR>/.staging` | Directory for temporary chapter folders before a CBZ is published. Keep it on the downloads volume so the final rename stays atomic; a different mount makes publication copy the archive and can fail if that mount is read-only. |
+| `RUSTYNEKO_STAGING_DIR` | `/downloads/.staging` | Container path for temporary chapter pages before CBZ publication. Point it to a writable mounted path with enough space. When running directly, the default is `<RUSTYNEKO_DOWNLOAD_DIR>/.staging`. |
 | `RUSTYNEKO_REQUEST_DELAY_MS` | unset | Optional legacy base delay for every connector without a dedicated value. When empty or unset, each connector keeps its desktop default below. Enforced floors still apply (900 ms for WeebCentral, 1,600 ms for MangaDex, 900 ms for MangaPill and MangaDot). |
 | `RUSTYNEKO_WEEBCENTRAL_DELAY_MS` | `2500` | WeebCentral pacing (same default as the desktop app). Empty falls back to the base delay or 2,500 ms; the 900 ms floor still applies. |
 | `RUSTYNEKO_MANGADEX_DELAY_MS` | `1600` | MangaDex pacing; the code enforces a 1,600 ms floor. Empty falls back to the base delay or 1,600 ms. |
@@ -63,6 +63,12 @@ The dedicated `RUSTYNEKO_*_DELAY_MS` variables always win over
 inherits the base delay when it is set, otherwise the desktop default shown
 above.
 
+The environment supplies the initial server settings. Runtime settings saved
+in **Admin** take precedence over their environment defaults at startup
+through `settings.json`. The saved scheduler interval has the same precedence
+through `scheduler.json`. Compose continues to supply paths and mount settings
+through the environment.
+
 The headless server uses the same `RUSTYNEKO_*` environment settings when run
 directly. Set `RUSTYNEKO_DATA_DIR` and `RUSTYNEKO_DOWNLOAD_DIR` to the desired
 directories in that mode. Checks report updates in the web dashboard and
@@ -72,8 +78,9 @@ directories in that mode. Checks report updates in the web dashboard and
 
 - The dashboard's **Téléchargement automatique** checkbox is a browser
   preference saved in `localStorage`. It applies to every manual check started
-  from that browser; scheduled checks keep following
-  `RUSTYNEKO_AUTO_DOWNLOAD`.
+  from that browser. Use **↻** on a followed manga's card to check that one
+  series. The arrow spins while the check is active. Scheduled checks use the
+  server's active automatic-download setting.
 - `GET /api/library` scans `RUSTYNEKO_DOWNLOAD_DIR` only and lists `.cbz`
   archives. The dashboard's library page lists followed series, not CBZ files,
   and folder-mode downloads (`RUSTYNEKO_EXPORT_CBZ=false`) are not listed by
@@ -94,14 +101,15 @@ directories in that mode. Checks report updates in the web dashboard and
 
 - With `RUSTYNEKO_EXPORT_CBZ=true`, pages are written to a temporary
   `.rustyneko-*` folder under `RUSTYNEKO_STAGING_DIR` (default
-  `/downloads/.staging`), then published as a CBZ. Staging on the downloads
-  volume keeps the publication rename atomic and avoids the small `/tmp`
-  tmpfs, which overflows on large chapters. Folders abandoned by a crash are
-  removed at the next startup once they are more than a day old; a staging
-  folder in active use by another process is left alone.
-- If `RUSTYNEKO_STAGING_DIR` points to a different mount, the final rename can
-  degrade to a full copy and may fail on a read-only target. Prefer the
-  default unless the downloads volume is too small.
+  `/downloads/.staging`). This keeps the pages off the container's small
+  `/tmp` tmpfs. To use a different volume, mount it read-write and set
+  `RUSTYNEKO_STAGING_DIR` to a directory on that volume.
+- The temporary CBZ is built and validated beside the final archive. This
+  keeps the final rename on the destination filesystem. Normal completion or
+  a returned download error removes the chapter's staging folder. On startup
+  with CBZ export enabled, the server also attempts to remove `.rustyneko-*`
+  staging directories last modified more than 24 hours ago. Use a separate
+  staging directory for each concurrently running instance.
 - Covers are cached as WebP files under `/config/covers`. The cache key
   includes the cover URL, so a changed source image is fetched again. Cover
   responses carry an `ETag` and honour `If-None-Match` with `304 Not

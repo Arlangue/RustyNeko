@@ -6,10 +6,10 @@
 
 RustyNeko is a native Rust rewrite of the manga library manager and downloader
 inspired by **[HakuNeko](https://github.com/manga-download/hakuneko)**.
-WeebCentral is the default connector. MangaDex, MangaPill, and MangaDot
-are also available in the desktop app, headless server, and CLI. The project
-focuses on manga. **Agents can control RustyNeko** through the CLI or the
-headless HTTP API.
+The desktop app, CLI, and headless server share four manga connectors.
+WeebCentral is the default, with MangaDex, MangaPill, and MangaDot also
+available. **Agents can control RustyNeko** through the CLI or the headless
+HTTP API.
 
 ## Inspiration & Credits
 
@@ -19,10 +19,10 @@ headless HTTP API.
 
 ## Desktop Application
 
-GitHub Actions builds Windows and Linux x86-64 executables and a Linux AMD64
-Docker image when code or build configuration changes on `main`. Sign in to
-GitHub, open the latest successful [workflow run](https://github.com/Arlangue/RustyNeko/actions/workflows/rust-native.yml),
-and choose an archive under **Artifacts**.
+The [Latest Release](https://github.com/Arlangue/RustyNeko/releases/latest)
+publishes the Windows and Linux x86-64 desktop builds, a Linux x86-64 headless
+build, and a Linux AMD64 Docker image. GitHub Actions refreshes these files
+after a successful build on `main`.
 
 ```powershell
 cargo run -p rustyneko -- ui
@@ -37,11 +37,12 @@ cargo run -p rustyneko -- read "mangas/20th Century Boys/Chapter 1.cbz"
 - **Chapters** — The sort button cycles through connector order, reverse
   connector order, A–Z, and Z–A. The list shows publication dates from
   WeebCentral and MangaDex and the date added on MangaDot when available.
-  Desktop MangaDex chapters are filtered to English, with scanlation group
-  names shown in the list and saved in CBZ metadata.
+  MangaDex chapters default to English. Choose another available filter in
+  Settings. Scanlation group names appear in the chapter list and CBZ metadata.
 - **Settings and reader** — English is the default, with French available in
-  **Settings**. Choose a download folder and manage themes. The desktop reader
-  opens both CBZ archives and folders of downloaded pages.
+  **Settings**. Choose a download folder and manage themes. RustyNeko is the
+  default theme. The desktop reader opens both CBZ archives and folders of
+  downloaded pages.
 - **Update checks** — The desktop checks favorites every 60 minutes by default.
   Windows and Linux can show desktop notifications. On Linux this requires
   [`notify-send`](https://manpages.debian.org/trixie/libnotify-bin/notify-send.1.en.html)
@@ -74,8 +75,17 @@ Both desktop and headless downloads organize files per series:
 outside the library before publishing the archive. When CBZ export is disabled,
 pages remain in the `Chapter 35/` folder. Existing HakuNeko archives in that
 layout are recognized automatically, as well as older RustyNeko downloads
-stored by chapter ID. CLI downloads write to the explicit path passed as an
-argument.
+stored by chapter ID.
+
+## CLI
+
+The CLI searches sources, lists chapters, downloads a chapter, and inspects
+compatible Mihon backup entries. The CLI's MangaDex chapter list uses English.
+For downloads, pass a chapter URL and an output path. By default the CLI
+writes pages to that folder. With `--cbz`, it stages the chapter's pages
+separately and publishes a verified archive next to the named folder. For
+example, `Chapter-12` produces `Chapter-12.cbz` and leaves any existing
+`Chapter-12` folder intact.
 
 The MangaPill connector uses selectors from the
 [HaruNeko connector](https://github.com/manga-download/haruneko/blob/master/web/src/engine/websites/MangaPill.ts),
@@ -108,15 +118,18 @@ cargo run --no-default-features -p rustyneko -- headless --bind 127.0.0.1:8765
 ```
 
 The web dashboard lets you add or remove followed manga, trigger update checks,
-and inspect download activity. In **Admin**, view service health and the active
+and inspect download activity. Select **↻** on a followed manga to check that
+series for new chapters. MangaDex chapter listings default to English, with a
+configurable chapter-language filter. In **Admin**, view service health and the active
 configuration, switch the interface between French and English, or import
 `hakuneko.bookmarks`, RustyNeko `bookmarks.json`, and Mihon `.tachibk` backups.
 The dashboard starts in French; the footer shows the version and build date.
 
 Docker checks favorites every 6 hours by default, with an initial check about
 10 seconds after startup, and shows updates in the dashboard and API. Automatic downloads
-are off by default in both desktop and
-headless mode. Set `RUSTYNEKO_AUTO_DOWNLOAD=true` to enable them in Docker.
+are off by default in both desktop and headless mode. Set
+`RUSTYNEKO_AUTO_DOWNLOAD=true` to enable them initially in Docker or change the
+server's saved setting in **Admin**.
 The published port stays on loopback unless `HOST_BIND_ADDRESS` is changed; set
 `RUSTYNEKO_AUTH_TOKEN` before exposing the dashboard to another machine.
 
@@ -141,8 +154,10 @@ operations and their effects.
 
 ## Package Name
 
-Both the Cargo package and binary are named `rustyneko`. The application data
-directory is also named `RustyNeko`.
+Both the Cargo package and binary are named `rustyneko`. The application uses
+the platform's `RustyNeko` profile directories by default. A `userdata` folder
+next to the executable selects a portable profile. Docker stores its profile
+under `/config`.
 
 ## Verification
 
