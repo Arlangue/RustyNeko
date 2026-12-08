@@ -149,7 +149,7 @@ curl -fsS http://127.0.0.1:8765/api/health
 curl -fsS 'http://127.0.0.1:8765/api/search?q=One%20Piece&provider=weebcentral'
 ```
 
-See the [agent guide](AGENT.md#3-operating-rustyneko-from-an-agent) for available
+See the [agent guide](AGENTS.md#3-operating-rustyneko-from-an-agent) for available
 operations and their effects.
 
 ## Package Name

@@ -181,7 +181,7 @@ curl -fsS http://127.0.0.1:8765/api/activity
 When `RUSTYNEKO_AUTH_TOKEN` is configured, add
 `-H "X-Auth-Token: $RUSTYNEKO_AUTH_TOKEN"` (or use a Bearer token).
 
-Use the [agent guide](../AGENT.md#3-operating-rustyneko-from-an-agent) for more
+Use the [agent guide](../AGENTS.md#3-operating-rustyneko-from-an-agent) for more
 operations. `docker compose exec rustyneko rustyneko --help` also lists the CLI
 commands available inside the running container.
 

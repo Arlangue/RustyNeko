@@ -1,4 +1,4 @@
-# AGENT.md — AI Agent Handoff Guide
+# AGENTS.md — AI Agent Handoff Guide
 
 This document describes the architecture, conventions, and key invariants of
 **RustyNeko** so any AI agent (or developer) can pick up work immediately and

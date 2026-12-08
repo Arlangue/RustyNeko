@@ -25,6 +25,6 @@ library root. In the CLI, `download --cbz` publishes an archive beside the
 explicit output folder and leaves any existing folder contents intact.
 
 - [Desktop and CLI commands](README.md)
-- [Agent controls and source map](AGENT.md)
+- [Agent controls and source map](AGENTS.md)
 - [Docker deployment](docs/DOCKER.md)
 - [Published builds](https://github.com/Arlangue/RustyNeko/releases/latest)
