@@ -239,6 +239,13 @@ enum Message {
         unmatched: usize,
         errors: usize,
     },
+    EmbedProgress(usize, usize),
+    MetadataEmbedded {
+        embedded: usize,
+        unchanged: usize,
+        errors: usize,
+        unmatched: usize,
+    },
     Error(Option<String>, String),
 }
 
@@ -290,6 +297,10 @@ enum Job {
         targets: Vec<(String, PathBuf)>,
         token: String,
     },
+    EmbedMetadata {
+        targets: Vec<(String, PathBuf)>,
+        token: String,
+    },
 }
 
 impl Job {
@@ -302,6 +313,7 @@ impl Job {
             Self::Discover(source) => source.provider(),
             Self::RefreshCovers { .. } => Provider::WeebCentral,
             Self::WriteMetadata { .. } => Provider::WeebCentral,
+            Self::EmbedMetadata { .. } => Provider::WeebCentral,
         }
     }
 }
@@ -732,6 +744,7 @@ struct App {
     anilist_show_token: bool,
     anilist_message: Option<(bool, String)>,
     metadata_pending: bool,
+    embed_pending: bool,
 }
 
 struct DownloadSettingsFrame {
@@ -1087,6 +1100,7 @@ impl App {
             anilist_show_token: false,
             anilist_message: None,
             metadata_pending: false,
+            embed_pending: false,
         };
         if !app.needs_setup && app.has_event_wakeup && app.auto_download {
             app.resume_detected_downloads();
@@ -1964,15 +1978,17 @@ impl App {
         }
     }
 
+    fn metadata_targets(&self) -> Vec<(String, PathBuf)> {
+        let output_root = self.output_dir.lock().unwrap().clone();
+        let series_directories = self.series_directories.lock().unwrap();
+        collect_metadata_targets(&output_root, &self.bookmarks, &series_directories)
+    }
+
     fn write_library_metadata(&mut self) {
-        if self.metadata_pending {
+        if self.metadata_pending || self.embed_pending {
             return;
         }
-        let targets = {
-            let output_root = self.output_dir.lock().unwrap().clone();
-            let series_directories = self.series_directories.lock().unwrap();
-            collect_metadata_targets(&output_root, &self.bookmarks, &series_directories)
-        };
+        let targets = self.metadata_targets();
         if targets.is_empty() {
             self.status = text(
                 "Aucun dossier de manga avec des chapitres à enrichir",
@@ -1997,6 +2013,40 @@ impl App {
             self.status = text(
                 "Impossible de démarrer la récupération des métadonnées",
                 "Could not start metadata retrieval",
+            )
+            .into();
+        }
+    }
+
+    fn embed_library_metadata(&mut self) {
+        if self.metadata_pending || self.embed_pending {
+            return;
+        }
+        let targets = self.metadata_targets();
+        if targets.is_empty() {
+            self.status = text(
+                "Aucun dossier de manga avec des chapitres à traiter",
+                "No manga folder with chapters to process",
+            )
+            .into();
+            return;
+        }
+        let total = targets.len();
+        let token = self.anilist.access_token.trim().to_owned();
+        if self
+            .scan_jobs
+            .send(Job::EmbedMetadata { targets, token })
+            .is_ok()
+        {
+            self.embed_pending = true;
+            self.status = localized_format!(
+                "Intégration de ComicInfo.xml dans les CBZ (0/{total})…",
+                "Embedding ComicInfo.xml into CBZs (0/{total})…"
+            );
+        } else {
+            self.status = text(
+                "Impossible de démarrer l’intégration dans les CBZ",
+                "Could not start embedding into CBZs",
             )
             .into();
         }
@@ -2772,9 +2822,28 @@ impl App {
                         "ComicInfo.xml: {written} written, {unmatched} not found on AniList, {errors} error(s)"
                     );
                 }
+                Message::EmbedProgress(done, total) => {
+                    self.status = localized_format!(
+                        "Intégration de ComicInfo.xml dans les CBZ ({done}/{total})…",
+                        "Embedding ComicInfo.xml into CBZs ({done}/{total})…"
+                    );
+                }
+                Message::MetadataEmbedded {
+                    embedded,
+                    unchanged,
+                    errors,
+                    unmatched,
+                } => {
+                    self.embed_pending = false;
+                    self.status = localized_format!(
+                        "Intégration CBZ : {embedded} mis à jour, {unchanged} déjà à jour, {unmatched} sans métadonnées, {errors} erreur(s)",
+                        "CBZ embedding: {embedded} updated, {unchanged} already up to date, {unmatched} without metadata, {errors} error(s)"
+                    );
+                }
                 Message::Error(series_url, error) => {
                     self.cover_refresh_in_flight = false;
                     self.metadata_pending = false;
+                    self.embed_pending = false;
                     crate::logger::error(format!(
                         "Erreur job ({}): {error}",
                         series_url.as_deref().unwrap_or("global")
@@ -6401,7 +6470,8 @@ impl eframe::App for App {
                                         .color(crate::theme::weak_text(ui.visuals())),
                                     );
                                     ui.horizontal(|ui| {
-                                        let button = egui::Button::new(
+                                        let idle = !self.metadata_pending && !self.embed_pending;
+                                        let generate = egui::Button::new(
                                             RichText::new(text(
                                                 "Générer les ComicInfo.xml",
                                                 "Generate ComicInfo.xml",
@@ -6409,16 +6479,32 @@ impl eframe::App for App {
                                             .strong(),
                                         )
                                         .min_size(Vec2::new(220.0, 32.0));
-                                        if ui
-                                            .add_enabled(!self.metadata_pending, button)
-                                            .clicked()
-                                        {
+                                        if ui.add_enabled(idle, generate).clicked() {
                                             self.write_library_metadata();
                                         }
-                                        if self.metadata_pending {
+                                        let embed = egui::Button::new(
+                                            RichText::new(text(
+                                                "Intégrer dans les CBZ",
+                                                "Embed into CBZs",
+                                            ))
+                                            .strong(),
+                                        )
+                                        .min_size(Vec2::new(220.0, 32.0));
+                                        if ui.add_enabled(idle, embed).clicked() {
+                                            self.embed_library_metadata();
+                                        }
+                                        if !idle {
                                             ui.spinner();
                                         }
                                     });
+                                    ui.label(
+                                        RichText::new(text(
+                                            "Kavita lit ComicInfo.xml dans les archives : l’intégration réécrit chaque CBZ pour y insérer les métadonnées.",
+                                            "Kavita reads ComicInfo.xml inside archives: embedding rewrites each CBZ to insert the metadata.",
+                                        ))
+                                        .small()
+                                        .color(crate::theme::weak_text(ui.visuals())),
+                                    );
                                 });
                         });
                 });
@@ -8743,6 +8829,103 @@ async fn run_job(
                     written,
                     unmatched,
                     errors,
+                })
+            }
+            Job::EmbedMetadata { targets, token } => {
+                let total = targets.len();
+                crate::logger::info(format!(
+                    "EmbedMetadata démarré : {total} manga(s) à traiter"
+                ));
+                let token = token.trim();
+                let token = (!token.is_empty()).then_some(token);
+                let pause_ms = if token.is_some() { 1000 } else { 2100 };
+                let mut embedded = 0usize;
+                let mut unchanged = 0usize;
+                let mut errors = 0usize;
+                let mut unmatched = 0usize;
+                let mut fetched_any = false;
+                for (index, (title, directory)) in targets.into_iter().enumerate() {
+                    let sidecar = directory.join(crate::comic_info::FILE_NAME);
+                    let xml = match std::fs::read_to_string(&sidecar) {
+                        Ok(xml) if xml.contains("<ComicInfo") => Some(xml),
+                        _ => {
+                            if fetched_any {
+                                tokio::time::sleep(Duration::from_millis(pause_ms)).await;
+                            }
+                            fetched_any = true;
+                            let mut result =
+                                crate::anilist::search_media(client, &title, token).await;
+                            if matches!(result, Ok(None)) && title.contains('_') {
+                                let spaced = title.replace('_', " ");
+                                result =
+                                    crate::anilist::search_media(client, &spaced, token).await;
+                            }
+                            match result {
+                                Ok(Some(media)) => {
+                                    let xml = crate::comic_info::from_anilist(&media);
+                                    match crate::comic_info::write_to_directory(&directory, &xml) {
+                                        Ok(_) => Some(xml),
+                                        Err(error) => {
+                                            errors += 1;
+                                            log_error_message(&format!(
+                                                "ComicInfo.xml {title} : {error}"
+                                            ));
+                                            None
+                                        }
+                                    }
+                                }
+                                Ok(None) => {
+                                    unmatched += 1;
+                                    crate::logger::info(format!(
+                                        "Aucune correspondance AniList pour '{title}'"
+                                    ));
+                                    None
+                                }
+                                Err(error) => {
+                                    errors += 1;
+                                    log_error_message(&format!(
+                                        "Métadonnées AniList {title} : {error}"
+                                    ));
+                                    None
+                                }
+                            }
+                        }
+                    };
+                    if let Some(xml) = xml {
+                        let archives = crate::comic_info::cbz_archives(&directory);
+                        if archives.is_empty() {
+                            unchanged += 1;
+                        }
+                        for archive in archives {
+                            match crate::comic_info::embed_in_cbz(&archive, &xml) {
+                                Ok(true) => {
+                                    embedded += 1;
+                                    crate::logger::info(format!(
+                                        "ComicInfo.xml intégré dans {}",
+                                        archive.display()
+                                    ));
+                                }
+                                Ok(false) => unchanged += 1,
+                                Err(error) => {
+                                    errors += 1;
+                                    log_error_message(&format!(
+                                        "Intégration {} : {error}",
+                                        archive.display()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    let _ = tx.send(Message::EmbedProgress(index + 1, total));
+                }
+                crate::logger::info(format!(
+                    "Intégration ComicInfo.xml : {embedded} CBZ mis à jour, {unchanged} déjà à jour, {unmatched} sans métadonnées, {errors} erreur(s)"
+                ));
+                Ok(Message::MetadataEmbedded {
+                    embedded,
+                    unchanged,
+                    errors,
+                    unmatched,
                 })
             }
             Job::Download {

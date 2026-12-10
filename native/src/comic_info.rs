@@ -6,9 +6,11 @@
 
 use crate::anilist::{AniListDate, AniListMedia};
 use std::{
-    io::Write as _,
+    fs::File,
+    io::{Read as _, Write as _},
     path::{Path, PathBuf},
 };
+use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 pub const FILE_NAME: &str = "ComicInfo.xml";
 
@@ -100,6 +102,115 @@ pub fn write_to_directory(directory: &Path, xml: &str) -> Result<PathBuf, String
         )
     })?;
     Ok(destination)
+}
+
+/// CBZ archives stored directly inside a manga folder.
+pub fn cbz_archives(directory: &Path) -> Vec<PathBuf> {
+    let mut archives = std::fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("cbz"))
+        })
+        .collect::<Vec<_>>();
+    archives.sort();
+    archives
+}
+
+/// Insert or replace the root `ComicInfo.xml` inside a CBZ archive.
+///
+/// The archive is rebuilt beside the original and published atomically, so a
+/// failure leaves the existing file untouched. Returns `Ok(false)` when the
+/// archive already contains exactly the requested metadata.
+pub fn embed_in_cbz(path: &Path, xml: &str) -> Result<bool, String> {
+    let source = File::open(path)
+        .map_err(|error| format!("Impossible d’ouvrir {} : {error}", path.display()))?;
+    let mut archive = ZipArchive::new(source)
+        .map_err(|error| format!("Archive CBZ invalide {} : {error}", path.display()))?;
+
+    if let Ok(mut existing) = archive.by_name(FILE_NAME) {
+        let mut current = Vec::new();
+        existing
+            .read_to_end(&mut current)
+            .map_err(|error| format!("Lecture de {} impossible : {error}", path.display()))?;
+        if current == xml.as_bytes() {
+            return Ok(false);
+        }
+    }
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Dossier introuvable pour {}", path.display()))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|error| {
+        format!(
+            "Impossible de préparer la réécriture de {} : {error}",
+            path.display()
+        )
+    })?;
+
+    {
+        let mut writer = ZipWriter::new(temporary.as_file_mut());
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).map_err(|error| {
+                format!("Entrée ZIP illisible dans {} : {error}", path.display())
+            })?;
+            let name = entry.name().to_owned();
+            if name.eq_ignore_ascii_case(FILE_NAME) {
+                continue;
+            }
+            let permissions = entry.unix_mode().unwrap_or(0o644);
+            if entry.is_dir() {
+                let options = SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Stored)
+                    .unix_permissions(permissions);
+                writer
+                    .add_directory(name, options)
+                    .map_err(|error| format!("Écriture ZIP impossible : {error}"))?;
+                continue;
+            }
+            let options = SimpleFileOptions::default()
+                .compression_method(entry.compression())
+                .unix_permissions(permissions);
+            writer
+                .start_file(name, options)
+                .map_err(|error| format!("Écriture ZIP impossible : {error}"))?;
+            std::io::copy(&mut entry, &mut writer)
+                .map_err(|error| format!("Copie d’une page impossible : {error}"))?;
+        }
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Stored)
+            .unix_permissions(0o644);
+        writer
+            .start_file(FILE_NAME, options)
+            .map_err(|error| format!("Écriture ZIP impossible : {error}"))?;
+        writer
+            .write_all(xml.as_bytes())
+            .map_err(|error| format!("Écriture de ComicInfo.xml impossible : {error}"))?;
+        writer
+            .finish()
+            .map_err(|error| format!("Finalisation de {} impossible : {error}", path.display()))?;
+    }
+
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|error| format!("Synchronisation de {} impossible : {error}", path.display()))?;
+    // Windows refuses to replace a file that is still open, and `archive`
+    // owns the source handle.
+    drop(archive);
+    temporary.persist(path).map_err(|error| {
+        format!(
+            "Impossible de remplacer {} : {}",
+            path.display(),
+            error.error
+        )
+    })?;
+    Ok(true)
 }
 
 fn push(out: &mut String, name: &str, value: &str) {
@@ -569,5 +680,60 @@ mod tests {
         assert!(std::fs::read_to_string(second)
             .unwrap()
             .contains("<Series>X</Series>"));
+    }
+
+    #[test]
+    fn embeds_comic_info_in_existing_cbz_without_touching_pages() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("Chapter 1.cbz");
+        {
+            let file = File::create(&path).unwrap();
+            let mut archive = ZipWriter::new(file);
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            archive.start_file("001.jpg", options).unwrap();
+            archive.write_all(b"page one").unwrap();
+            archive.start_file(FILE_NAME, options).unwrap();
+            archive
+                .write_all(b"<ComicInfo><Series>Old</Series></ComicInfo>")
+                .unwrap();
+            archive.finish().unwrap();
+        }
+
+        let xml = "<ComicInfo><Series>New</Series></ComicInfo>";
+        assert!(embed_in_cbz(&path, xml).unwrap());
+        assert!(!embed_in_cbz(&path, xml).unwrap());
+
+        let mut archive = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        let mut page = Vec::new();
+        archive
+            .by_name("001.jpg")
+            .unwrap()
+            .read_to_end(&mut page)
+            .unwrap();
+        assert_eq!(page, b"page one");
+
+        let mut metadata = String::new();
+        archive
+            .by_name(FILE_NAME)
+            .unwrap()
+            .read_to_string(&mut metadata)
+            .unwrap();
+        assert_eq!(metadata, xml);
+    }
+
+    #[test]
+    fn lists_only_cbz_archives_from_a_series_folder() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("Chapter 1.cbz"), b"x").unwrap();
+        std::fs::write(directory.path().join("Chapter 2.CBZ"), b"x").unwrap();
+        std::fs::write(directory.path().join("ComicInfo.xml"), b"x").unwrap();
+        std::fs::create_dir(directory.path().join("Chapter 3")).unwrap();
+
+        let archives = cbz_archives(directory.path());
+        assert_eq!(archives.len(), 2);
+        assert!(archives.iter().all(|path| path
+            .extension()
+            .is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("cbz"))));
     }
 }
