@@ -14,7 +14,7 @@ anyhow = "1"
 axum = { version = "0.8", features = ["json"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
 clap = { version = "4", features = ["derive"] }
-eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "wgpu", "x11", "wayland"], optional = true }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wgpu", "x11", "wayland"], optional = true }
 egui_extras = { version = "0.29", features = ["file", "http", "image"], optional = true }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
 # `image` only exposes lossless WebP encoding; the underlying pure-Rust
