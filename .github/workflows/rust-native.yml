@@ -114,6 +114,8 @@ jobs:
         run: docker compose config --quiet
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Lint the Dockerfile
+        run: docker buildx build --check .
       - name: Build the headless Docker image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -121,13 +123,24 @@ jobs:
           load: true
           tags: rustyneko:local
           pull: true
+          build-args: |
+            RUSTYNEKO_REVISION=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Start container and check the web dashboard API
         shell: bash
         run: |
+          # Exercise the same hardened runtime Compose uses: non-root user,
+          # read-only root filesystem, dropped capabilities and tmpfs volumes.
           docker run --detach --rm \
             --name rustyneko-ci-smoke \
+            --init \
+            --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
+            --tmpfs /config:rw,uid=10001,gid=10001,mode=0755 \
+            --tmpfs /downloads:rw,uid=10001,gid=10001,mode=0755 \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
             --publish 127.0.0.1:18765:8765 \
             --env RUSTYNEKO_POLL_SECONDS=0 \
             rustyneko:local
@@ -142,6 +155,30 @@ jobs:
           jq -e '.ok == true and .product == "RustyNeko" and .poll_interval_seconds == 0 and .auto_download == false' health.json
           curl --fail --silent http://127.0.0.1:18765/healthz | grep -qx "ok"
           curl --fail --silent http://127.0.0.1:18765/ | grep -q "RustyNeko"
+      - name: Check token enforcement
+        shell: bash
+        run: |
+          TOKEN=ci-token-0123456789abcdef0123456789
+          docker run --detach --rm \
+            --name rustyneko-ci-auth \
+            --publish 127.0.0.1:18766:8765 \
+            --env RUSTYNEKO_POLL_SECONDS=0 \
+            --env RUSTYNEKO_AUTH_TOKEN="$TOKEN" \
+            rustyneko:local
+          cleanup() { docker stop rustyneko-ci-auth >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:18766/healthz >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+            http://127.0.0.1:18766/api/health)
+          test "$status" = "401"
+          curl --fail --silent --header "X-Auth-Token: $TOKEN" \
+            http://127.0.0.1:18766/api/health |
+            jq -e '.ok == true and .auth_required == true'
       - name: Build release executables and save the Docker image
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         shell: bash
@@ -172,6 +209,55 @@ jobs:
           name: rustyneko-docker-linux-amd64
           path: rustyneko-docker-linux-amd64.tar.gz
           if-no-files-found: error
+
+  publish-container:
+    name: Publish multi-arch container image
+    needs: [headless-linux]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Log in to the GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract image tags and labels
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=latest
+            type=sha,format=short,prefix=sha-
+      - name: Build and push the multi-arch image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          # linux/arm64 binaries are compiled under QEMU emulation and take
+          # longer than the native AMD64 build. The AMD64 layers are reused from
+          # the `headless-linux` job through the GitHub Actions cache.
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          pull: true
+          build-args: |
+            RUSTYNEKO_REVISION=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: true
+          sbom: true
 
   publish-latest-release:
     name: Publish latest release assets

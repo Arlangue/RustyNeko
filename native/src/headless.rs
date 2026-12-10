@@ -680,6 +680,11 @@ fn read_auth_token() -> Result<Option<String>> {
         }
     }
     match std::env::var("RUSTYNEKO_AUTH_TOKEN") {
+        // Compose injects an empty default for optional variables. Treat an
+        // empty token as unset so a plain `docker compose up` does not warn
+        // about authentication being disabled. A whitespace-only value is
+        // still rejected by `validate_auth_config`.
+        Ok(value) if value.is_empty() => Ok(None),
         Ok(value) => Ok(Some(value)),
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(std::env::VarError::NotUnicode(_)) => {
@@ -781,6 +786,43 @@ fn default_download_dir() -> PathBuf {
 /// Keep staged pages on the downloads volume by default to avoid filling /tmp.
 fn default_staging_dir(download_dir: &Path) -> PathBuf {
     download_dir.join(".staging")
+}
+
+/// Verify that a directory the service must persist into is writable.
+///
+/// Docker creates a missing bind-mount folder as `root:root`, while the image
+/// runs as UID/GID 10001. Without this check the service started normally and
+/// then lost bookmark writes and failed downloads silently. Fail the startup
+/// instead and point at the ownership fix.
+fn ensure_writable_dir(path: &Path, label: &str) -> Result<()> {
+    let writable = fs::create_dir_all(path).and_then(|()| {
+        // The create/remove probe also catches a read-only mount or a
+        // filesystem the container user cannot write even though the directory
+        // already exists.
+        tempfile::Builder::new()
+            .prefix(".rustyneko-write-test-")
+            .tempfile_in(path)
+            .map(|_| ())
+    });
+    if let Err(error) = writable {
+        bail!(
+            "{label} {} is not writable: {error}. On Linux, Docker creates a missing \
+             bind-mount folder as root while the container runs as UID/GID 10001. Run \
+             `sudo chown -R 10001:10001 <host folder>` before starting, or uncomment \
+             `user:` in docker-compose.yml and set PUID/PGID to your own IDs. See \
+             docs/DOCKER.md.",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Parent directory that receives a JSON/archive file, matching `write_json`'s
+/// handling of a path without a directory component.
+fn containing_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 /// Create a uniquely named chapter staging folder. Keeping it under
@@ -939,6 +981,10 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
     let address = address.unwrap_or(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8765));
     validate_auth_config(config.auth_token.as_deref(), address)?;
     let storage_path = bookmarks_path();
+    // Fail before serving when the mounted volumes are read-only for the
+    // container user (a fresh Linux install with root-owned bind mounts).
+    ensure_writable_dir(containing_directory(&storage_path), "data directory")?;
+    ensure_writable_dir(&config.download_dir, "download directory")?;
     let bookmarks = read_bookmarks(&storage_path)?;
     let saved_schedule: Option<SchedulerSettings> =
         read_json(&storage_path.with_file_name("scheduler.json"))?;
@@ -973,6 +1019,9 @@ pub async fn serve_with_config(address: Option<SocketAddr>, config: HeadlessConf
             .unwrap_or_else(|_| RuntimeSettings::from_config(&config)),
         None => RuntimeSettings::from_config(&config),
     };
+    if runtime_settings.export_cbz {
+        ensure_writable_dir(&config.staging_dir, "staging directory")?;
+    }
     runtime_settings.apply_side_effects(&config.staging_dir);
     let mut initial_activity: Vec<ActivityItem> =
         read_json(&storage_path.with_file_name("activity.json"))
@@ -3728,10 +3777,7 @@ fn write_list<T: Serialize>(path: &Path, items: &[T]) -> Result<()> {
 }
 
 fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
+    let parent = containing_directory(path);
     fs::create_dir_all(parent)?;
     let bytes = serde_json::to_vec_pretty(value)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)
@@ -5819,5 +5865,36 @@ mod auth_tests {
         assert!(HTML.contains("id=\"setting-naming-template\""));
         assert!(HTML.contains("id=\"downloads-history\""));
         assert!(HTML.contains("/api/downloads/history"));
+    }
+
+    #[test]
+    fn writable_directory_is_created_and_accepted() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("config").join("nested");
+        ensure_writable_dir(&directory, "data directory").unwrap();
+        assert!(directory.is_dir());
+        // The probe is removed again, so the data directory stays clean.
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn unwritable_directory_reports_the_ownership_fix() {
+        let root = tempfile::tempdir().unwrap();
+        let blocker = root.path().join("config");
+        fs::write(&blocker, b"not a directory").unwrap();
+        let error = ensure_writable_dir(&blocker.join("data"), "data directory")
+            .expect_err("a file cannot host the data directory")
+            .to_string();
+        assert!(error.contains("is not writable"), "{error}");
+        assert!(error.contains("chown -R 10001:10001"), "{error}");
+        assert!(error.contains("docs/DOCKER.md"), "{error}");
+    }
+
+    #[test]
+    fn containing_directory_handles_a_bare_file_name() {
+        assert_eq!(
+            containing_directory(std::path::Path::new("bookmarks.json")),
+            std::path::Path::new(".")
+        );
     }
 }

@@ -3,19 +3,26 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: rustyneko:local
+    # Override RUSTYNEKO_IMAGE to run a prebuilt/registry image, e.g.
+    # `RUSTYNEKO_IMAGE=ghcr.io/arlangue/rustyneko:latest` (multi-arch, pull it
+    # first). Pair it with `docker compose up -d --no-build` so Compose does
+    # not rebuild locally.
+    image: ${RUSTYNEKO_IMAGE:-rustyneko:local}
     container_name: rustyneko
     restart: unless-stopped
     stop_grace_period: 30s
     init: true
     read_only: true
     tmpfs:
-      - /tmp:rw,noexec,nosuid,size=512m
+      - /tmp:rw,noexec,nosuid,nodev,size=512m
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
     pids_limit: 256
+    # On Linux, run as your own UID/GID when the bind-mounted folders belong to
+    # your user instead of 10001: uncomment and set PUID/PGID in .env.
+    # user: "${PUID:-10001}:${PGID:-10001}"
     command:
       - headless
       - --bind
@@ -23,7 +30,8 @@ services:
     ports:
       - "${HOST_BIND_ADDRESS:-127.0.0.1}:8765:8765"
     environment:
-      TZ: ${TZ:-Europe/Paris}
+      # Timestamps are UTC by design (`Z`-suffixed log lines, Unix seconds in the
+      # API), and the runtime image has no tzdata, so `TZ` is not forwarded.
       RUSTYNEKO_DATA_DIR: /config
       RUSTYNEKO_DOWNLOAD_DIR: /downloads
       RUSTYNEKO_STAGING_DIR: ${RUSTYNEKO_STAGING_DIR:-/downloads/.staging}
@@ -41,6 +49,8 @@ services:
       RUSTYNEKO_MANGADEX_LANG: ${RUSTYNEKO_MANGADEX_LANG-en}
       RUSTYNEKO_LOG_ENABLED: ${RUSTYNEKO_LOG_ENABLED:-}
       RUSTYNEKO_NAMING_TEMPLATE: ${RUSTYNEKO_NAMING_TEMPLATE:-}
+      # Compose injects an empty value when these are unset. The server treats
+      # an empty token as unset, so a plain `docker compose up` does not warn.
       RUSTYNEKO_AUTH_TOKEN: ${RUSTYNEKO_AUTH_TOKEN:-}
       RUSTYNEKO_AUTH_TOKEN_FILE: ${RUSTYNEKO_AUTH_TOKEN_FILE:-}
       RUSTYNEKO_ALLOWED_HOSTS: ${RUSTYNEKO_ALLOWED_HOSTS:-}
@@ -48,6 +58,13 @@ services:
     volumes:
       - ${CONFIG_DIR:-./config}:/config
       - ${DOWNLOADS_DIR:-./downloads}:/downloads
+    # Keep the host log file bounded. The application log itself is capped at
+    # 512 KiB; this caps the container's stdout/stderr history.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     # Prefer Docker secrets over environment variables so the token does not
     # appear in `docker inspect`. Uncomment the block below and remove the
     # RUSTYNEKO_AUTH_TOKEN environment line above to use a secret:

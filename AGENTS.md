@@ -158,6 +158,7 @@ See the [Docker guide](docs/DOCKER.md) for deployment and API access.
     - `RUSTYNEKO_LOG_ENABLED` (`true`/`false`, file logging)
     - `RUSTYNEKO_NAMING_TEMPLATE` (optional download path, e.g. `{series}/Chapitre {number}`; `{number}` extracts the chapter number from its title)
   - Runtime preferences saved in `settings.json` and the interval in `scheduler.json` take precedence over their environment defaults.
+  - The headless server checks that the data directory, the download directory and (with CBZ export) the staging directory are writable before binding its port, and exits with `chown`/`PUID`/`PGID` instructions when a bind mount is root-owned or read-only.
   - Containerization: `Dockerfile` (multi-stage pinned `rust:1-bookworm` → `debian:bookworm-slim`, non-root user `10001:10001`, `/healthz` healthcheck), hardened `docker-compose.yml` (`read_only`, `cap_drop: ALL`, `no-new-privileges`, tmpfs `/tmp`), guide in `docs/DOCKER.md`.
 
 ---

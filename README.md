@@ -21,8 +21,10 @@ HTTP API.
 
 The [Latest Release](https://github.com/Arlangue/RustyNeko/releases/latest)
 publishes the Windows and Linux x86-64 desktop builds, a Linux x86-64 headless
-build, and a Linux AMD64 Docker image. GitHub Actions refreshes these files
-after a successful build on `main`.
+build, and a Linux AMD64 offline Docker archive. The multi-architecture
+(AMD64/ARM64) container image is also published to
+`ghcr.io/arlangue/rustyneko`. GitHub Actions refreshes these files after a
+successful build on `main`.
 
 ```powershell
 cargo run -p rustyneko -- ui
@@ -102,11 +104,23 @@ cargo run -p rustyneko -- import-tachibk path/to/backup.tachibk
 ## Docker and Headless Server
 
 The Docker image runs the headless service on hosts that support Linux
-containers, including Linux servers and Docker Desktop on Windows or macOS.
+containers, including Linux servers and Docker Desktop on Windows or macOS. The
+published image is multi-architecture (AMD64 and ARM64). Add
+`RUSTYNEKO_IMAGE=ghcr.io/arlangue/rustyneko:latest` to `.env`, then pull and run
+it without a local build:
 
 ```sh
-docker compose up -d --build
+docker compose pull
+docker compose up -d --no-build
 ```
+
+Build from source instead with `docker compose up -d --build`.
+
+On Linux, create and own the host folders first (`mkdir -p config downloads`,
+then `sudo chown -R 10001:10001 config downloads`) so the container user can
+write bookmarks and downloads. The service refuses to start when `/config`,
+`/downloads` or the staging folder is not writable and prints the exact
+`chown`/`PUID`/`PGID` fix instead of silently losing data.
 
 Open the dashboard at `http://127.0.0.1:8765`. For persistent folders and
 deployment settings, see the [Docker guide](docs/DOCKER.md).

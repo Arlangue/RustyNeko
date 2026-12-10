@@ -2,19 +2,58 @@
 
 RustyNeko ships a Linux container for the headless service. Use Docker Engine
 with Compose on Linux or Docker Desktop with Linux containers on Windows and
-macOS. Build for the host CPU architecture or use a compatible Linux image.
+macOS. The published image covers Linux AMD64 and ARM64; other architectures
+need a local build.
 
 ## Quick start
 
-To use the prebuilt AMD64 image, download the
-`rustyneko-docker-linux-amd64.tar.gz` asset from the
-[Latest Release](https://github.com/Arlangue/RustyNeko/releases/latest).
-Load the archive directly and start Compose from the repository root.
+`main` publishes a multi-architecture (Linux AMD64 and ARM64) image to the
+GitHub Container Registry. Point Compose at it in `.env`:
+
+```ini
+RUSTYNEKO_IMAGE=ghcr.io/arlangue/rustyneko:latest
+```
+
+Then pull the image and start the container without a local build:
+
+```sh
+docker pull ghcr.io/arlangue/rustyneko:latest
+docker compose up -d --no-build
+```
+
+Tags are `latest` for the newest `main` build and `sha-<short-commit>` for a
+pinned build. Published images include provenance and SBOM attestations.
+
+The registry package is private until you make it public in the repository's
+package settings. For a private package, authenticate first with a personal
+access token that has `read:packages`:
+
+```sh
+echo "<personal-access-token>" | docker login ghcr.io --username <your-user> --password-stdin
+```
+
+If you prefer an offline archive, the
+[Latest Release](https://github.com/Arlangue/RustyNeko/releases/latest) also
+publishes `rustyneko-docker-linux-amd64.tar.gz`. That archive contains a single
+AMD64 image, so ARM64 hosts must pull the registry image or build locally:
 
 ```sh
 docker load -i rustyneko-docker-linux-amd64.tar.gz
 docker compose up -d --no-build
 ```
+
+On Linux, create the host folders before the first start. Compose creates
+missing bind-mount folders as `root`, and the container runs as UID/GID
+`10001`, so the service could not persist bookmarks or downloads:
+
+```sh
+mkdir -p config downloads
+sudo chown -R 10001:10001 config downloads
+```
+
+Alternatively, uncomment `user:` in `docker-compose.yml` and set `PUID`/`PGID`
+in `.env` to your own IDs so existing folders stay writable. See
+[Storage and settings](#storage-and-settings).
 
 ### Build locally
 
@@ -34,12 +73,35 @@ loopback interface by default. The dashboard and API share this port.
 
 Compose mounts `./config` at `/config` and `./downloads` at `/downloads`.
 Set `CONFIG_DIR` and `DOWNLOADS_DIR` in `.env` to use other host directories.
-On Linux, give the container's UID/GID `10001:10001` read and write access to
-the mounted directories. Back up these directories to preserve the bookmarks,
-cached data, and downloads.
+On Linux, the container writes as UID/GID `10001:10001`. Either give the
+mounted directories that ownership:
+
+```sh
+mkdir -p config downloads
+sudo chown -R 10001:10001 config downloads
+```
+
+or uncomment `user: "${PUID:-10001}:${PGID:-10001}"` in `docker-compose.yml`
+and set `PUID`/`PGID` in `.env` to your own IDs. If the directories already
+exist with your ownership, the second option avoids a recursive `chown` (for
+example on a large download library).
+
+The container validates writability of `/config`, `/downloads` and the staging
+folder at startup. On a fresh Linux install with root-owned bind mounts it now
+exits with the `chown`/`PUID`/`PGID` instructions instead of running and losing
+bookmark writes.
+
+Back up these directories to preserve the bookmarks, cached data, and
+downloads.
+
+Container timestamps are UTC: the JSON API reports Unix seconds, and
+`rustyneko.log` uses a `Z` suffix. The dashboard renders times in your
+browser's timezone, so no `TZ` setting is needed.
 
 | Compose setting | Default | Effect |
 | --- | --- | --- |
+| `RUSTYNEKO_IMAGE` | `rustyneko:local` | Image Compose runs. Set it to `ghcr.io/arlangue/rustyneko:latest` (or `sha-<commit>`) to use a published image, and pair it with `docker compose up -d --no-build` |
+| `PUID` / `PGID` | `10001` | Host UID/GID used only when the `user:` line in `docker-compose.yml` is uncommented |
 | `HOST_BIND_ADDRESS` | `127.0.0.1` | Host address that publishes the web port |
 | `RUSTYNEKO_POLL_SECONDS` | `21600` | Initial interval, in seconds. Use `0` for manual checks only, or `60` to `31536000` (one year). An invalid value prevents startup. An interval saved under Admin (`scheduler.json`) takes precedence at startup. |
 | `RUSTYNEKO_AUTO_DOWNLOAD` | `false` | Set to `true` to download new chapters found during checks, including scheduled checks |
@@ -53,7 +115,7 @@ cached data, and downloads.
 | `RUSTYNEKO_MANGADEX_LANG` | `en` | MangaDex translated-language filter. `all` or an empty value includes every language. |
 | `RUSTYNEKO_LOG_ENABLED` | `false` | Write `rustyneko.log` under the data directory (`/config` in the container) |
 | `RUSTYNEKO_NAMING_TEMPLATE` | unset | Optional download path template, e.g. `{series}/Chapitre {number}`. Placeholders: `{series}`, `{chapter}`, `{number}`, `{provider}`, `{group}`. |
-| `RUSTYNEKO_AUTH_TOKEN` | unset | Shared secret required by the dashboard and API |
+| `RUSTYNEKO_AUTH_TOKEN` | unset | Shared secret required by the dashboard and API; an empty value is treated as unset |
 | `RUSTYNEKO_AUTH_TOKEN_FILE` | unset | Read the token from a file (Docker secret); takes precedence over the variable |
 | `RUSTYNEKO_ALLOWED_HOSTS` | unset | Extra comma-separated `Host` values for a reverse proxy |
 | `RUSTYNEKO_COOKIE_SECURE` | `false` | Add `Secure` to the auth cookie when served over TLS |
@@ -143,13 +205,24 @@ commented `secrets:` block in `docker-compose.yml`, and set
 ## Container hardening
 
 `docker-compose.yml` runs the service as UID/GID `10001:10001` with a read-only
-root filesystem, a writable 512 MiB `/tmp` tmpfs, all Linux capabilities dropped
-and `no-new-privileges` enabled. Keep `/config` and `/downloads` writable through
-their volume mounts. The image exposes a public `GET /healthz` endpoint and a
-`HEALTHCHECK`; it does not require the API token. The service handles
-`SIGTERM`/Ctrl+C: it stops accepting HTTP requests, aborts a chapter between
-pages, and leaves its `.in-progress` marker for the next check. The Compose
-`stop_grace_period` of 30 seconds gives it time to finish the current page.
+root filesystem, a writable 512 MiB `/tmp` tmpfs (`noexec`, `nosuid`, `nodev`),
+all Linux capabilities dropped and `no-new-privileges` enabled. Keep `/config`
+and `/downloads` writable through their volume mounts. The image exposes a
+public `GET /healthz` endpoint and a `HEALTHCHECK`; it does not require the API
+token. The health check has a 30 second start period and a 4 second curl
+timeout. The service handles `SIGTERM`/Ctrl+C: it stops accepting HTTP requests,
+aborts a chapter between pages, and leaves its `.in-progress` marker for the
+next check. The Compose `stop_grace_period` of 30 seconds gives it time to
+finish the current page.
+
+Container stdout/stderr is capped by the Compose `json-file` driver at 10 MiB
+per file with 3 files. The application's own `rustyneko.log` (enabled with
+`RUSTYNEKO_LOG_ENABLED=true`) is capped at 512 KiB.
+
+Before binding the dashboard, the service writes and removes a probe file in
+the data, download and (when CBZ export is active) staging directories. A
+read-only volume therefore fails the container immediately with the
+`chown`/`PUID`/`PGID` instructions.
 
 Base images are pinned by digest. Refresh them with Dependabot or
 `docker buildx imagetools inspect` instead of editing tags by hand.
@@ -185,7 +258,46 @@ Use the [agent guide](../AGENTS.md#3-operating-rustyneko-from-an-agent) for more
 operations. `docker compose exec rustyneko rustyneko --help` also lists the CLI
 commands available inside the running container.
 
+## Troubleshooting
+
+- **`permission denied` on `/config` or `/downloads`**: the host folders are
+  owned by another user. The container fails at startup with this message
+  instead of losing writes. Run the `mkdir`/`chown` step above, or set
+  `PUID`/`PGID` and uncomment `user:` in `docker-compose.yml`.
+- **`401 Unauthorized` from the API**: a token is configured. Send
+  `Authorization: Bearer <token>` or `X-Auth-Token: <token>`, or open
+  `http://127.0.0.1:8765/?token=<token>` in a browser. An empty
+  `RUSTYNEKO_AUTH_TOKEN` means authentication is disabled.
+- **`port is already allocated`**: another service uses host port 8765. Change
+  the left side of the `ports:` mapping (or stop the other service).
+- **`exec format error` or platform warnings**: the archive asset is Linux AMD64
+  only. Pull `ghcr.io/arlangue/rustyneko:latest`, which is a multi-architecture
+  image index, or build for your host
+  (`docker buildx build --platform linux/arm64 ...`).
+- **Container is unhealthy**: inspect the probe with
+  `docker inspect --format '{{json .State.Health}}' rustyneko` and the logs with
+  `docker compose logs rustyneko`. `GET /healthz` should return `ok`.
+- **Data did not persist after `docker compose down`**: check that
+  `CONFIG_DIR` and `DOWNLOADS_DIR` point at the expected host folders and are
+  not changed between runs.
+
 ## Builds and updates
+
+With `RUSTYNEKO_IMAGE` pointing at the registry image, pull the newest build and
+recreate the container. The host directories retain their contents:
+
+```sh
+docker compose pull
+docker compose up -d --no-build
+```
+
+With the offline archive, stop the service, load the new file and start it again:
+
+```sh
+docker compose down
+docker load -i rustyneko-docker-linux-amd64.tar.gz
+docker compose up -d --no-build
+```
 
 Run `docker compose up -d --build` after updating the source. To stop the service,
 run `docker compose down`. The two host directories retain their contents.
@@ -202,5 +314,18 @@ To publish Linux AMD64 and ARM64 variants to a registry you control:
 ```sh
 docker buildx build --platform linux/amd64,linux/arm64 -t example.com/your-user/rustyneko:latest --push .
 ```
+
+Add `--build-arg RUSTYNEKO_REVISION=$(git rev-parse HEAD)` to record the source
+revision in the image labels.
+
+CI validates the Compose file, lints the Dockerfile with
+`docker buildx build --check`, builds the image, and runs a hardened container
+smoke test that also checks token enforcement. On `main` it additionally pushes
+`linux/amd64` and `linux/arm64` images to the GitHub Container Registry with
+provenance and SBOM attestations, while the release keeps the AMD64
+`docker save` archive for offline loading. The ARM64 binary is compiled under
+QEMU emulation, so that job takes longer than the native AMD64 build. Scan a
+local build with `docker scout cves rustyneko:local` (or Trivy/Grype) before
+publishing it.
 
 See the [Docker multi-platform build documentation](https://docs.docker.com/build/building/multi-platform/).

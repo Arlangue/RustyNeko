@@ -9,7 +9,10 @@ cache
 config/
 downloads/
 secrets/
+userdata/
+.rustyneko/
 native/target/
+*.cbz
 *.pem
 *.key
 *.token
