@@ -3322,7 +3322,7 @@ dependencies = [
  "tokio",
  "tower",
  "tower-http 0.7.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "winres",
  "zip",
 ]
