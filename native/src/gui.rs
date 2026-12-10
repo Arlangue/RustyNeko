@@ -233,6 +233,12 @@ enum Message {
         errors: usize,
         paths: Vec<(String, String)>,
     },
+    MetadataProgress(usize, usize),
+    MetadataWritten {
+        written: usize,
+        unmatched: usize,
+        errors: usize,
+    },
     Error(Option<String>, String),
 }
 
@@ -280,6 +286,10 @@ enum Job {
     RefreshCovers {
         targets: Vec<(Series, PathBuf)>,
     },
+    WriteMetadata {
+        targets: Vec<(String, PathBuf)>,
+        token: String,
+    },
 }
 
 impl Job {
@@ -291,6 +301,7 @@ impl Job {
             | Self::Download { provider, .. } => *provider,
             Self::Discover(source) => source.provider(),
             Self::RefreshCovers { .. } => Provider::WeebCentral,
+            Self::WriteMetadata { .. } => Provider::WeebCentral,
         }
     }
 }
@@ -720,6 +731,7 @@ struct App {
     anilist_manual: String,
     anilist_show_token: bool,
     anilist_message: Option<(bool, String)>,
+    metadata_pending: bool,
 }
 
 struct DownloadSettingsFrame {
@@ -1074,6 +1086,7 @@ impl App {
             anilist_manual: String::new(),
             anilist_show_token: false,
             anilist_message: None,
+            metadata_pending: false,
         };
         if !app.needs_setup && app.has_event_wakeup && app.auto_download {
             app.resume_detected_downloads();
@@ -1951,6 +1964,44 @@ impl App {
         }
     }
 
+    fn write_library_metadata(&mut self) {
+        if self.metadata_pending {
+            return;
+        }
+        let targets = {
+            let output_root = self.output_dir.lock().unwrap().clone();
+            let series_directories = self.series_directories.lock().unwrap();
+            collect_metadata_targets(&output_root, &self.bookmarks, &series_directories)
+        };
+        if targets.is_empty() {
+            self.status = text(
+                "Aucun dossier de manga avec des chapitres à enrichir",
+                "No manga folder with chapters to enrich",
+            )
+            .into();
+            return;
+        }
+        let total = targets.len();
+        let token = self.anilist.access_token.trim().to_owned();
+        if self
+            .scan_jobs
+            .send(Job::WriteMetadata { targets, token })
+            .is_ok()
+        {
+            self.metadata_pending = true;
+            self.status = localized_format!(
+                "Récupération des métadonnées AniList (0/{total})…",
+                "Fetching AniList metadata (0/{total})…"
+            );
+        } else {
+            self.status = text(
+                "Impossible de démarrer la récupération des métadonnées",
+                "Could not start metadata retrieval",
+            )
+            .into();
+        }
+    }
+
     fn effective_output_directory(&self, series_url: &str) -> PathBuf {
         let base = self.output_dir.lock().unwrap().clone();
         let dirs = self.series_directories.lock().unwrap();
@@ -2704,8 +2755,26 @@ impl App {
                         "Covers updated: {updated} downloaded, {skipped} not found, {errors} error(s)"
                     );
                 }
+                Message::MetadataProgress(done, total) => {
+                    self.status = localized_format!(
+                        "Récupération des métadonnées AniList ({done}/{total})…",
+                        "Fetching AniList metadata ({done}/{total})…"
+                    );
+                }
+                Message::MetadataWritten {
+                    written,
+                    unmatched,
+                    errors,
+                } => {
+                    self.metadata_pending = false;
+                    self.status = localized_format!(
+                        "ComicInfo.xml : {written} écrit(s), {unmatched} introuvable(s) sur AniList, {errors} erreur(s)",
+                        "ComicInfo.xml: {written} written, {unmatched} not found on AniList, {errors} error(s)"
+                    );
+                }
                 Message::Error(series_url, error) => {
                     self.cover_refresh_in_flight = false;
+                    self.metadata_pending = false;
                     crate::logger::error(format!(
                         "Erreur job ({}): {error}",
                         series_url.as_deref().unwrap_or("global")
@@ -6312,6 +6381,44 @@ impl eframe::App for App {
                                             .color(crate::theme::weak_text(ui.visuals())),
                                         );
                                     });
+                                    ui.add_space(10.0);
+                                    ui.separator();
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new(text(
+                                            "Métadonnées de la bibliothèque",
+                                            "Library metadata",
+                                        ))
+                                        .strong()
+                                        .size(15.0),
+                                    );
+                                    ui.label(
+                                        RichText::new(text(
+                                            "Interroge AniList pour chaque manga téléchargé et écrit un ComicInfo.xml dans son dossier.",
+                                            "Queries AniList for every downloaded manga and writes a ComicInfo.xml into its folder.",
+                                        ))
+                                        .small()
+                                        .color(crate::theme::weak_text(ui.visuals())),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        let button = egui::Button::new(
+                                            RichText::new(text(
+                                                "Générer les ComicInfo.xml",
+                                                "Generate ComicInfo.xml",
+                                            ))
+                                            .strong(),
+                                        )
+                                        .min_size(Vec2::new(220.0, 32.0));
+                                        if ui
+                                            .add_enabled(!self.metadata_pending, button)
+                                            .clicked()
+                                        {
+                                            self.write_library_metadata();
+                                        }
+                                        if self.metadata_pending {
+                                            ui.spinner();
+                                        }
+                                    });
                                 });
                         });
                 });
@@ -7855,6 +7962,90 @@ fn series_cover_directory(output_root: &Path, series: &Series) -> PathBuf {
     crate::archive::find_child_by_title(output_root, &series.title, true).unwrap_or(default)
 }
 
+/// Every manga folder to enrich with an AniList `ComicInfo.xml`.
+///
+/// Bookmarked series use their configured destination; remaining folders are
+/// discovered under the default download root so unbookmarked downloads are
+/// covered too.
+fn collect_metadata_targets(
+    output_root: &Path,
+    bookmarks: &[Series],
+    series_directories: &HashMap<String, String>,
+) -> Vec<(String, PathBuf)> {
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+    for series in bookmarks {
+        let root =
+            resolve_series_output_directory(output_root, series_directories, Some(&series.url));
+        let directory = series_cover_directory(&root, series);
+        if directory_contains_chapters(&directory) && seen.insert(metadata_path_key(&directory)) {
+            targets.push((series.title.clone(), directory));
+        }
+    }
+    for (title, directory) in local_series_directories(output_root) {
+        if seen.insert(metadata_path_key(&directory)) {
+            targets.push((title, directory));
+        }
+    }
+    targets.sort_by_key(|(title, _)| title.to_lowercase());
+    targets
+}
+
+fn metadata_path_key(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_lowercase()
+}
+
+fn local_series_directories(output_root: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(output_root) else {
+        return Vec::new();
+    };
+    let mut series = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(title) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if title.starts_with('.') || !directory_contains_chapters(&path) {
+            continue;
+        }
+        series.push((title.to_owned(), path));
+    }
+    series
+}
+
+fn directory_contains_chapters(directory: &Path) -> bool {
+    fn scan(directory: &Path, depth: usize) -> bool {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return false;
+        };
+        let mut subdirectories = Vec::new();
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if path.is_file() {
+                if path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("cbz"))
+                    || is_page_file(&path)
+                {
+                    return true;
+                }
+            } else if path.is_dir() && depth < 2 {
+                subdirectories.push(path);
+            }
+        }
+        subdirectories
+            .iter()
+            .any(|subdirectory| scan(subdirectory, depth + 1))
+    }
+    scan(directory, 0)
+}
+
 fn has_series_cover(directory: &Path) -> bool {
     std::fs::read_dir(directory)
         .into_iter()
@@ -8487,6 +8678,71 @@ async fn run_job(
                     skipped,
                     errors,
                     paths,
+                })
+            }
+            Job::WriteMetadata { targets, token } => {
+                let total = targets.len();
+                crate::logger::info(format!(
+                    "WriteMetadata démarré : {total} manga(s) à enrichir"
+                ));
+                let token = token.trim();
+                let token = (!token.is_empty()).then_some(token);
+                let pause_ms = if token.is_some() { 1000 } else { 2100 };
+                let mut written = 0usize;
+                let mut unmatched = 0usize;
+                let mut errors = 0usize;
+                for (index, (title, directory)) in targets.into_iter().enumerate() {
+                    if index > 0 {
+                        tokio::time::sleep(Duration::from_millis(pause_ms)).await;
+                    }
+                    let mut result = crate::anilist::search_media(client, &title, token).await;
+                    if matches!(result, Ok(None)) && title.contains('_') {
+                        let spaced = title.replace('_', " ");
+                        result = crate::anilist::search_media(client, &spaced, token).await;
+                    }
+                    match result {
+                        Ok(Some(media)) => {
+                            let xml = crate::comic_info::from_anilist(&media);
+                            match crate::comic_info::write_to_directory(&directory, &xml) {
+                                Ok(path) => {
+                                    written += 1;
+                                    crate::logger::info(format!(
+                                        "ComicInfo.xml écrit pour '{}' (AniList #{}) -> {}",
+                                        media.display_title(),
+                                        media.id,
+                                        path.display()
+                                    ));
+                                }
+                                Err(error) => {
+                                    errors += 1;
+                                    log_error_message(&format!(
+                                        "ComicInfo.xml {title} : {error}"
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            unmatched += 1;
+                            crate::logger::info(format!(
+                                "Aucune correspondance AniList pour '{title}'"
+                            ));
+                        }
+                        Err(error) => {
+                            errors += 1;
+                            log_error_message(&format!(
+                                "Métadonnées AniList {title} : {error}"
+                            ));
+                        }
+                    }
+                    let _ = tx.send(Message::MetadataProgress(index + 1, total));
+                }
+                crate::logger::info(format!(
+                    "Métadonnées AniList : {written} ComicInfo.xml écrit(s), {unmatched} introuvable(s), {errors} erreur(s)"
+                ));
+                Ok(Message::MetadataWritten {
+                    written,
+                    unmatched,
+                    errors,
                 })
             }
             Job::Download {

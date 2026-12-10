@@ -16,6 +16,8 @@ use std::{
 mod anilist;
 mod archive;
 mod bookmark_import;
+#[cfg(feature = "gui")]
+mod comic_info;
 mod connector;
 mod downloader;
 #[cfg(feature = "gui")]

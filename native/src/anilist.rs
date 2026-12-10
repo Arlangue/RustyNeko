@@ -517,6 +517,341 @@ fn error_detail(body: &str) -> String {
         .unwrap_or_else(|| body.chars().take(200).collect())
 }
 
+// ---------------------------------------------------------------------------
+// Media metadata (public GraphQL, optional authenticated token)
+// ---------------------------------------------------------------------------
+
+/// A manga entry returned by the AniList GraphQL API.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AniListMedia {
+    pub id: u64,
+    pub id_mal: Option<u64>,
+    pub site_url: Option<String>,
+    pub title: AniListTitle,
+    pub synonyms: Vec<String>,
+    pub description: Option<String>,
+    pub format: Option<String>,
+    pub status: Option<String>,
+    pub source: Option<String>,
+    pub country_of_origin: Option<String>,
+    pub start_date: AniListDate,
+    pub end_date: AniListDate,
+    pub chapters: Option<u32>,
+    pub volumes: Option<u32>,
+    pub average_score: Option<u32>,
+    pub mean_score: Option<u32>,
+    pub popularity: Option<u32>,
+    pub favourites: Option<u32>,
+    pub is_adult: bool,
+    pub genres: Vec<String>,
+    pub tags: Vec<AniListTag>,
+    pub cover_image: AniListCover,
+    pub banner_image: Option<String>,
+    pub staff: AniListStaff,
+    pub characters: AniListCharacters,
+    pub relations: AniListRelations,
+    pub external_links: Vec<AniListLink>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AniListTitle {
+    pub romaji: Option<String>,
+    pub english: Option<String>,
+    pub native: Option<String>,
+    pub user_preferred: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct AniListDate {
+    pub year: Option<i32>,
+    pub month: Option<u32>,
+    pub day: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AniListTag {
+    pub name: Option<String>,
+    pub rank: Option<u32>,
+    pub is_media_spoiler: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AniListCover {
+    pub extra_large: Option<String>,
+    pub large: Option<String>,
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct AniListStaff {
+    pub edges: Vec<AniListStaffEdge>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct AniListStaffEdge {
+    pub role: Option<String>,
+    pub node: Option<AniListNamedNode>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct AniListNamedNode {
+    pub name: AniListName,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct AniListName {
+    pub full: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct AniListCharacters {
+    pub edges: Vec<AniListCharacterEdge>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct AniListCharacterEdge {
+    pub role: Option<String>,
+    pub node: Option<AniListNamedNode>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct AniListRelations {
+    pub edges: Vec<AniListRelationEdge>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AniListRelationEdge {
+    pub relation_type: Option<String>,
+    pub node: Option<AniListRelationNode>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AniListRelationNode {
+    pub id: u64,
+    pub title: AniListTitle,
+    pub media_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct AniListLink {
+    pub site: Option<String>,
+    pub url: Option<String>,
+}
+
+impl AniListMedia {
+    /// Preferred human-readable title (English first, then user preference).
+    pub fn display_title(&self) -> String {
+        title_candidates(&self.title)
+            .find(|title| !title.trim().is_empty())
+            .unwrap_or("Manga")
+            .trim()
+            .to_owned()
+    }
+
+    /// Every localized title AniList exposes, used for exact title matching.
+    pub fn title_candidates(&self) -> impl Iterator<Item = &str> {
+        title_candidates(&self.title)
+            .chain(self.synonyms.iter().map(String::as_str))
+            .filter(|title| !title.trim().is_empty())
+    }
+}
+
+fn title_candidates(title: &AniListTitle) -> impl Iterator<Item = &str> {
+    [
+        title.english.as_deref(),
+        title.user_preferred.as_deref(),
+        title.romaji.as_deref(),
+        title.native.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+const MEDIA_QUERY: &str = r#"
+query ($search: String) {
+  Page(perPage: 5) {
+    media(search: $search, type: MANGA, sort: SEARCH_MATCH) {
+      id
+      idMal
+      siteUrl
+      title { romaji english native userPreferred }
+      synonyms
+      description(asHtml: false)
+      format
+      status
+      source
+      countryOfOrigin
+      startDate { year month day }
+      endDate { year month day }
+      chapters
+      volumes
+      averageScore
+      meanScore
+      popularity
+      favourites
+      isAdult
+      genres
+      tags { name rank isMediaSpoiler }
+      coverImage { extraLarge large color }
+      bannerImage
+      staff(perPage: 25) { edges { role node { name { full } } } }
+      characters(perPage: 25) { edges { role node { name { full } } } }
+      relations { edges { relationType node { id title { romaji english native userPreferred } type } } }
+      externalLinks { site url }
+    }
+  }
+}
+"#;
+
+#[derive(Deserialize)]
+struct MediaPage {
+    media: Vec<AniListMedia>,
+}
+
+#[derive(Deserialize)]
+struct MediaPageData {
+    #[serde(rename = "Page")]
+    page: Option<MediaPage>,
+}
+
+#[derive(Deserialize)]
+struct MediaEnvelope {
+    data: Option<MediaPageData>,
+    errors: Option<Vec<GraphQlError>>,
+}
+
+/// Search AniList for a manga and return its full metadata.
+///
+/// Public fields do not require a token, but an authenticated request raises
+/// AniList's rate limit. A missing or expired token still returns public data.
+pub async fn search_media(
+    client: &Client,
+    title: &str,
+    token: Option<&str>,
+) -> Result<Option<AniListMedia>, String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Ok(None);
+    }
+    let payload = serde_json::json!({
+        "query": MEDIA_QUERY,
+        "variables": { "search": title }
+    });
+    let mut last_error = None;
+    for _ in 0..3 {
+        let mut request = client
+            .post(GRAPHQL_URL)
+            .header(header::ACCEPT, "application/json")
+            .json(&payload);
+        if let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let response = request.send().await.map_err(|error| {
+            localized_format!(
+                "Impossible de joindre AniList : {error}",
+                "Could not reach AniList: {error}"
+            )
+        })?;
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let wait_secs = rate_limit_wait(&response);
+            crate::logger::info(format!(
+                "Rate limit AniList (HTTP 429) sur '{title}', attente de {wait_secs}s avant nouvel essai"
+            ));
+            tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+            last_error = Some("Rate limit AniList (HTTP 429)".to_owned());
+            continue;
+        }
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        let envelope: MediaEnvelope = serde_json::from_str(&body)
+            .map_err(|error| format!("Réponse AniList invalide : {error}"))?;
+        if let Some(errors) = envelope.errors.filter(|errors| !errors.is_empty()) {
+            let detail = errors
+                .into_iter()
+                .filter_map(|error| error.message)
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(localized_format!(
+                "AniList a refusé la recherche ({status}) : {detail}",
+                "AniList rejected the search ({status}): {detail}"
+            ));
+        }
+        if !status.is_success() {
+            return Err(localized_format!(
+                "AniList a renvoyé une erreur ({status}) : {}",
+                "AniList returned an error ({status}): {}",
+                error_detail(&body)
+            ));
+        }
+        let media = envelope
+            .data
+            .and_then(|data| data.page)
+            .map(|page| page.media)
+            .unwrap_or_default();
+        return Ok(pick_media(media, title));
+    }
+    Err(last_error.unwrap_or_else(|| "Rate limit AniList (HTTP 429)".to_owned()))
+}
+
+fn rate_limit_wait(response: &reqwest::Response) -> u64 {
+    response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .or_else(|| {
+            response
+                .headers()
+                .get("x-ratelimit-reset")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .and_then(|reset| {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .map(|now| reset.saturating_sub(now.as_secs()))
+                })
+        })
+        .unwrap_or(60)
+        .clamp(1, 90)
+}
+
+fn pick_media(media: Vec<AniListMedia>, wanted: &str) -> Option<AniListMedia> {
+    let wanted = normalized_media_title(wanted);
+    let exact = media.iter().position(|candidate| {
+        candidate
+            .title_candidates()
+            .any(|title| normalized_media_title(title) == wanted)
+    });
+    match exact {
+        Some(index) => media.into_iter().nth(index),
+        None => media.into_iter().next(),
+    }
+}
+
+fn normalized_media_title(value: &str) -> String {
+    value
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 struct CallbackListener {
     listeners: Vec<tokio::net::TcpListener>,
     path: String,
