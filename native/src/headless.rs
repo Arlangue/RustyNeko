@@ -1173,14 +1173,14 @@ fn build_router(state: AppState, auth: ApiAuth) -> Router {
         .route("/api/settings", get(get_settings).put(update_settings))
         .route("/api/settings/scheduler", put(update_scheduler))
         .route("/api/bookmarks", get(get_bookmarks))
-        .route("/api/covers/:provider/:id", get(get_cover))
+        .route("/api/covers/{provider}/{id}", get(get_cover))
         .route("/api/bookmarks", post(add_bookmark))
         .route(
             "/api/destinations",
             get(get_destinations).post(add_destination),
         )
         .route(
-            "/api/bookmarks/:provider/:id/destination",
+            "/api/bookmarks/{provider}/{id}/destination",
             put(update_bookmark_destination),
         )
         .route("/api/bookmarks/import", post(import_hakuneko_bookmarks))
@@ -1192,9 +1192,9 @@ fn build_router(state: AppState, auth: ApiAuth) -> Router {
             "/api/bookmarks/import-tachibk",
             post(import_mihon_tachibk_bookmarks).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
-        .route("/api/bookmarks/:id", delete(remove_bookmark))
+        .route("/api/bookmarks/{id}", delete(remove_bookmark))
         .route(
-            "/api/bookmarks/:provider/:id",
+            "/api/bookmarks/{provider}/{id}",
             delete(remove_bookmark_by_provider),
         )
         .route("/api/search", get(search_manga))
