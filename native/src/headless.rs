@@ -3983,8 +3983,11 @@ fn list_cbz_image_names(path: &std::path::Path) -> Result<Vec<String>> {
     let archive = zip::ZipArchive::new(file)?;
     let mut pages = archive
         .file_names()
-        .filter(|name| !name.ends_with('/') && crate::archive::is_image(std::path::Path::new(name)))
-        .map(str::to_owned)
+        .filter_map(|name| name.ok())
+        .filter(|name| {
+            !name.ends_with('/') && crate::archive::is_image(std::path::Path::new(name.as_ref()))
+        })
+        .map(|name| name.into_owned())
         .collect::<Vec<_>>();
     pages.sort_by(|left, right| natural_cmp(left, right));
 

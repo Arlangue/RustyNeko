@@ -809,10 +809,12 @@ fn cbz_has_pages(path: &Path) -> bool {
         return false;
     };
     (0..archive.len()).any(|index| {
-        archive
-            .by_index(index)
-            .ok()
-            .is_some_and(|entry| is_image(Path::new(entry.name())))
+        archive.by_index(index).ok().is_some_and(|entry| {
+            entry
+                .name()
+                .map(|name| is_image(Path::new(name.as_ref())))
+                .unwrap_or(false)
+        })
     })
 }
 

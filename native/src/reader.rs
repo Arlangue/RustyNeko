@@ -95,7 +95,8 @@ impl ReaderState {
             let zip =
                 zip::ZipArchive::new(fs::File::open(directory)?).map_err(std::io::Error::other)?;
             zip.file_names()
-                .map(PathBuf::from)
+                .filter_map(|name| name.ok())
+                .map(|name| PathBuf::from(name.as_ref()))
                 .filter(|path| is_image(path))
                 .collect::<Vec<_>>()
         } else {
