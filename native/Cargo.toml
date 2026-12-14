@@ -26,7 +26,7 @@ rfd = { version = "0.18.0", optional = true }
 dirs-next = "2"
 flate2 = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
-scraper = "0.22"
+scraper = "0.29"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 subtle = "2"
