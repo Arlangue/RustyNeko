@@ -5,7 +5,7 @@
 # index digests, so `--platform linux/amd64,linux/arm64` works. Refresh them
 # with Dependabot or `docker buildx imagetools inspect` when a new
 # toolchain/base is needed.
-FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
+FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS builder
 WORKDIR /src
 # Cache mounts are shared between platforms unless their `id` differs, and
 # compiled Rust artifacts are architecture specific. Scope the target cache by
